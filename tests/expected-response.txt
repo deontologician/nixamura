@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+Server: nginx
+Content-Type: text/plain
+Content-Length: 14
+Connection: keep-alive
+
+Hello, world!

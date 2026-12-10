@@ -1,0 +1,55 @@
+From: nixamura
+Subject: [PATCH] init: hand PID 1 to closure-generated init code
+
+When CONFIG_NIXAMURA is set, kernel_init() calls nixamura_main() instead of
+exec'ing a userspace init. The generated code (kernel/nixamura/closure.c)
+and its Kconfig/Makefile are copied into the tree by the build; this patch
+only adds the three hooks that reference them.
+
+---
+--- a/init/main.c
++++ b/init/main.c
+@@ -116,6 +116,10 @@
+ 
+ #include <kunit/test.h>
+ 
++#ifdef CONFIG_NIXAMURA
++int nixamura_main(void);
++#endif
++
+ static int kernel_init(void *);
+ 
+ /*
+@@ -1504,6 +1508,11 @@
+ 
+ 	do_sysctl_args();
+ 
++#ifdef CONFIG_NIXAMURA
++	/* The closure's init is compiled in: PID 1 stays in the kernel. */
++	return nixamura_main();
++#endif
++
+ 	if (ramdisk_execute_command) {
+ 		ret = run_init_process(ramdisk_execute_command);
+ 		if (!ret)
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1466,6 +1466,8 @@
+ 
+ source "usr/Kconfig"
+ 
++source "kernel/nixamura/Kconfig"
++
+ endif
+ 
+ config BOOT_CONFIG
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -54,6 +54,7 @@
+ obj-y += livepatch/
+ obj-y += dma/
+ obj-y += entry/
++obj-$(CONFIG_NIXAMURA) += nixamura/
+ obj-y += unwind/
+ obj-$(CONFIG_MODULES) += module/
+ 

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+config NIXAMURA
+	bool "Closure-specialized in-kernel init (nixamura)"
+	depends on BLK_DEV_INITRD && MULTIUSER
+	help
+	  Replace the userspace init process with code generated from a NixOS
+	  closure. PID 1 never leaves the kernel: it mounts the filesystems the
+	  closure needs, starts each service directly with kernel_execve(), and
+	  supervises them.
+
+	  The generated code lives in kernel/nixamura/closure.c and is linked
+	  into the image like any other built-in object, so it takes part in
+	  link-time optimization with the rest of the kernel.

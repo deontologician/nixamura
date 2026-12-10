@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Boot a nixamura image in QEMU and check what it serves on port 80.
+#
+#   boot-test.sh <bzImage> <expected-response>
+#
+# The expected response is the full HTTP response (status line, headers,
+# body) with the Date header removed; tests/expected-response.txt was captured
+# from the stock NixOS baseline, so passing means the specialized image
+# answers exactly as the unspecialized system does.
+#
+# Environment: QEMU (binary), PORT (host port), TIMEOUT (seconds),
+# REQUESTS (how many times to repeat the request).
+set -euo pipefail
+
+image=$1
+expected=$2
+qemu=${QEMU:-qemu-system-x86_64}
+port=${PORT:-18080}
+timeout=${TIMEOUT:-300}
+requests=${REQUESTS:-3}
+
+work=$(mktemp -d)
+console=$work/console.log
+
+"$qemu" \
+  -machine pc,accel=kvm:tcg -cpu max -m 512 \
+  -nodefaults -no-reboot -display none \
+  -serial "file:$console" \
+  -kernel "$image" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" \
+  -device virtio-net-pci,netdev=n0 &
+qemu_pid=$!
+trap 'kill "$qemu_pid" 2>/dev/null || true' EXIT
+
+fetch() {
+  curl -sS -i --noproxy '*' --max-time 5 "http://127.0.0.1:$port/" 2>/dev/null |
+    grep -v '^Date:'
+}
+
+fail() {
+  echo "FAIL: $1" >&2
+  echo "--- guest console ---" >&2
+  cat "$console" >&2 || true
+  exit 1
+}
+
+start=$(date +%s.%N)
+deadline=$(($(date +%s) + timeout))
+until fetch >"$work/response" && grep -q '^HTTP/1.1 200' "$work/response"; do
+  kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited before the service answered"
+  [ "$(date +%s)" -lt "$deadline" ] || fail "no 200 response within ${timeout}s"
+  sleep 0.2
+done
+ready=$(date +%s.%N)
+
+for i in $(seq "$requests"); do
+  fetch >"$work/response" || fail "request $i failed"
+  diff -u "$expected" "$work/response" >&2 || fail "request $i: response differs from the baseline"
+done
+
+awk -v s="$start" -v r="$ready" 'BEGIN { printf "PASS: first 200 after %.1fs; ", r - s }'
+echo "$requests responses identical to the baseline"
+if [ -n "${CONSOLE_OUT:-}" ]; then cp "$console" "$CONSOLE_OUT"; fi
