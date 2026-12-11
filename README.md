@@ -324,10 +324,11 @@ What the planner did for the appliance:
 | --- | --- |
 | ELF objects in the closure / loaded by the services | 867 / 174 |
 | Reachable `syscall` instructions | 446 |
-| Kinds of call with their own kernel entry | 416 |
-| Call sites patched in place | 145 |
-| Calls redirected to a wrapper copy | 1,448 of 2,797 candidates |
-| Entries with a descriptor-kind recipe | 3 |
+| Kinds of call with their own kernel entry | 583 |
+| Call sites patched in place | 147 |
+| Calls unwrapped through function copies | 2,112 of 2,169 candidates |
+| Function copies made, deepest chain | 1,051, 10 calls |
+| Entries with a descriptor-kind recipe | 5 |
 | Fixed paths | 2, both resolved to "does not exist" |
 
 Other images:
@@ -336,16 +337,13 @@ Other images:
 | --- | --- | --- | --- | --- |
 | `tests/fixed.nix` (one C program) | 142 | 6.2 MB | 48 MB | |
 | `tests/restart.nix` (Python) | 206 | | 57 MB | |
-| redis | all | 7.6 MB | 52 MB | 6 s |
-| PostgreSQL | all | | 69 MB | 12 s |
+| redis | 256 | | | 6 s |
+| PostgreSQL | 260 | | | 12 s |
 
 Some cautions about these numbers.
 
-- Nothing here measures the cost of a system call before and after. The
-  spec's per-call instruction counts and its replay harness do not exist
-  yet, so there is no evidence that levels 1 and 2 make anything faster.
-  With three entries carrying recipes, level 2 in particular is a working
-  mechanism more than a result.
+- The per-entry measurement below is the only performance evidence, and
+  it says levels 1 and 2 buy almost nothing in this appliance.
 - TCG magnifies the boot-time gap: under KVM both numbers shrink and the ratio
   will differ. The baseline figure is also a first boot, which includes
   one-time activation work.
@@ -390,6 +388,41 @@ carried for it:
 - home directories with `createHome`;
 - the `/var/run` link.
 
+### What specialization saves per call
+
+`image.measurements` for the appliance: instructions spent in the handler
+of each specialized entry during the snapshot's exercise (boot plus 21
+proxied requests), against the same image with every guard forced to miss.
+The rows with the most total cost, and a few with the largest change:
+
+| Calls | Generic | Specialized | Change | Entry |
+| --- | --- | --- | --- | --- |
+| 515 | 3,734 | 3,728 | -0.2% | `newfstatat(AT_FDCWD, _, _, 0)` |
+| 142 | 6,851 | 7,013 | +2.4% | `mmap(_, _, _, 0x812, _, _)` |
+| 206 | 4,093 | 4,093 | 0.0% | `openat(AT_FDCWD, _, _, _)` |
+| 42 | 10,983 | 10,873 | -1.0% | `sendto(_, _, _, _, 0, 0)` (recipe) |
+| 42 | 7,975 | 7,883 | -1.1% | `writev(_, _, _)` (recipe) |
+| 21 | 1,428 | 1,227 | -14.1% | `readv(_, _, _)` (recipe) |
+| 21 | 1,904 | 1,678 | -11.8% | `setsockopt(_, IPPROTO_TCP, TCP_NODELAY, _, 4)` |
+| 132 | 294 | 267 | -9.1% | `ioctl(_, TCGETS, _)` |
+| 46 | 484 | 436 | -10.0% | `futex(_, FUTEX_WAKE\|PRIVATE, INT_MAX, 0, _, _)` |
+| 5 | 14,698 | 10,308 | -29.9% | `mremap(_, _, _, MREMAP_MAYMOVE, _)` |
+
+Weighted by calls, all 77 measured entries together cost 0.4% fewer
+instructions specialized than generic. Short handlers that branch on a
+constant argument save around a tenth; the handlers where the time goes
+(path lookup, memory mapping, the TCP send path) do work that no argument
+constant removes, and replacing three indirect calls with direct ones in a
+10,000-instruction send path is about 1%. Some entries cost slightly more,
+which is the guard. Two caveats: the count is of the handler only, so a
+saving here is a larger share of the handler than of the whole call, and
+instruction counts under TCG say nothing about indirect-branch
+misprediction, which is where devirtualization is supposed to pay.
+
+By the spec's stop rule this is a result against going further along
+this path for this workload: the removal of code (level 0) is what shows
+up in the image, and per-call specialization does not show up in cost.
+
 ## How this maps to the spec
 
 Done:
@@ -421,13 +454,14 @@ Where this departs from the spec, or stops short:
   table warns about.
 - **Routes and firewall rules are not compiled.** The image has one static
   address and a default route; the NixOS firewall is not carried at all.
-- **Two recipes.** Each is hand-written against one kernel release and has
+- **Six recipes.** Each is hand-written against one kernel release and has
   to be kept in step with the function it replaces.
-- **No measurements.** No replay harness, no instruction counts, so the stop
-  rule at M5 cannot be applied yet.
-- **Constants one call deep.** See level 1 above.
-- **Function pointers defeat the analysis.** A computed system call number
-  reached through a pointer keeps every call (libcap).
+- **Measurements are instruction counts for one workload.** There is no
+  replay harness, no cycle counts on real hardware, and none of the spec's
+  other workloads (Redis, DNS, compression) has been measured.
+- **Function pointers defeat the analysis** except where a model covers
+  them (libcap, Go's replayed call). Stripped Go programs that keep system
+  call numbers in variables keep every call.
 - **Acknowledged assumptions.** Each one is a place where the image differs
   from stock NixOS: sandboxing, cgroup controls, the firewall, journald,
   stop behaviour, name resolution, locales.
@@ -491,6 +525,10 @@ tests/               QEMU boot tests and their closures
   and one that reads in a loop (opened in the kernel without a path walk,
   read from bytes carried there). It also asks for a missing file and tries
   to write to and unlink the file; the answers must be an ordinary kernel's.
+- `checks.deep`: a C++ program whose `pwrite` length and offset are fixed
+  two and three calls above libc's wrapper. Requires the calls to arrive at
+  the kernel entries made for exactly those constants, and an exception
+  thrown beneath the copied functions to unwind through them.
 - `checks.restart`: a closure whose only service exits after every request.
   Requires three answers from three different pids plus the supervisor's
   restart messages on the console.
