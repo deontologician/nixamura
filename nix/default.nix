@@ -5,10 +5,11 @@
   pkgs,
   lib,
   config,
+  options,
 }:
 let
   factsAttrs = import ./facts.nix {
-    inherit lib config pkgs;
+    inherit lib config pkgs options;
   };
 
   # The long-term kernel release the project is pinned to.
@@ -18,7 +19,7 @@ in
 rec {
   # The ids this configuration would have to list in nixamura.assume.
   assumptionIds = import ./facts.nix {
-    inherit lib config pkgs;
+    inherit lib config pkgs options;
     idsOnly = true;
   };
 

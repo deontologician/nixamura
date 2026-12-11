@@ -558,6 +558,12 @@ impl Service {
         if kind == "notify-reload" {
             kind = "notify".into();
         }
+        // No bus runs in the image (an acknowledged assumption), so there
+        // is no name to wait for: started when its program starts.
+        if kind == "dbus" {
+            kind = "simple".into();
+            sc.remove("BusName");
+        }
         if !["simple", "notify", "oneshot", "forking"].contains(&kind.as_str()) {
             return Err(format!("{where_}: Type={kind} is not supported"));
         }

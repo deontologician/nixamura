@@ -36,6 +36,11 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
         emit_service(&mut out, svc);
     }
 
+    let firewall = facts.get("firewall").filter(|fw| **fw != Json::Null);
+    if let Some(fw) = firewall {
+        emit_firewall(&mut out, fw)?;
+    }
+
     let notify: Vec<&Service> = services.iter().filter(|s| s.kind == "notify").collect();
     w!(out, "/*");
     w!(out, " * Boot-time setup. Runs once, before init memory is freed. The directory");
@@ -73,6 +78,10 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, "{{");
     w!(out, "\tnxm_init_task = current;");
     w!(out, "\tnxm_seal();");
+    if firewall.is_some() {
+        let v6 = facts.at("network")?.get("ipv6").is_some_and(py::truthy);
+        w!(out, "\tnxm_firewall(nixamura_firewall, {v6});");
+    }
     w!(out, "\tpr_info(\"nixamura: starting {} units\\n\");", services.len());
     for svc in &notify {
         w!(out, "\tnxm_notify_open(&{}_unit, {});", svc.ident, c_string(&svc.notify_path));
@@ -97,6 +106,73 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
 }
 
 /// A set of capabilities as a C expression.
+/// networking.firewall, compiled: NixOS's input chain as one function whose
+/// ports and interface names are constants.
+fn emit_firewall(out: &mut Vec<String>, fw: &Json) -> Result<(), String> {
+    fn ports(set: &Json) -> Result<[Vec<String>; 2], String> {
+        let mut by_proto = [Vec::new(), Vec::new()];
+        for (k, (single, ranges)) in [("tcp", "tcpRanges"), ("udp", "udpRanges")].iter().enumerate() {
+            for port in set.at(single)?.items() {
+                by_proto[k].push(format!("p.dport == {}", py::to_int(port)?));
+            }
+            for range in set.at(ranges)?.items() {
+                let (from, to) = (py::to_int(&range.items()[0])?, py::to_int(&range.items()[1])?);
+                by_proto[k].push(format!("(p.dport >= {from} && p.dport <= {to})"));
+            }
+        }
+        Ok(by_proto)
+    }
+    let protos = ["IPPROTO_TCP", "IPPROTO_UDP"];
+    w!(out, "/*");
+    w!(out, " * networking.firewall. The rules NixOS would load into the input chain,");
+    w!(out, " * in its order; a packet no rule accepts is dropped.");
+    w!(out, " */");
+    w!(out, "static unsigned int nixamura_firewall(void *priv, struct sk_buff *skb,");
+    w!(out, "\t\t\t\t      const struct nf_hook_state *state)");
+    w!(out, "{{");
+    w!(out, "\tconst char *in = state->in ? state->in->name : \"\";");
+    w!(out, "\tstruct nxm_fw_pkt p;");
+    w!(out, "");
+    let mut trusted = vec!["lo".to_string()];
+    trusted.extend(fw.at("trusted")?.items().iter().map(py::to_str).filter(|name| name != "lo"));
+    let test: Vec<String> = trusted.iter().map(|name| format!("!strcmp(in, {})", c_string(name))).collect();
+    w!(out, "\tif ({})", test.join(" || "));
+    w!(out, "\t\treturn nxm_fw_accept();");
+    w!(out, "\tif (nxm_fw_established(skb))");
+    w!(out, "\t\treturn nxm_fw_accept();");
+    w!(out, "\tif (!nxm_fw_parse(skb, state->pf, &p))");
+    w!(out, "\t\treturn nxm_fw_drop();");
+    let global = ports(fw.at("ports")?)?;
+    for (k, tests) in global.iter().enumerate() {
+        if !tests.is_empty() {
+            w!(out, "\tif (p.proto == {} && ({}))", protos[k], tests.join(" || "));
+            w!(out, "\t\treturn nxm_fw_accept();");
+        }
+    }
+    for (name, set) in fw.at("interfaces")?.pairs() {
+        for (k, tests) in ports(set)?.iter().enumerate() {
+            if !tests.is_empty() {
+                w!(out, "\tif (p.proto == {} && !strcmp(in, {}) && ({}))", protos[k], c_string(name), tests.join(" || "));
+                w!(out, "\t\treturn nxm_fw_accept();");
+            }
+        }
+    }
+    if py::truthy(fw.at("ping")?) {
+        w!(out, "\tif (state->pf == NFPROTO_IPV4 && p.proto == IPPROTO_ICMP && p.icmp == ICMP_ECHO)");
+        w!(out, "\t\treturn nxm_fw_accept();");
+    }
+    w!(out, "\t/* IPv6 does not work without its control messages; a DHCPv6 client's replies. */");
+    w!(out, "\tif (state->pf == NFPROTO_IPV6 && p.proto == IPPROTO_ICMPV6 &&");
+    w!(out, "\t    p.icmp != NDISC_REDIRECT && p.icmp != 139)");
+    w!(out, "\t\treturn nxm_fw_accept();");
+    w!(out, "\tif (state->pf == NFPROTO_IPV6 && p.proto == IPPROTO_UDP && p.dport == 546 && p.link_local)");
+    w!(out, "\t\treturn nxm_fw_accept();");
+    w!(out, "\treturn nxm_fw_drop();");
+    w!(out, "}}");
+    w!(out, "");
+    Ok(())
+}
+
 fn c_caps(names: &[String]) -> String {
     if names.is_empty() {
         return "0".into();

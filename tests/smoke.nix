@@ -70,6 +70,16 @@
     port = 9050;
     probe = "http:/";
   };
+  # Type=dbus, without a bus.
+  dnsmasq = {
+    module = {
+      services.dnsmasq.enable = true;
+      services.dnsmasq.resolveLocalQueries = false;
+      services.dnsmasq.settings.address = "/residual.test/192.0.2.7";
+    };
+    port = 53;
+    probe = "dns:residual.test";
+  };
   memcached = {
     module = {
       services.memcached.enable = true;

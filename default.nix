@@ -131,6 +131,8 @@ in
     level2 =
       qemuTest "level2" ./tests/level2-test.sh
         "${nixamura.image}/bzImage ${./tests/expected-response.txt} ${nixamura.image}/special.json ${./tests/boot-test.sh}";
+    # The same image: networking.firewall, compiled into it.
+    firewall = qemuTest "firewall" ./tests/firewall-test.sh "${nixamura.image}/bzImage";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
     # The same service behind a launcher that forks and exits.

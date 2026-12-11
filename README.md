@@ -247,16 +247,19 @@ Compiled into the image:
 | Resources | every `Limit*`, `Nice`, `OOMScoreAdjust` |
 | Files | `Runtime`/`State`/`Cache`/`Logs`/`ConfigurationDirectory`, `SetCredential`, `LoadCredential` from the store, `/bin/sh`, `/usr/bin/env`, and the `environment.etc` entries named in `nixamura.etc` |
 | Root | `RootDirectory`, `RootDirectoryStartOnly`, `BindPaths`, `BindReadOnlyPaths`, `MountAPIVFS`: a mount namespace per process of the unit, the binds made in it, then a change of root. `/nix/store` must be bound at the same path |
+| Firewall | `networking.firewall`: trusted interfaces, established and related connections, allowed TCP and UDP ports and ranges (global and per interface), `allowPing`, IPv6 control messages; everything else dropped. Compiled into one function with the ports as constants, run where NixOS's input chain runs. `rejectPackets`, `pingLimit`, `extraCommands`, nftables and NAT are refused; the reverse-path filter and logging of refused connections are an acknowledged assumption |
 | Conditions | `ConditionPathExists`, `ConditionPathIsDirectory`, `ConditionFileNotEmpty` |
 
 Accepted only when acknowledged in `nixamura.assume`, because the image does
 not enforce them: sandboxing (`Protect*`, `Private*`, `SystemCallFilter` and
 so on), cgroup resource controls, stop and timeout settings, reload hooks,
 start rate limits, and the system-wide items the error message lists
-(journald, the firewall, locales, DNS, the rest of `/etc`).
+(journald, locales, DNS, the rest of `/etc`). `Type=dbus` is in this group
+too: the image runs no message bus, so such a unit is started like a
+`simple` one and has to work without the bus.
 
 Refused with an error naming the setting: anything else. Known cases are
-`Type=dbus`, socket, timer and path activation, `BindsTo=`, `OnFailure=`,
+socket, timer and path activation, `BindsTo=`, `OnFailure=`,
 bind mounts without `RootDirectory=`, and credentials or environment files
 read from outside the store.
 
@@ -460,8 +463,11 @@ Where this departs from the spec, or stops short:
   every call, three pointer comparisons, and there is no replugging. It is
   simpler and needs no per-process state, and it costs what the spec's risk
   table warns about.
-- **Routes and firewall rules are not compiled.** The image has one static
-  address and a default route; the NixOS firewall is not carried at all.
+- **The firewall is compiled, routes are not.** The firewall is the
+  options' rule set as one generated function behind the kernel's
+  connection tracking, not a specialization of the route and rule lookup
+  on the packet path as the spec describes. The image has one static
+  address and a default route, set from the command line.
 - **Six recipes.** Each is hand-written against one kernel release and has
   to be kept in step with the function it replaces.
 - **Measurements are instruction counts for one workload.** There is no
@@ -471,7 +477,7 @@ Where this departs from the spec, or stops short:
   them (libcap, Go's replayed call). Stripped Go programs that keep system
   call numbers in variables keep every call.
 - **Acknowledged assumptions.** Each one is a place where the image differs
-  from stock NixOS: sandboxing, cgroup controls, the firewall, journald,
+  from stock NixOS: sandboxing, cgroup controls, journald,
   stop behaviour, name resolution, locales.
 - **Persistent state.** There is no block layer; `StateDirectory` lives in
   memory and is empty at every boot.

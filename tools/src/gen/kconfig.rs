@@ -170,6 +170,13 @@ pub fn kernel_config(
         need("IPV6", "y", "networking.enableIPv6");
     }
 
+    if facts.get("firewall").is_some_and(|fw| *fw != Json::Null) {
+        let why = "networking.firewall: the compiled input rules accept established connections";
+        need("NETFILTER", "y", why);
+        need("NETFILTER_ADVANCED", "y", why);
+        need("NF_CONNTRACK", "y", why);
+    }
+
     let surface = "reached through arguments of calls the closure makes; not yet decided per closure";
     for option in py::split(SYSCALL_SURFACE) {
         // An IPC namespace has nothing in it unless one of the two IPC

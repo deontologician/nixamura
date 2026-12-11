@@ -12,6 +12,7 @@
  * The counters are plain words updated without locking: totals can be a
  * little short under contention. They are for measurement, not accounting.
  */
+#include <linux/atomic.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
@@ -26,6 +27,11 @@ extern unsigned long nxm_sc_hits[];
 extern unsigned long nxm_sc_cost[], nxm_sc_timed[];
 extern unsigned long nxm_sc_misses[];
 extern const char *const nxm_sc_names[];
+
+#ifdef CONFIG_NF_CONNTRACK
+/* What the compiled firewall (nixamura.h, closure.c) did with packets. */
+atomic_long_t nxm_fw_accepted, nxm_fw_dropped;
+#endif
 
 static unsigned int report_seconds;
 
@@ -68,6 +74,10 @@ static void nxm_report(struct work_struct *work)
 			pr_warn("nixamura: specialized call %s missed %lu times (%lu hits)\n",
 				nxm_sc_names[i], m, h);
 	}
+#ifdef CONFIG_NF_CONNTRACK
+	pr_info("nixamura: firewall: %ld packets accepted, %ld dropped\n",
+		atomic_long_read(&nxm_fw_accepted), atomic_long_read(&nxm_fw_dropped));
+#endif
 	pr_info("nixamura: specialized calls: %lu hits, %lu misses, %u of %u entries used\n",
 		hits, misses, used, nxm_sc_count);
 	for (unsigned int i = 0; i < nxm_sc_count; i++) {

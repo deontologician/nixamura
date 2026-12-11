@@ -21,6 +21,7 @@
 {
   lib,
   config,
+  options,
   pkgs,
   # Return only the ids of the assumptions this configuration needs.
   idsOnly ? false,
@@ -81,6 +82,7 @@ let
     "SetCredential"
     "PIDFile"
     "PermissionsStartOnly"
+    "BusName"
     "RootDirectory"
     "RootDirectoryStartOnly"
     "BindPaths"
@@ -566,6 +568,7 @@ let
             "notify-reload"
             "oneshot"
             "forking"
+            "dbus"
           ])
         ) (p "Type=${type} is not supported")
         ++ optional (
@@ -631,6 +634,11 @@ let
       assumptions =
         optional (sandboxing != { }) (
           a "sandboxing" "behaves the same without its systemd sandboxing" sandboxing
+        )
+        ++ optional (type == "dbus") (
+          a "message-bus"
+            "works without a D-Bus system bus, which the image does not run, and counts as started when its program starts, not when it takes its bus name"
+            { }
         )
         ++ optional (reload != { }) (a "reload" "is never reloaded" reload)
         ++ optional (stop != { }) (
@@ -885,14 +893,50 @@ let
       guard = "none";
     }
   ]
-  ++ optional config.networking.firewall.enable {
-    id = "firewall";
+  ++ optional (fw.enable && (fw.checkReversePath != false || fw.logRefusedConnections)) {
+    id = "firewall-extras";
     statement =
-      "The NixOS firewall is not carried. Only the appliance's own sockets listen, so open "
-      + "ports are the same, but a closed port answers with a reset instead of dropping the packet.";
+      "The firewall's input rules are compiled into the image; its reverse-path filter "
+      + "and its logging of refused connections are not.";
     source = "networking.firewall";
-    guard = "none yet; planned: compile the ruleset into the image";
+    guard = "none";
   };
+
+  # networking.firewall as NixOS's input chain applies it: loopback and
+  # trusted interfaces, established and related connections, the allowed
+  # ports, ping, and IPv6's control messages. Everything else is dropped.
+  fw = config.networking.firewall;
+  fwPorts = i: {
+    tcp = i.allowedTCPPorts;
+    udp = i.allowedUDPPorts;
+    tcpRanges = map (r: [ r.from r.to ]) i.allowedTCPPortRanges;
+    udpRanges = map (r: [ r.from r.to ]) i.allowedUDPPortRanges;
+  };
+  firewall =
+    if !fw.enable then
+      null
+    else
+      {
+        trusted = fw.trustedInterfaces;
+        ping = fw.allowPing;
+        ports = fwPorts fw;
+        interfaces = mapAttrs (_: fwPorts) fw.interfaces;
+      };
+  fwOwn = option: lib.all (file: hasPrefix "${toString pkgs.path}/nixos/" (toString file)) option.files;
+  firewallProblems = optionals fw.enable (
+    optional (config.networking.nftables.enable or false) "networking.nftables is not supported; the firewall is compiled from the networking.firewall options"
+    # NixOS's own modules put clean-up commands for features that are off
+    # into these two options; only text from elsewhere is a rule we lack.
+    ++ optional (
+      !(fwOwn options.networking.firewall.extraCommands && fwOwn options.networking.firewall.extraStopCommands)
+    ) "networking.firewall.extraCommands and extraStopCommands are not supported"
+    ++ optional config.networking.nat.enable "networking.nat is not supported"
+    ++ optional ((fw.extraInputRules or "") != "") "networking.firewall.extraInputRules is not supported"
+    ++ optional fw.rejectPackets "networking.firewall.rejectPackets is not supported; refused packets are dropped"
+    ++ optional (fw.pingLimit != null) "networking.firewall.pingLimit is not supported"
+    ++ optional (fw.filterForward or false) "networking.firewall.filterForward is not supported"
+    ++ optional (fw.extraPackages != [ ]) "networking.firewall.extraPackages is not supported"
+  );
 
   assumptions = systemAssumptions ++ concatMap (s: s.assumptions) services;
   unacknowledged = builtins.filter (a: !(elem a.id cfg.assume)) assumptions;
@@ -909,6 +953,7 @@ let
     ) "exactly one interface with one static IPv4 address is supported"
     ++ optional (config.networking.defaultGateway == null) "networking.defaultGateway must be set"
     ++ closureProblems
+    ++ firewallProblems
     ++ map (n: "nixamura.etc lists '${n}', which is not in environment.etc") (
       builtins.filter (n: !(config.environment.etc ? ${n})) cfg.etc
     )
@@ -940,6 +985,7 @@ else
       defaultGateway = config.networking.defaultGateway.address;
       ipv6 = config.networking.enableIPv6;
     };
+    inherit firewall;
     services = map (s: s.carried) services;
     roots = cfg.services;
     # Paths every NixOS program may assume, as symlinks into the store.

@@ -132,7 +132,7 @@ fn unit_settings_resolve() {
     assert_eq!((svc.umask, svc.restart.as_str(), svc.restart_ms), (0o027, "always", 2000));
     assert_eq!(service(&[]).unwrap().restart_ms, DEFAULT_RESTART_MS);
     assert!(service(&[("DynamicUser", Json::Bool(true))]).is_err());
-    assert!(service(&[("Type", s("dbus"))]).is_err());
+    assert!(service(&[("Type", s("socket"))]).is_err());
     assert!(service(&[("Type", s("forking")), ("Restart", s("always"))]).unwrap().forking);
     assert!(service(&[("Restart", s("on-watchdog"))]).is_err());
     let lim = service(&[
@@ -163,7 +163,7 @@ fn unit_settings_resolve() {
 fn unit_errors_say_what_is_wrong() {
     let error = |settings: &[(&str, Json)]| service(settings).unwrap_err();
     assert_eq!(error(&[("DynamicUser", Json::Bool(true))]), "service svc: settings not understood: DynamicUser");
-    assert_eq!(error(&[("Type", s("dbus"))]), "service svc: Type=dbus is not supported");
+    assert_eq!(error(&[("Type", s("socket"))]), "service svc: Type=socket is not supported");
     assert_eq!(error(&[("Restart", s("on-watchdog"))]), "service svc: Restart=on-watchdog is not supported");
     assert_eq!(error(&[("SuccessExitStatus", s("TEMPFAIL"))]), "service svc: cannot parse exit status 'TEMPFAIL'");
     assert_eq!(error(&[("RuntimeDirectory", s("a/../b"))]), "service svc: RuntimeDirectory=a/../b is not supported");

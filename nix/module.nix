@@ -3,6 +3,7 @@
 # config.system.build.nixamura.image.
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -142,5 +143,5 @@
 
   # Like system.build.vm or system.build.toplevel: another way to realise
   # this configuration. Attributes: facts, residual, image, run.
-  config.system.build.nixamura = import ./default.nix { inherit pkgs lib config; };
+  config.system.build.nixamura = import ./default.nix { inherit pkgs lib config options; };
 }

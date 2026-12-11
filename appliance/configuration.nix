@@ -28,7 +28,7 @@
     "name-service"
     "locale-and-time-zone"
     "logging"
-    "firewall"
+    "firewall-extras"
     "service/nginx/sandboxing"
     "service/nginx/reload"
     "service/nginx/start-limit"

@@ -40,6 +40,18 @@
 #include <linux/oom.h>
 #include <net/sock.h>
 #include <net/net_namespace.h>
+#ifdef CONFIG_NF_CONNTRACK
+#include <linux/icmp.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/netfilter_ipv6.h>
+#include <net/ip.h>
+#include <net/ipv6.h>
+#include <net/ndisc.h>
+#include <net/netfilter/nf_conntrack.h>
+#endif
 #include "../exit.h"
 #include "../../fs/internal.h"
 
@@ -594,6 +606,114 @@ static inline int nxm_supervise_forked(void)
 		status = wo.wo_stat;
 	}
 }
+
+#ifdef CONFIG_NF_CONNTRACK
+/*
+ * networking.firewall. The generated nixamura_firewall() is the rule set;
+ * these are the tests it is made of. It runs where NixOS's input chain
+ * does: on packets addressed to this host, after connection tracking.
+ */
+extern atomic_long_t nxm_fw_accepted, nxm_fw_dropped;
+
+static inline unsigned int nxm_fw_accept(void)
+{
+	atomic_long_inc(&nxm_fw_accepted);
+	return NF_ACCEPT;
+}
+
+static inline unsigned int nxm_fw_drop(void)
+{
+	atomic_long_inc(&nxm_fw_dropped);
+	return NF_DROP;
+}
+
+/* -m conntrack --ctstate ESTABLISHED,RELATED */
+static inline bool nxm_fw_established(const struct sk_buff *skb)
+{
+	enum ip_conntrack_info ctinfo;
+
+	if (!nf_ct_get(skb, &ctinfo))
+		return false;
+	return ctinfo == IP_CT_ESTABLISHED || ctinfo == IP_CT_RELATED ||
+	       ctinfo == IP_CT_ESTABLISHED_REPLY || ctinfo == IP_CT_RELATED_REPLY;
+}
+
+struct nxm_fw_pkt {
+	u8 proto;
+	u8 icmp;		/* ICMP or ICMPv6 type */
+	u16 dport;		/* TCP or UDP */
+	bool link_local;	/* IPv6 destination in fe80::/10 */
+};
+
+/* False if the packet is too short to say what it is. */
+static inline bool nxm_fw_parse(const struct sk_buff *skb, u8 pf, struct nxm_fw_pkt *p)
+{
+	unsigned int off;
+	__be16 _ports[2];
+	const __be16 *ports;
+	const u8 *type;
+	u8 _type;
+
+	memset(p, 0, sizeof(*p));
+	if (pf == NFPROTO_IPV4) {
+		p->proto = ip_hdr(skb)->protocol;
+		off = ip_hdrlen(skb);
+		/* Connection tracking has reassembled fragments by now. */
+		if (ip_is_fragment(ip_hdr(skb)))
+			return false;
+	} else {
+#if IS_ENABLED(CONFIG_IPV6)
+		const struct in6_addr *to = &ipv6_hdr(skb)->daddr;
+		int proto;
+
+		off = 0;
+		proto = ipv6_find_hdr(skb, &off, -1, NULL, NULL);
+		if (proto < 0)
+			return false;
+		p->proto = proto;
+		p->link_local = to->s6_addr[0] == 0xfe && (to->s6_addr[1] & 0xc0) == 0x80;
+#else
+		return false;
+#endif
+	}
+	switch (p->proto) {
+	case IPPROTO_TCP:
+	case IPPROTO_UDP:
+		ports = skb_header_pointer(skb, off, sizeof(_ports), _ports);
+		if (!ports)
+			return false;
+		p->dport = ntohs(ports[1]);
+		break;
+	case IPPROTO_ICMP:
+	case IPPROTO_ICMPV6:
+		type = skb_header_pointer(skb, off, sizeof(_type), &_type);
+		if (!type)
+			return false;
+		p->icmp = *type;
+		break;
+	}
+	return true;
+}
+
+/* Install the rule set. Without it the image would be open, so no fallback. */
+static inline void nxm_firewall(nf_hookfn *rules, bool ipv6)
+{
+	static struct nf_hook_ops ops[] = {
+		{ .pf = NFPROTO_IPV4, .hooknum = NF_INET_LOCAL_IN, .priority = NF_IP_PRI_FILTER },
+		{ .pf = NFPROTO_IPV6, .hooknum = NF_INET_LOCAL_IN, .priority = NF_IP6_PRI_FILTER },
+	};
+	int err;
+
+	ops[0].hook = rules;
+	ops[1].hook = rules;
+	err = nf_ct_netns_get(&init_net, ipv6 ? NFPROTO_INET : NFPROTO_IPV4);
+	if (!err)
+		err = nf_register_net_hooks(&init_net, ops, ipv6 ? 2 : 1);
+	if (err)
+		panic("nixamura: cannot install the firewall (%d)", err);
+	pr_info("nixamura: firewall installed\n");
+}
+#endif /* CONFIG_NF_CONNTRACK */
 
 /* Wait-status tests for the restart policy. */
 static inline bool nxm_exited(int status, int code)
