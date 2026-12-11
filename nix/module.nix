@@ -1,5 +1,12 @@
-# NixOS options that mark a configuration as a nixamura appliance.
-{ lib, ... }:
+# The nixamura NixOS module. This is the project's interface: import it into
+# any NixOS configuration, name the appliance's services, and build
+# config.system.build.nixamura.image.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 {
   options.nixamura = {
     services = lib.mkOption {
@@ -25,4 +32,8 @@
       '';
     };
   };
+
+  # Like system.build.vm or system.build.toplevel: another way to realise
+  # this configuration. Attributes: facts, residual, image, run.
+  config.system.build.nixamura = import ./default.nix { inherit pkgs lib config; };
 }

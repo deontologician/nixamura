@@ -1,13 +1,14 @@
-# The pipeline: NixOS configuration -> facts -> residual source -> image.
+# The pipeline: evaluated NixOS configuration -> facts -> residual source ->
+# image. Called by nix/module.nix, which exposes the result as
+# config.system.build.nixamura.
 {
   pkgs,
   lib,
-  nixos,
+  config,
 }:
 let
   factsAttrs = import ./facts.nix {
-    inherit lib;
-    inherit (nixos) config pkgs;
+    inherit lib config pkgs;
   };
 
   # The long-term kernel release the project is pinned to.

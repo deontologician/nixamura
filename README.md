@@ -11,7 +11,7 @@ image in QEMU and compare it against stock NixOS.
 
 ## The appliance
 
-`appliance/configuration.nix` is ordinary NixOS: nginx on port 80 as a reverse
+`appliance/configuration.nix` is an ordinary NixOS module: nginx on port 80 as a reverse
 proxy in front of a Python hello-world server on `127.0.0.1:8000`. The only
 nixamura-specific line names the services that make up the appliance:
 
@@ -67,23 +67,39 @@ be discharged.
 
 ## Using it
 
-```sh
-nix build path:.#image          # the specialized image: result/bzImage
-nix run path:.#run              # boot it in QEMU; then: curl http://127.0.0.1:8080/
-nix build path:.#residual       # just the generated source, to read
-nix build path:.#baseline-vm    # the same appliance as stock NixOS, for comparison
-nix flake check -L path:.       # generator tests plus two QEMU boot tests
+The input language is NixOS modules. The interface is one module,
+`nix/module.nix`: import it into a NixOS configuration, set
+`nixamura.services`, and the specialized image appears next to the usual
+build products:
+
+```nix
+{
+  imports = [ /path/to/nixamura/nix/module.nix ];
+  nixamura.services = [ "hello" "nginx" ];
+}
+# then build: config.system.build.nixamura.image
+# also there: .facts, .residual, .run
 ```
 
-The `path:` prefix matters: this repository uses SHA-256 object ids, which
-Nix (2.34 at the time of writing) cannot read, so the usual `.#image` form
-fails with "unknown object format". `path:.` makes Nix read the directory
-without going through git.
+How the module reaches you is up to you. `default.nix` works with plain
+`nix-build`; `flake.nix` is a thin wrapper that exports the same module as
+`nixosModules.default`, for flakes or flake-parts.
 
-Building the image takes about five minutes from scratch on four cores. Any
-NixOS configuration that imports `nixosModules.default` and sets
-`nixamura.services` can be passed to `lib.x86_64-linux.specialize`, which
-returns the same `{ facts, residual, image, run }` set.
+For the example appliance in this repository:
+
+```sh
+nix-build -A image          # the specialized image: result/bzImage
+$(nix-build -A run)/bin/nixamura-run   # boot it; then: curl http://127.0.0.1:8080/
+nix-build -A residual       # just the generated source, to read
+nix-build -A baseline-vm    # the same appliance as stock NixOS, for comparison
+nix-build -A checks         # generator tests plus two QEMU boot tests
+```
+
+The flake equivalents are `nix build path:.#image`, `nix flake check path:.`
+and so on. The `path:` prefix is needed because this repository uses SHA-256
+object ids, which Nix 2.34 cannot read through its git fetcher.
+
+Building the image takes about five minutes from scratch on four cores.
 
 ## Results
 
@@ -144,9 +160,11 @@ programs in one address space.
 
 ```
 appliance/           the NixOS appliance and its hello-world server
-nix/module.nix       the nixamura.* NixOS options
+nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
 nix/default.nix      facts -> residual -> image -> run script
+default.nix          plain-Nix entry point for the example and tests
+flake.nix            optional wrapper around default.nix
 nix/baseline-vm.nix  stock NixOS guest used as the baseline
 gen/nixamura_gen.py  generator
 kernel/nixamura/     in-kernel helpers, Kconfig and Makefile for closure.c
