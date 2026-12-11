@@ -68,7 +68,7 @@ fn exec_lines_parse() {
     );
     assert_eq!(exec_lines(Some(list(&["/bin/a", "", "/bin/b"]))), strings(&["/bin/b"]));
     for bad in [
-        "@/bin/a b",
+        ":/bin/a b",
         "/bin/a $MAINPID",
         "/bin/a ${UNSET}",
         "/bin/a %q/x",
@@ -85,7 +85,8 @@ fn exec_lines_parse() {
 fn exec_line_errors_say_what_is_wrong() {
     let none = BTreeMap::new();
     let error = |line| parse_command(line, "t", &none, None).unwrap_err();
-    assert_eq!(error("@/bin/a b"), "t: executable prefix '@' is not supported");
+    assert_eq!(error(":/bin/a b"), "t: executable prefix ':' is not supported");
+    assert_eq!(parse_command("@/bin/a b c", "t", &none, None).unwrap(), (vec!["/bin/a".to_string(), "b".into(), "c".into()], vec!["NXM_ARGV0"]));
     assert_eq!(error("/bin/a $MAINPID"), "t: $MAINPID is not set by the unit, so its value is not static");
     assert_eq!(error("/bin/a %q/x"), "t: specifier %q is not supported");
     assert_eq!(error("/bin/a ; /bin/b"), "t: ';' command separators are not supported");
@@ -132,7 +133,7 @@ fn unit_settings_resolve() {
     assert_eq!(service(&[]).unwrap().restart_ms, DEFAULT_RESTART_MS);
     assert!(service(&[("DynamicUser", Json::Bool(true))]).is_err());
     assert!(service(&[("Type", s("dbus"))]).is_err());
-    assert!(service(&[("Type", s("forking"))]).unwrap().waited);
+    assert!(service(&[("Type", s("forking")), ("Restart", s("always"))]).unwrap().forking);
     assert!(service(&[("Restart", s("on-watchdog"))]).is_err());
     let lim = service(&[
         ("Restart", s("on-failure")),

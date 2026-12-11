@@ -145,9 +145,40 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
         w!(out, "static const gid_t {ident}_groups[] = {{ {} }};", gids.join(", "));
     }
     w!(out, "");
+    if let Some(root) = &svc.root {
+        w!(out, "/* RootDirectory={}: a mount namespace of the thread's own, then its root. */", root.dir);
+        w!(out, "static int {ident}_root(void)");
+        w!(out, "{{");
+        w!(out, "\tint err = nxm_private_mounts();");
+        w!(out, "");
+        for bind in &root.binds {
+            let call = format!(
+                "nxm_bind({}, {}, {})",
+                c_string(&bind.source),
+                c_string(&format!("{}{}", root.dir, bind.target)),
+                bind.read_only
+            );
+            if bind.optional {
+                w!(out, "\tif (!err && nxm_path_exists({}))", c_string(&bind.source));
+                w!(out, "\t\terr = {call};");
+            } else {
+                w!(out, "\terr = err ?: {call};");
+            }
+        }
+        w!(out, "\terr = err ?: nxm_chroot({});", c_string(&root.dir));
+        w!(out, "\tif (err)");
+        w!(out, "\t\tpr_err(\"nixamura: {name}: cannot enter RootDirectory={} (%d)\\n\", err);", root.dir);
+        w!(out, "\treturn err;");
+        w!(out, "}}");
+        w!(out, "");
+    }
     w!(out, "/* The unit's execution context, applied to a thread about to exec. */");
     w!(out, "static int {ident}_enter(bool privileged)");
     w!(out, "{{");
+    if svc.root.as_ref().is_some_and(|root| !root.start_only) {
+        w!(out, "\tif (!privileged && {ident}_root())");
+        w!(out, "\t\treturn -ENOENT;");
+    }
     for (resource, soft, hard) in &svc.rlimits {
         w!(out, "\tnxm_rlimit(RLIMIT_{resource}, {soft}, {hard});");
     }
@@ -185,18 +216,20 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
     w!(out, "");
 
     let oneshot = svc.waited;
+    // The start command of a oneshot or a forking unit runs to completion.
+    let runs = oneshot || svc.forking;
     let label = |stage: &str, commands: &[Command]| -> Vec<(String, Command)> {
         commands.iter().enumerate().map(|(index, cmd)| (format!("{stage}{index}"), cmd.clone())).collect()
     };
     let mut steps = label("pre", &svc.pre);
-    if oneshot {
+    if runs {
         steps.extend(label("start", &svc.start));
     }
     let posts = label("post", &svc.post);
     for (label, cmd) in steps.iter().chain(&posts) {
         emit_command(out, svc, label, cmd);
     }
-    if !oneshot {
+    if !runs {
         w!(out, "static const char *const {ident}_argv[] = {{");
         for arg in &svc.argv {
             w!(out, "\t{},", c_string(arg));
@@ -211,20 +244,31 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
     w!(out, "\tnxm_setsid();");
     w!(out, "\tnxm_stdin_null();");
     for (label, _) in &steps {
+        if svc.forking && label == "start0" {
+            w!(out, "\tnxm_subreaper();");
+        }
         w!(out, "\tif (nxm_run(&{ident}_{label}))");
         w!(out, "\t\tgoto fail;");
     }
-    if oneshot {
+    if svc.forking {
+        w!(out, "\tnxm_started(&{u}, false);");
+        w!(out, "\tdo_exit(nxm_supervise_forked());");
+    } else if oneshot {
         w!(out, "\tnxm_started(&{u}, false);");
         w!(out, "\tdo_exit(0);");
     } else {
         let privileged = svc.start[0].flags.contains(&"NXM_PRIVILEGED");
+        if !privileged && svc.root.as_ref().is_some_and(|root| root.start_only) {
+            w!(out, "\tif ({ident}_root())");
+            w!(out, "\t\tgoto fail;");
+        }
         w!(out, "\tif ({ident}_enter({privileged}))");
         w!(out, "\t\tgoto fail;");
         w!(out, "\tnxm_started(&{u}, false);");
-        w!(out, "\treturn nxm_exec({}, {ident}_argv, {ident}_envp);", c_string(name));
+        let skip = usize::from(svc.start[0].flags.contains(&"NXM_ARGV0"));
+        w!(out, "\treturn nxm_exec({}, {ident}_argv[0], {ident}_argv + {skip}, {ident}_envp);", c_string(name));
     }
-    if !steps.is_empty() || !oneshot {
+    if !steps.is_empty() || !runs {
         w!(out, "fail:");
         w!(out, "\tnxm_started(&{u}, true);");
         w!(out, "\tdo_exit(1 << 8);");
@@ -296,7 +340,7 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
         w!(out, "\t\tpr_err(\"nixamura: {name} failed (status 0x%x)\\n\", status);");
         w!(out, "\t\t{u}.failed = true;");
         w!(out, "\t}}");
-    } else if svc.sync || svc.kind == "notify" || !posts.is_empty() {
+    } else if svc.sync || svc.forking || svc.kind == "notify" || !posts.is_empty() {
         w!(out, "\tif (!nxm_wait_started(&{u}))");
         w!(out, "\t\treturn;");
     }

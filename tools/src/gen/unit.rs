@@ -109,6 +109,8 @@ pub fn parse_command(
         match prefix {
             '-' => flags.insert("NXM_IGNORE_FAILURE"),
             '+' => flags.insert("NXM_PRIVILEGED"),
+            // The first word is the program, the second its argv[0].
+            '@' => flags.insert("NXM_ARGV0"),
             _ => {
                 let prefix = py::repr(&prefix.to_string());
                 return Err(format!("{where_}: executable prefix {prefix} is not supported"));
@@ -456,6 +458,8 @@ pub struct Service {
     pub oom_score_adj: Option<i64>,
     pub cwd: Option<String>,
     pub cwd_optional: bool,
+    /// RootDirectory=, with what is bound into it.
+    pub root: Option<Root>,
     /// (name, soft, hard)
     pub rlimits: Vec<(String, String, String)>,
     /// (path, mode); no mode for a parent systemd creates root-owned, 0755.
@@ -467,13 +471,32 @@ pub struct Service {
     pub pre: Vec<Command>,
     pub start: Vec<Command>,
     pub post: Vec<Command>,
-    /// Started when its launcher exits, rather than supervised.
+    /// A oneshot: done when its commands have run, and not supervised.
     pub waited: bool,
+    /// Type=forking: started when its launcher exits; what the launcher
+    /// leaves running is supervised.
+    pub forking: bool,
     /// C expressions, all of which must hold.
     pub conditions: Vec<String>,
     pub argv: Vec<String>,
     /// Another unit is ordered after this one. Set by order_services.
     pub sync: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bind {
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Root {
+    pub dir: String,
+    /// RootDirectoryStartOnly=: the main command only.
+    pub start_only: bool,
+    pub binds: Vec<Bind>,
 }
 
 /// The names in a list of units, without the ".service" suffix.
@@ -538,8 +561,8 @@ impl Service {
         if !["simple", "notify", "oneshot", "forking"].contains(&kind.as_str()) {
             return Err(format!("{where_}: Type={kind} is not supported"));
         }
-        // PIDFile is only needed to supervise, and forking units are not
-        // restarted.
+        // A forking unit is supervised through the processes its launcher
+        // leaves behind, so PIDFile is not needed.
         for ignored in [
             "NotifyAccess",
             "PIDFile",
@@ -645,6 +668,64 @@ impl Service {
                 env.insert(var.to_string(), paths.join(":"));
             }
         }
+        // RootDirectory= and the bind mounts into it. The mount points are
+        // made in the image; the mounts themselves are made in a private
+        // mount namespace each time a process of the unit starts.
+        let start_only = sc.remove("RootDirectoryStartOnly").is_some_and(|value| py::truthy(&value));
+        let api = sc.remove("MountAPIVFS").is_some_and(|value| py::truthy(&value));
+        let mut binds = Vec::new();
+        if api {
+            for dir in ["/proc", "/sys", "/dev", "/run"] {
+                binds.push(Bind { source: dir.into(), target: dir.into(), read_only: false, optional: false });
+            }
+        }
+        for (key, read_only) in [("BindPaths", false), ("BindReadOnlyPaths", true)] {
+            for item in as_list(sc.remove(key)) {
+                let item = expand_specifiers(&py::to_str(&item), &spec, where_)?;
+                let (optional, item) = match item.strip_prefix('-') {
+                    Some(rest) => (true, rest.to_string()),
+                    None => (false, item),
+                };
+                let parts: Vec<&str> = item.split(':').collect();
+                let (source, target) = match parts[..] {
+                    [source] => (source, source),
+                    [source, target] | [source, target, "rbind"] => (source, target),
+                    _ => return Err(format!("{where_}: {key}={item} is not supported")),
+                };
+                let plain = |path: &str| path.starts_with('/') && !path.split('/').any(|part| part == "." || part == "..");
+                if !plain(source) || !plain(target) {
+                    return Err(format!("{where_}: {key}={item} must name absolute paths"));
+                }
+                binds.push(Bind { source: source.into(), target: target.trim_end_matches('/').into(), read_only, optional });
+            }
+        }
+        let mut root = None;
+        match sc.remove("RootDirectory").filter(|value| *value != Json::Null) {
+            Some(value) => {
+                let dir = expand_specifiers(&py::to_str(&value), &spec, where_)?;
+                let dir = dir.trim_end_matches('/').to_string();
+                if !dir.starts_with('/') || dir.is_empty() {
+                    return Err(format!("{where_}: RootDirectory={dir} must be an absolute path other than /"));
+                }
+                // The programs, and every path the build fixed, are in the
+                // store: it has to be the same store inside the root.
+                if !binds.iter().any(|b| b.source == b.target && !b.optional && ["/", "/nix", "/nix/store"].contains(&b.target.as_str())) {
+                    return Err(format!("{where_}: RootDirectory={dir} without /nix/store bound into it is not supported"));
+                }
+                for bind in &binds {
+                    let parts: Vec<&str> = bind.target.split('/').filter(|part| !part.is_empty()).collect();
+                    for depth in 1..=parts.len() {
+                        dirs.push((format!("{dir}/{}", parts[..depth].join("/")), None));
+                    }
+                }
+                root = Some(Root { dir, start_only, binds });
+            }
+            None if !binds.is_empty() || start_only => {
+                return Err(format!("{where_}: bind mounts without RootDirectory= are not supported"));
+            }
+            None => {}
+        }
+
         // Credentials are files fixed at build time, so they go in the image.
         let mut credentials = Vec::new();
         for item in as_list(sc.remove("SetCredential")) {
@@ -702,9 +783,11 @@ impl Service {
         if kind != "oneshot" && start.len() != 1 {
             return Err(format!("{where_}: exactly one ExecStart is required for Type={kind}"));
         }
-        // A forking unit is started when its launcher exits, like a oneshot;
-        // the daemon it leaves behind is reparented to PID 1.
-        let waited = kind == "oneshot" || kind == "forking";
+        let waited = kind == "oneshot";
+        let forking = kind == "forking";
+        if (waited || forking) && root.as_ref().is_some_and(|root| root.start_only) {
+            return Err(format!("{where_}: RootDirectoryStartOnly= with Type={kind} is not supported"));
+        }
         if waited && restart != "no" {
             return Err(format!("{where_}: Restart= with Type={kind} is not supported"));
         }
@@ -772,6 +855,7 @@ impl Service {
             oom_score_adj,
             cwd,
             cwd_optional,
+            root,
             rlimits,
             dirs,
             env,
@@ -782,6 +866,7 @@ impl Service {
             start,
             post,
             waited,
+            forking,
             conditions,
             argv,
             sync: false,

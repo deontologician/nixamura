@@ -81,6 +81,11 @@ let
     "SetCredential"
     "PIDFile"
     "PermissionsStartOnly"
+    "RootDirectory"
+    "RootDirectoryStartOnly"
+    "BindPaths"
+    "BindReadOnlyPaths"
+    "MountAPIVFS"
   ]
   ++
     concatMap
@@ -563,9 +568,6 @@ let
             "forking"
           ])
         ) (p "Type=${type} is not supported")
-        ++ optional (type == "forking" && (sc.Restart or "no") != "no") (
-          p "Type=forking with Restart=${sc.Restart} is not supported"
-        )
         ++ optional (
           !(elem (sc.Restart or "no") [
             "no"

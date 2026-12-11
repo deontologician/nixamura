@@ -41,6 +41,7 @@
 #include <net/sock.h>
 #include <net/net_namespace.h>
 #include "../exit.h"
+#include "../../fs/internal.h"
 
 #define NXM_CAP(c) (1ULL << (c))
 
@@ -154,6 +155,60 @@ nomem:
 }
 
 /* Each service leads its own session and process group, as under systemd. */
+/*
+ * RootDirectory= and bind mounts. The calling thread gets a mount namespace
+ * of its own, in which nothing it mounts is seen by anyone else; the unit's
+ * paths are bound under the new root; then the thread's root moves there.
+ * Everything the thread execs and forks inherits both.
+ */
+static inline int nxm_private_mounts(void)
+{
+	struct path root;
+	int err = ksys_unshare(CLONE_NEWNS);
+
+	if (err)
+		return err;
+	err = kern_path("/", LOOKUP_FOLLOW, &root);
+	if (err)
+		return err;
+	err = path_mount(NULL, &root, NULL, MS_REC | MS_PRIVATE, NULL);
+	path_put(&root);
+	return err;
+}
+
+static inline int nxm_bind(const char *source, const char *target, bool read_only)
+{
+	struct path path;
+	int err = kern_path(target, LOOKUP_FOLLOW, &path);
+
+	if (err)
+		return err;
+	err = path_mount(source, &path, NULL, MS_BIND | MS_REC, NULL);
+	path_put(&path);
+	if (err || !read_only)
+		return err;
+	/* The same name now leads to the new mount. */
+	err = kern_path(target, LOOKUP_FOLLOW, &path);
+	if (err)
+		return err;
+	err = path_mount(NULL, &path, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
+	path_put(&path);
+	return err;
+}
+
+static inline int nxm_chroot(const char *dir)
+{
+	struct path path;
+	int err = kern_path(dir, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
+
+	if (err)
+		return err;
+	set_fs_root(current->fs, &path);
+	set_fs_pwd(current->fs, &path);
+	path_put(&path);
+	return 0;
+}
+
 static inline void nxm_setsid(void)
 {
 	ksys_setsid();
@@ -256,19 +311,20 @@ static inline void nxm_started(struct nxm_unit *unit, bool failed)
  * success; the thread function must then return so the thread drops into
  * user mode at the program's entry point.
  */
-static inline int nxm_exec(const char *name, const char *const *argv,
-			   const char *const *envp)
+static inline int nxm_exec(const char *name, const char *path,
+			   const char *const *argv, const char *const *envp)
 {
-	int err = kernel_execve(argv[0], argv, envp);
+	int err = kernel_execve(path, argv, envp);
 
 	if (!err)
 		return 0;
-	pr_err("nixamura: %s: exec %s failed (%d)\n", name, argv[0], err);
+	pr_err("nixamura: %s: exec %s failed (%d)\n", name, path, err);
 	do_exit(127 << 8);
 }
 
 #define NXM_PRIVILEGED		1	/* "+" prefix: run as root */
 #define NXM_IGNORE_FAILURE	2	/* "-" prefix */
+#define NXM_ARGV0		4	/* "@" prefix: argv[0] is the program, argv[1] its argv[0] */
 
 struct nxm_cmd {
 	const char *name;
@@ -290,7 +346,8 @@ static inline int nxm_cmd_thread(void *arg)
 		       cmd->name, cmd->argv[0], err);
 		do_exit(126 << 8);
 	}
-	return nxm_exec(cmd->name, cmd->argv, cmd->envp);
+	return nxm_exec(cmd->name, cmd->argv[0],
+			cmd->argv + !!(cmd->flags & NXM_ARGV0), cmd->envp);
 }
 
 /*
@@ -476,6 +533,65 @@ static inline pid_t nxm_reap(int *status, void (*idle)(void))
 			*status = wo.wo_stat;
 			return pid;
 		}
+	}
+}
+
+/*
+ * Type=forking. The unit's thread stays behind as the parent of whatever
+ * the launcher leaves running: marked a subreaper before the launcher
+ * starts, it inherits the daemon when the launcher exits. systemd, given no
+ * PIDFile, considers such a unit alive while its control group has
+ * processes; here it is alive while the thread has children. The thread
+ * then exits with the last child's wait status, so PID 1 applies the
+ * restart policy as it does to any other main process.
+ */
+static inline void nxm_subreaper(void)
+{
+	current->signal->is_child_subreaper = 1;
+}
+
+static inline void nxm_kill_children(void)
+{
+	struct task_struct *p;
+
+	read_lock(&tasklist_lock);
+	list_for_each_entry(p, &current->children, sibling)
+		send_sig(SIGKILL, p, 1);
+	read_unlock(&tasklist_lock);
+}
+
+static inline int nxm_supervise_forked(void)
+{
+	int status = 0;
+
+	for (;;) {
+		struct wait_opts wo = {
+			.wo_type = PIDTYPE_MAX,
+			.wo_flags = WEXITED | __WALL,
+		};
+		long pid;
+
+		init_waitqueue_entry(&wo.child_wait, current);
+		add_wait_queue(&current->signal->wait_chldexit, &wo.child_wait);
+		for (;;) {
+			set_current_state(TASK_INTERRUPTIBLE);
+			pid = __do_wait(&wo);
+			if (pid != -ERESTARTSYS)
+				break;
+			if (signal_pending(current)) {
+				/* The unit is being stopped: take the daemon along. */
+				if (fatal_signal_pending(current))
+					nxm_kill_children();
+				flush_signals(current);
+			}
+			schedule();
+		}
+		__set_current_state(TASK_RUNNING);
+		remove_wait_queue(&current->signal->wait_chldexit, &wo.child_wait);
+
+		if (pid <= 0)
+			return status;
+		status = wo.wo_stat;
 	}
 }
 

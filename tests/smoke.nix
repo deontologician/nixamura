@@ -47,6 +47,29 @@
     port = 80;
     probe = "http:/";
   };
+  vsftpd = {
+    module = {
+      services.vsftpd.enable = true;
+    };
+    port = 21;
+    probe = "banner:220";
+  };
+  # RootDirectory= with bind mounts. Asked for a web page, tor's SOCKS port
+  # answers in HTTP that it is not an HTTP proxy.
+  tor = {
+    module = {
+      services.tor.enable = true;
+      services.tor.client.enable = true;
+      services.tor.settings.SOCKSPort = [
+        {
+          addr = "0.0.0.0";
+          port = 9050;
+        }
+      ];
+    };
+    port = 9050;
+    probe = "http:/";
+  };
   memcached = {
     module = {
       services.memcached.enable = true;

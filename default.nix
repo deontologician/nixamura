@@ -37,6 +37,7 @@ let
   ];
   nixamura = appliance.config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
+  forkingTest = (evalNixos [ ./tests/forking.nix ]).config.system.build.nixamura;
   fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
   deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
@@ -132,6 +133,8 @@ in
         "${nixamura.image}/bzImage ${./tests/expected-response.txt} ${nixamura.image}/special.json ${./tests/boot-test.sh}";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
+    # The same service behind a launcher that forks and exits.
+    forking = qemuTest "forking" ./tests/restart-test.sh "${forkingTest.image}/bzImage";
     # A program that opens a path fixed at compile time: the sealed store,
     # opens without a path walk, reads from bytes carried in the kernel.
     fixed =

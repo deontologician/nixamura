@@ -238,14 +238,15 @@ Compiled into the image:
 
 | Area | Supported |
 | --- | --- |
-| Service types | `simple`, `exec`, `idle`, `notify`, `notify-reload`, `oneshot`; `forking` when `Restart=no` |
-| Commands | `ExecStartPre`, `ExecStart`, `ExecStartPost`, and what NixOS generates from `script`, `preStart`, `postStart`; `-` and `+` prefixes; `%` specifiers; `$VAR` and `${VAR}` set by the unit |
+| Service types | `simple`, `exec`, `idle`, `notify`, `notify-reload`, `oneshot`, `forking` |
+| Commands | `ExecStartPre`, `ExecStart`, `ExecStartPost`, and what NixOS generates from `script`, `preStart`, `postStart`; `-`, `+` and `@` prefixes; `%` specifiers; `$VAR` and `${VAR}` set by the unit |
 | Dependencies | `Wants`, `Requires`, `After`, `Before`, `wantedBy`, `requiredBy`, through targets; a failed `Requires` dependency that is also ordered `After` stops its dependents |
 | Restart | `no`, `always`, `on-failure`, `on-success`, `on-abnormal`, `on-abort`; `RestartSec`, `SuccessExitStatus`, `RestartPreventExitStatus` |
 | Identity | `User`, `Group`, `SupplementaryGroups`, `users.users.*.extraGroups`, `DynamicUser`, capabilities, `NoNewPrivileges`, `UMask` |
 | Environment | `Environment`, `EnvironmentFile` (store paths), the unit `path`, `WorkingDirectory` |
 | Resources | every `Limit*`, `Nice`, `OOMScoreAdjust` |
 | Files | `Runtime`/`State`/`Cache`/`Logs`/`ConfigurationDirectory`, `SetCredential`, `LoadCredential` from the store, `/bin/sh`, `/usr/bin/env`, and the `environment.etc` entries named in `nixamura.etc` |
+| Root | `RootDirectory`, `RootDirectoryStartOnly`, `BindPaths`, `BindReadOnlyPaths`, `MountAPIVFS`: a mount namespace per process of the unit, the binds made in it, then a change of root. `/nix/store` must be bound at the same path |
 | Conditions | `ConditionPathExists`, `ConditionPathIsDirectory`, `ConditionFileNotEmpty` |
 
 Accepted only when acknowledged in `nixamura.assume`, because the image does
@@ -255,9 +256,16 @@ start rate limits, and the system-wide items the error message lists
 (journald, the firewall, locales, DNS, the rest of `/etc`).
 
 Refused with an error naming the setting: anything else. Known cases are
-`Type=dbus`, `Type=forking` with a restart policy, socket, timer and path
-activation, `BindsTo=`, `OnFailure=`, `RootDirectory=` and bind mounts, and
-credentials or environment files read from outside the store.
+`Type=dbus`, socket, timer and path activation, `BindsTo=`, `OnFailure=`,
+bind mounts without `RootDirectory=`, and credentials or environment files
+read from outside the store.
+
+A `forking` unit has no `PIDFile` support and needs none: the thread that
+ran the launcher stays behind as the parent of whatever the launcher left
+running, and the unit counts as running while any of those processes is
+alive, which is what systemd does when it cannot tell which one is the main
+process. When the last one exits, the restart policy applies to its exit
+status.
 
 When a configuration is refused, the error lists every problem at once, and
 prints unacknowledged assumptions as lines you can paste into
