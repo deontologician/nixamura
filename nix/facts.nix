@@ -731,7 +731,25 @@ let
       ) mentionedPaths
     ) etcEntries
   );
-  etcCarried = unique (cfg.etc ++ etcMentioned);
+  # And every entry this configuration adds on top of a bare NixOS system:
+  # a module that writes /etc/mosquitto/acl.conf wants it there, whether or
+  # not any unit setting names it (a config file in the store may). What a
+  # bare system has in /etc belongs to the system the appliance leaves
+  # behind (assumption "system-options").
+  bare = import "${pkgs.path}/nixos/lib/eval-config.nix" {
+    inherit pkgs;
+    inherit (pkgs.stdenv.hostPlatform) system;
+    modules = [
+      {
+        system.stateVersion = config.system.stateVersion;
+        boot.loader.grub.enable = false;
+        fileSystems."/".device = "none";
+      }
+    ];
+  };
+  bareEtc = attrNames (filterAttrs (_: e: e.enable) bare.config.environment.etc);
+  etcAdded = builtins.filter (n: !(elem n bareEtc)) (attrNames etcEntries);
+  etcCarried = unique (cfg.etc ++ etcMentioned ++ etcAdded);
 
   # Every declared account, so a daemon that looks a user up by name finds it
   # under the id NixOS would give it.
@@ -838,7 +856,7 @@ let
       id = "system-options";
       statement =
         "Nothing configured outside those services affects them. /bin/sh, /usr/bin/env, declared "
-        + "users and groups, the /etc entries the services name or nixamura.etc lists, and tmpfiles "
+        + "users and groups, the /etc entries the configuration adds to a bare system or nixamura.etc lists, and tmpfiles "
         + "directories owned by the services' users are carried; other /etc files, sysctls, other "
         + "tmpfiles rules, extra mounts, PAM and security wrappers are not.";
       source = "the rest of the NixOS configuration";
