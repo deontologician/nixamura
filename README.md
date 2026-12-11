@@ -41,13 +41,23 @@ NixOS configuration
    │  nix/facts.nix            configuration extractor (pure Nix evaluation)
    ▼
 facts.json                     services, users, directories, network, platform
-   │  gen/nixamura_gen.py      generator
+   │  nixamura analyze         every ELF in the closure: which system calls,
+   ▼                           from where, with which constant arguments
+syscalls.json
+   │  nixamura specialize      levels 1 and 2: kernel entries per kind of call,
+   ▼                           rewritten copies of the closure's programs
+special.c, rewritten ELFs
+   │  nixamura gen             closure.c, kernel.config, initramfs.list, manifest.json
    ▼
-residual source                closure.c, kernel.config, initramfs.list, manifest.json
-   │  nix/default.nix          Linux 6.18 + one patch, clang, full LTO
+residual source
+   │  nix/default.nix          Linux 6.18 + three patches, clang, full LTO
    ▼
 bzImage                        one file: kernel + residual init + the closure
 ```
+
+The build-time tools are one Rust program, `nixamura` (`tools/`). The code
+that runs in the image is C: the generated `closure.c` and `special.c`, and
+the hand-written support code in `kernel/nixamura/`.
 
 **Facts.** The extractor reads the evaluated NixOS module tree. Starting from
 `nixamura.services` it follows `Wants=`, `Requires=`, `wantedBy`, `requiredBy`
@@ -69,26 +79,121 @@ It is compiled as a built-in kernel object. PID 1 never leaves the kernel: it
 starts each service with `kernel_execve()` and supervises from a wait loop.
 A `Type=notify` unit gets its own datagram socket, which PID 1 reads directly.
 There is no init binary, no unit parser and no shell in the boot path.
-`kernel/nixamura/nixamura.h` holds the inline helpers the generated code calls,
-and `kernel/patches/` holds the one kernel patch (a hook in `kernel_init()`).
 
 **Kernel configuration.** The generator emits a Kconfig fragment applied on top
 of `allnoconfig`. Each option carries the fact that requires it, and the build
 fails if Kconfig drops any of them. Hardware is specialized: one virtio-net
-device, a serial console, no block layer, modules, ACPI or SMP. The system call
-surface is not: since the services are arbitrary programs, every optional
-system call group is enabled, and the manifest says so.
+device, a serial console, no block layer, modules, ACPI or SMP.
 
-**One image.** The closure's files are packed into a cpio archive
-(`gen/mkcpio.py`) and linked into the kernel as its root filesystem, and the
-kernel is built with clang and full LTO. The output is a single `bzImage` that
-QEMU boots directly.
+**One image.** The closure's files are packed into a cpio archive, compressed,
+and linked into the kernel as its root filesystem, and the kernel is built
+with clang and full LTO. The output is a single `bzImage` that QEMU boots
+directly. The kernel is compiled once (`kernelTree`); each closure recompiles
+only the objects its configuration changes and relinks.
 
 **Manifest.** `manifest.json` lists every assumption the image relies on. Those
-derived from the configuration are `static`. The rest are `acknowledged`: true
-only because the author said so in `nixamura.assume`. They are the debts
-against the spec's soundness rule (derived, or guarded with a fallback), and
-the list is complete because the build refuses anything not on it.
+derived from the configuration or the binaries are `static`. The rest are
+`acknowledged`: true only because the author said so in `nixamura.assume`.
+They are the debts against the spec's soundness rule (derived, or guarded with
+a fallback), and the list is complete because the build refuses anything not
+on it.
+
+## Specialization levels
+
+`nixamura.level` chooses how far the kernel is specialized to the closure's
+programs. The default is 1; the example appliance uses 2.
+
+### Level 0: remove what cannot be called
+
+`nixamura analyze` disassembles every ELF file in the closure and works out
+which system calls the services can reach. It starts from the units' command
+lines, follows library dependencies, plugins and programs named in reached
+files, and inside each object follows calls from function to function. At
+each `syscall` instruction it needs the number; where the number comes from a
+caller (a libc wrapper, or `syscall()`), it follows the callers.
+
+Calls nothing can reach are removed from the kernel's table, the options
+that exist only for them are turned off, and the link drops the code only
+they used. A process that makes a removed call anyway gets `SIGSYS`, and the
+console says which call it was.
+
+This is all or nothing. If one reachable call site has a number the analysis
+cannot bound, every system call is kept, and the manifest says so. That
+happens today for any closure that links libcap, which calls `syscall()`
+through a table of function pointers: redis and PostgreSQL keep all 383
+calls for that reason, while the appliance keeps 220.
+
+### Level 1: one kernel entry per kind of call
+
+The same analysis records which arguments are constants at each call site.
+A "kind of call" is a system call together with its constant arguments, for
+example `futex(_, FUTEX_WAKE|FUTEX_PRIVATE, 1)` or
+`openat(AT_FDCWD, _, O_RDONLY|O_CLOEXEC)`. `nixamura specialize` gives each
+kind a number above the ordinary table and generates a kernel entry for it,
+in which the handler is inlined with the constants in place so the compiler
+can fold what depends on them.
+
+The programs are rewritten to use those numbers. Three cases:
+
+- **In place.** The function that executes `syscall` also loads the number,
+  and its arguments are constant there. The immediate that loads the number
+  is overwritten.
+- **Unwrapped across objects.** The constants are at a call to a libc
+  wrapper from another object. The wrapper is copied, the copy loads the
+  specialized number, and the call is redirected to the copy.
+- **Unwrapped within an object.** The same, for a call to an internal
+  function (most of libc's own calls).
+
+Each entry compares the registers with its constants first and runs the
+ordinary handler on a mismatch, so a wrong plan costs a comparison, not
+correctness. Calls whose number or arguments depend on run-time input keep
+the ordinary entry.
+
+Limits. Constants are followed through one call above the wrapper, no
+further; in the appliance that leaves about 17,700 deeper call paths on
+ordinary wrappers. Wrapper copying is refused when a program uses
+`pthread_cancel`, when an object binds lazily, or when a name has two
+providers.
+
+**Fixed paths.** PID 1 marks every file in the store immutable before it
+starts anything. An open of a constant store path with read-only flags is
+then resolved at build time. In the kernel, such an open compares the path
+text, the caller's root and mount namespace, and skips the path walk; a path
+that does not exist fails at once. Files up to 256 KiB are carried in the
+kernel and read from there.
+
+**Folded reads.** Where a function opens a constant store path, reads it
+once and closes it, and the function's instructions show the descriptor
+goes nowhere else, the three calls are replaced in the program: the read
+becomes a copy from the file's bytes, carried in the program, and no system
+call is made. This is refused for a closure in which any program can call
+`mount`, `chroot` or `pivot_root`, since the path could then name different
+files in different processes. Python can call `chroot`, so the appliance
+gets none; `tests/fixed.nix` is a closure where it applies.
+
+### Level 2: specialize to what the descriptor is
+
+What a descriptor names (a TCP socket, a pipe, an epoll instance) is not in
+any binary. The build boots the level-1 image in QEMU with recording on,
+runs `nixamura.snapshot.exercise` against it, and reads off the console
+which call sites ran and on what kind of object. Calls seen on a kind the
+kernel has a recipe for then try the recipe first: the ordinary handler's
+work with the lookups through file, socket and protocol operation tables
+replaced by direct calls.
+
+Each recipe looks up the descriptor it is actually given and compares its
+operations with the ones it was written for. On a mismatch it has done
+nothing and the ordinary handler runs. The snapshot therefore decides only
+where a recipe is tried, never whether the image is correct.
+
+There are two recipes: `sendto` and `recvfrom` on a TCP socket over IPv4.
+`special.json` lists what else the snapshot saw (in the appliance: `writev`,
+`readv`, `accept4`, `close` and others on TCP sockets, `epoll_wait`, `fstat`
+and `read` on tmpfs files), which is the list of recipes worth writing next.
+
+Booting any image with `nixamura.inject=1` makes every specialization guard
+report a miss, so the whole image runs on its fallback paths.
+`nixamura.report=<seconds>` prints hit and miss counts.
 
 ## What a module may use
 
@@ -150,7 +255,7 @@ nix-build -A image          # the specialized image: result/bzImage
 $(nix-build -A run)/bin/nixamura-run   # boot it; then: curl http://127.0.0.1:8080/
 nix-build -A residual       # just the generated source, to read
 nix-build -A baseline-vm    # the same appliance as stock NixOS, for comparison
-nix-build -A checks         # generator tests plus four QEMU boot tests
+nix-build -A checks         # tool unit tests plus six QEMU boot tests
 ```
 
 The flake equivalents are `nix build path:.#image`, `nix flake check path:.`
@@ -164,34 +269,53 @@ Building the image takes about five minutes from scratch on four cores.
 Measured in QEMU 10.1 with software emulation (TCG, no KVM), one vCPU and
 1024 MB. Everything runs Linux 6.18.37.
 
-The example appliance against the same configuration booted as stock NixOS:
+The example appliance, built at level 2, against the same configuration
+booted as stock NixOS:
 
 | | Stock NixOS | nixamura image |
 | --- | --- | --- |
-| Time from QEMU start to first HTTP 200 | 102 s | 11 s |
-| Kernel text (`_stext` to `_etext`) | 17.1 MB, plus 133 MiB of modules on disk | 8.5 MB |
-| Store paths needed to boot | 591 (1.2 GiB) | 92 (226 MB), inside the image |
-| Files to boot | kernel, initrd, root filesystem | one 83 MB `bzImage` |
+| Time from QEMU start to first HTTP 200 | 102 s | 10 s |
+| Kernel text (`_stext` to `_etext`) | 17.1 MB, plus 133 MiB of modules on disk | 7.2 MB |
+| System calls in the table | 383 | 220 |
+| Store paths needed to boot | 591 (1.2 GiB) | 93, inside the image |
+| Files to boot | kernel, initrd, root filesystem | one 58 MB `bzImage` |
 | HTTP response | reference | byte-identical, `Date` header aside |
 
-The stock modules, which have no baseline measurement yet:
+What the planner did for the appliance:
 
-| Image | Units | Closure | `bzImage` | First answer | Acknowledged assumptions |
-| --- | --- | --- | --- | --- | --- |
-| redis | 1 | 88 paths, 205 MB | 76 MB | 6 s | 6 |
-| PostgreSQL | 2 and a target | 96 paths, 266 MB | 100 MB | 15 s | 10 |
+| | |
+| --- | --- |
+| ELF objects in the closure / loaded by the services | 867 / 174 |
+| Reachable `syscall` instructions | 446 |
+| Kinds of call with their own kernel entry | 416 |
+| Call sites patched in place | 145 |
+| Calls redirected to a wrapper copy | 1,448 of 2,797 candidates |
+| Entries with a descriptor-kind recipe | 3 |
+| Fixed paths | 2, both resolved to "does not exist" |
+
+Other images:
+
+| Image | System calls kept | Kernel text | `bzImage` | First answer |
+| --- | --- | --- | --- | --- |
+| `tests/fixed.nix` (one C program) | 142 | 6.2 MB | 48 MB | |
+| `tests/restart.nix` (Python) | 206 | | 57 MB | |
+| redis | all | 7.6 MB | 52 MB | 6 s |
+| PostgreSQL | all | | 69 MB | 12 s |
 
 Some cautions about these numbers.
 
+- Nothing here measures the cost of a system call before and after. The
+  spec's per-call instruction counts and its replay harness do not exist
+  yet, so there is no evidence that levels 1 and 2 make anything faster.
+  With three entries carrying recipes, level 2 in particular is a working
+  mechanism more than a result.
 - TCG magnifies the boot-time gap: under KVM both numbers shrink and the ratio
   will differ. The baseline figure is also a first boot, which includes
   one-time activation work.
-- The images grew when the compiler became general. The first slice carried
-  26 store paths (94 MB) in a 36 MB image with 7.0 MB of kernel text. Carrying
-  each unit's default `PATH` as NixOS defines it brings in coreutils,
-  findutils, grep, sed and the systemd package, and `/bin/sh` brings in bash.
-  That is faithful to what the unit would see under systemd, and most of it is
-  dead weight for a given service. Nothing prunes it yet.
+- Most of each image is the closure, not the kernel. Carrying each unit's
+  default `PATH` as NixOS defines it brings in coreutils, findutils, grep,
+  sed and the systemd package, and `/bin/sh` brings in bash. That is why a
+  one-program closure is still 87 store paths. Nothing prunes it yet.
 - "Byte-identical" covers one request path of one appliance. It is a smoke
   test, not the spec's differential replay harness.
 
@@ -219,41 +343,55 @@ and "works".
 Done:
 
 - M0 in part: a baseline guest and a boot test that compares the image's
-  response with the baseline's. No replay harness or performance metrics yet.
-- The configuration extractor and closure schema v2, over arbitrary NixOS
+  response with the baseline's. No replay harness or performance metrics.
+- The configuration extractor and closure schema, over arbitrary NixOS
   modules.
-- Level 0 in part: hardware-side Kconfig derived from facts, and an LTO build.
+- The call-site extractor, over x86-64 ELF.
+- Level 0: Kconfig derived from facts, system calls removed on the strength
+  of the closure, an LTO build that drops what they alone used.
+- Level 1: the planner, per-call-site kernel entries, call-site rewriting
+  (mode A; one table for the image, not one per process).
+- Level 2 in part: the snapshot boot, descriptor-kind recipes with guards,
+  guard injection.
 - The manifest, with the static/acknowledged split enforced by the build.
-- Mode A: services stay ordinary ring-3 processes behind the system call
-  boundary.
 
-One thing here goes beyond the spec's table: the init system itself is treated
-as an interpreter and specialized away. The spec lists the unit graph as a
-static fact; this is what folding it looks like.
+Beyond the spec's table: the init system is treated as an interpreter and
+specialized away, and reads of build-time-constant files are folded into the
+programs that make them.
 
-Not done, in rough order:
+Where this departs from the spec, or stops short:
 
-- **Call-site extractor.** Nothing removes system calls or optional kernel
-  subsystems on the strength of the closure. Generality made this worse in
-  the short term: the first slice used a hand-picked list of system call
-  groups, and that list is now simply everything.
-- **Discharging the acknowledged assumptions.** Each one is a place where the
-  image differs from stock NixOS: sandboxing, cgroup controls, the firewall,
-  journald, stop behaviour, name resolution, locales.
-- **Levels 1 and 2**, guards, replugging, and the differential replay harness.
+- **Guards are on the fast path.** The spec puts a descriptor binding's
+  guard in the calls that can rebind it (`close`, `dup2`, `fcntl`, `fork`,
+  `exec`) and replugs on change. Here a recipe checks the descriptor on
+  every call, three pointer comparisons, and there is no replugging. It is
+  simpler and needs no per-process state, and it costs what the spec's risk
+  table warns about.
+- **Routes and firewall rules are not compiled.** The image has one static
+  address and a default route; the NixOS firewall is not carried at all.
+- **Two recipes.** Each is hand-written against one kernel release and has
+  to be kept in step with the function it replaces.
+- **No measurements.** No replay harness, no instruction counts, so the stop
+  rule at M5 cannot be applied yet.
+- **Constants one call deep.** See level 1 above.
+- **Function pointers defeat the analysis.** A computed system call number
+  reached through a pointer keeps every call (libcap).
+- **Acknowledged assumptions.** Each one is a place where the image differs
+  from stock NixOS: sandboxing, cgroup controls, the firewall, journald,
+  stop behaviour, name resolution, locales.
 - **Persistent state.** There is no block layer; `StateDirectory` lives in
   memory and is empty at every boot.
-- **Projection 2.** Every closure change rebuilds the kernel from scratch.
-  Splitting the build so the kernel is compiled to bitcode once and each
-  closure only pays for generation and the LTO link is the natural next step
-  in that direction.
+- **Projection 2.** The kernel is compiled once and each closure relinks,
+  a few minutes on four cores. The LTO link itself is not cached, and
+  the offline analysis and recipe instantiation the spec describes are not
+  separated from the build.
 
 A note on "single binary". The kernel and the generated init are one LTO unit.
 The services are in the same file but as ELF programs in the embedded root
 filesystem; they are not part of the LTO link and still cross the system call
-boundary. Linking them into the kernel is the spec's mode B, which it treats as
-an upper bound to measure and which needs a libc port and a way to run several
-programs in one address space.
+boundary, through entries specialized for them. Linking them into the kernel
+is the spec's mode B, which it treats as an upper bound to measure and which
+needs a libc port and a way to run several programs in one address space.
 
 ## Layout
 
@@ -261,29 +399,55 @@ programs in one address space.
 appliance/           the example appliance and its hello-world server
 nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
-nix/default.nix      facts -> residual -> image -> run script
+nix/default.nix      facts -> analysis -> plan -> residual -> image
 default.nix          plain-Nix entry point for the example and tests
 flake.nix            optional wrapper around default.nix
 nix/baseline-vm.nix  stock NixOS guest used as the baseline
-gen/nixamura_gen.py  generator
-gen/mkcpio.py        packs the image's root filesystem
-kernel/nixamura/     in-kernel helpers, Kconfig and Makefile for closure.c
-kernel/patches/      the kernel patch
-tests/               generator unit tests and four QEMU boot tests
+tools/               the build-time tool, in Rust
+  src/gen/           generator: closure.c, kernel.config, manifest
+  src/callsites.rs   call-site extractor and ELF rewriter
+  src/callsites/fold.rs   proof that an open/read/close can be folded
+  src/analyze.rs     reachability over the closure
+  src/specialize.rs  planner for levels 1 and 2
+  src/snapshot.rs    reads a snapshot boot's record
+kernel/nixamura/     in-kernel code compiled into every image
+  nixamura.h         helpers the generated init calls
+  strict.c           what a removed system call does
+  seal.c, fixed.c    sealing the store; opens of fixed paths
+  trace.c            the snapshot boot's recording; guard injection
+  recipes.c          level-2 recipes
+  report.c           hit and miss counters
+kernel/patches/      three kernel patches: PID 1 hook, LTO keep list,
+                     dispatch of specialized entries
+tests/               QEMU boot tests and their closures
 ```
 
 ## Tests
 
-- `checks.generator`: unit tests for the generator's parsing and ordering.
-- `checks.boot`: boots the example appliance in QEMU and requires three
+`nix-build -A checks` runs all of these; each boots an image in QEMU.
+
+- `checks.tools`: the Rust tool's unit tests.
+- `checks.boot`: the example appliance, built at level 2. Requires three
   responses identical to `tests/expected-response.txt`, which was captured
-  from the stock NixOS baseline.
-- `checks.restart`: boots a closure (`tests/restart.nix`) whose only service
-  exits after every request, and requires three answers from three different
-  pids plus the supervisor's restart messages on the console.
+  from the stock NixOS baseline, and no use of a removed system call.
+- `checks.level2`: the same image twice. As built, its counters must show
+  calls taking recipes and no entry missing its argument guard. With
+  `nixamura.inject=1`, they must show that nothing specialized ran. Twenty
+  responses identical to the baseline each time.
+- `checks.fixed`: a C program that reads a store file through a path fixed
+  at compile time, in a function that reads once (folded into the program)
+  and one that reads in a loop (opened in the kernel without a path walk,
+  read from bytes carried there). It also asks for a missing file and tries
+  to write to and unlink the file; the answers must be an ordinary kernel's.
+- `checks.restart`: a closure whose only service exits after every request.
+  Requires three answers from three different pids plus the supervisor's
+  restart messages on the console.
 - `checks.redis`: the stock redis module. Requires PING, SET and GET to work,
   the unit's `LimitNOFILE` to have reached the process, and readiness to have
   arrived over the notify socket.
 - `checks.postgresql`: the stock PostgreSQL module. One root pulls in three
   units; the test queries a database that only exists if the setup oneshot ran
   after the server announced readiness.
+
+`nix-build -A smoke` boots the stock-module corpus in `tests/smoke.nix`; it
+is not part of `checks` because it takes a few hours.
