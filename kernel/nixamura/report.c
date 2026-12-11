@@ -7,6 +7,7 @@
  * A miss is the guard on a call-site assumption firing. Misses cost speed,
  * not correctness, but any miss means the analysis said something about a
  * call site that did not hold, so they are named one by one.
+ * nixamura.report_used=1 also names every entry that was used.
  *
  * The counters are plain words updated without locking: totals can be a
  * little short under contention. They are for measurement, not accounting.
@@ -17,9 +18,12 @@
 #include <linux/nixamura.h>
 #include <linux/workqueue.h>
 
+#include "internal.h"
+
 extern unsigned long nxm_fixed_opens, nxm_fixed_reads;
 extern unsigned long nxm_kind_hits[], nxm_kind_misses[];
 extern unsigned long nxm_sc_hits[];
+extern unsigned long nxm_sc_cost[], nxm_sc_timed[];
 extern unsigned long nxm_sc_misses[];
 extern const char *const nxm_sc_names[];
 
@@ -30,6 +34,15 @@ static int __init nxm_report_setup(char *arg)
 	return kstrtouint(arg, 0, &report_seconds) == 0;
 }
 __setup("nixamura.report=", nxm_report_setup);
+
+/* nixamura.report_used=1: also name every entry that has been used. */
+static bool report_used;
+
+static int __init nxm_report_used_setup(char *arg)
+{
+	return kstrtobool(arg, &report_used) == 0;
+}
+__setup("nixamura.report_used=", nxm_report_used_setup);
 
 static void nxm_report(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nxm_report_work, nxm_report);
@@ -46,6 +59,11 @@ static void nxm_report(struct work_struct *work)
 		hits += h;
 		misses += m;
 		used += h != 0;
+		if (report_used && h)
+			pr_info("nixamura: entry %s: %lu hits\n", nxm_sc_names[i], h);
+		if (nxm_measuring() && READ_ONCE(nxm_sc_timed[i]))
+			pr_info("nixamura: cost %u %s: %lu calls %lu ns\n", i, nxm_sc_names[i],
+				READ_ONCE(nxm_sc_timed[i]), READ_ONCE(nxm_sc_cost[i]));
 		if (m)
 			pr_warn("nixamura: specialized call %s missed %lu times (%lu hits)\n",
 				nxm_sc_names[i], m, h);

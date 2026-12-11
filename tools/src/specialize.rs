@@ -30,7 +30,7 @@
 //! Sites whose number or arguments come from run-time input keep the
 //! ordinary call.
 
-use crate::callsites::{self, Callee, Done, Step};
+use crate::callsites::{self, Callee, Done, Inner, Step, To};
 use crate::elf::Elf;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -53,9 +53,14 @@ type Kinds = BTreeMap<String, u64>;
 /// (system call, kind of descriptor as the snapshot names it, recipe).
 /// The recipe's function is nxm_r_<call>_<recipe>; keep in step with
 /// kernel/nixamura/recipes.h.
-const RECIPES: [(&str, &str, &str); 2] = [
-    ("sendto", "socket_file_ops/inet_stream_ops/tcp_prot", "tcp4"),
-    ("recvfrom", "socket_file_ops/inet_stream_ops/tcp_prot", "tcp4"),
+const TCP4: &str = "socket_file_ops/inet_stream_ops/tcp_prot";
+const RECIPES: [(&str, &str, &str); 6] = [
+    ("sendto", TCP4, "tcp4"),
+    ("recvfrom", TCP4, "tcp4"),
+    ("read", TCP4, "tcp4"),
+    ("write", TCP4, "tcp4"),
+    ("readv", TCP4, "tcp4"),
+    ("writev", TCP4, "tcp4"),
 ];
 
 // open(2) flags (x86-64) under which a fixed path may be answered here:
@@ -158,8 +163,8 @@ fn resolve_fixed(given: &str, closure: &BTreeSet<String>) -> Option<Fixed> {
 #[derive(Default)]
 struct Plan {
     imm: BTreeMap<u64, u32>,
-    /// identity -> (function, immediates to set in the copy)
-    clone: BTreeMap<String, (Wrapper, BTreeMap<u64, u32>)>,
+    /// identity -> the copy to make
+    clone: BTreeMap<String, CloneSpec>,
     redirect: Vec<Redirect>,
     /// direct calls to a function of the same object: (at, len, kind, identity)
     retarget: Vec<(u64, u8, u8, String)>,
@@ -167,10 +172,224 @@ struct Plan {
     fold: Vec<(callsites::fold::Candidate, Vec<u8>)>,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Wrapper {
     Symbol(String),
     Local(u64),
+}
+
+/// A copy of a function, specialized for the calls that reach it one way:
+/// its own system calls load specialized numbers, and the calls it makes go
+/// to copies specialized the same way.
+struct CloneSpec {
+    wrapper: Wrapper,
+    imms: BTreeMap<u64, u32>,
+    inner: Vec<InnerCall>,
+}
+
+struct InnerCall {
+    at: u64,
+    len: u8,
+    kind: u8,
+    /// The imported name the call goes through, when the copy is in another object.
+    symbol: Option<String>,
+    provider: String,
+    ident: String,
+}
+
+/// A call instruction on the way to a system call.
+struct LinkInfo {
+    object: String,
+    at: u64,
+    len: u8,
+    kind: u8,
+    callee: String,
+    target: u64,
+    /// The function it calls: the object that holds it, and which one.
+    func: Option<(String, Wrapper)>,
+}
+
+/// What is known of one system call: number, constant arguments, constant
+/// paths. None: nothing a copy could use.
+type Raw = Option<(i64, [Option<i64>; 6], [Option<String>; 6])>;
+
+/// One way of reaching a site: the calls, outermost first, and what the
+/// outermost supplies.
+struct Rec {
+    links: Vec<u32>,
+    site: String,
+    raw: Raw,
+}
+
+/// What two ways of reaching a site have in common.
+fn meet(a: &mut Option<Raw>, b: &Raw) {
+    let Some(have) = a else {
+        *a = Some(b.clone());
+        return;
+    };
+    let (Some(x), Some(y)) = (have.as_mut(), b) else {
+        *have = None;
+        return;
+    };
+    if x.0 != y.0 {
+        *have = None;
+        return;
+    }
+    for k in 0..6 {
+        if x.1[k] != y.1[k] {
+            x.1[k] = None;
+        }
+        if x.2[k] != y.2[k] {
+            x.2[k] = None;
+        }
+    }
+}
+
+/// Plans the copies. A context is a run of calls, each made by the function
+/// the one before it calls; the function the last one calls is specialized
+/// for what every way of arriving through that run has in common. Longer
+/// runs know more constants; a copy is made only where that changes
+/// something.
+struct Deep<'a, 'k> {
+    recs: &'a [Rec],
+    links: &'a [LinkInfo],
+    by_link: &'a HashMap<u32, Vec<(u32, u16)>>,
+    /// The calls each function makes on the way to a system call, however
+    /// it was reached.
+    calls_in: &'a HashMap<(String, Wrapper), BTreeSet<u32>>,
+    local: &'a Value,
+    inplace: &'a BTreeMap<String, BTreeMap<u64, u32>>,
+    keys: &'a mut Keys<'k>,
+    clones: BTreeMap<String, BTreeMap<String, CloneSpec>>,
+    top: HashMap<u32, Option<String>>,
+    deepest: usize,
+}
+
+impl Deep<'_, '_> {
+    /// What the call instruction itself, in the original code, should call.
+    fn top(&mut self, link: u32) -> Option<String> {
+        if let Some(t) = self.top.get(&link) {
+            return t.clone();
+        }
+        let by_link = self.by_link;
+        // A function that calls itself: while its own answer is being worked
+        // out, the answer is "the original".
+        self.top.insert(link, None);
+        let t = self.build(&by_link[&link], 1);
+        self.top.insert(link, t.clone());
+        t
+    }
+
+    /// `matches`: the ways (and the position in each) that pass through the
+    /// context; the link at that position is the context's last call.
+    fn build(&mut self, matches: &[(u32, u16)], depth: usize) -> Option<String> {
+        let (recs, links) = (self.recs, self.links);
+        let (r0, p0) = matches[0];
+        let (object, wrapper) = links[recs[r0 as usize].links[p0 as usize] as usize].func.clone()?;
+        let mut at_sites: BTreeMap<&str, Option<Raw>> = BTreeMap::new();
+        let mut kids: BTreeMap<u32, Vec<(u32, u16)>> = BTreeMap::new();
+        for (r, p) in matches {
+            let rec = &recs[*r as usize];
+            match rec.links.get(*p as usize + 1) {
+                None => meet(at_sites.entry(rec.site.as_str()).or_default(), &rec.raw),
+                Some(next) => kids.entry(*next).or_default().push((*r, *p + 1)),
+            }
+        }
+        let mut differs = false;
+        let mut imms: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut clash: BTreeSet<u64> = BTreeSet::new();
+        for (site, raw) in at_sites {
+            let Some(Some((nr, args, paths))) = raw else { continue };
+            let Some(view) = self.local.get(&object).and_then(|o| o.get(site)) else { continue };
+            let imm = parse_hex(&view["nr_imm"]);
+            let Some(key) = self.keys.key_of(nr, args, &paths, None) else { continue };
+            let Some(n) = self.keys.number(key) else { continue };
+            if *imms.entry(imm).or_insert(n) != n {
+                clash.insert(imm);
+            }
+        }
+        // One instruction loading the number for two sites that disagree.
+        imms.retain(|imm, _| !clash.contains(imm));
+        let here = self.inplace.get(&object);
+        differs |= imms.iter().any(|(imm, n)| here.and_then(|h| h.get(imm)) != Some(n));
+        let mut inner: Vec<InnerCall> = Vec::new();
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let unseen: Vec<u32> = self
+            .calls_in
+            .get(&(object.clone(), wrapper.clone()))
+            .into_iter()
+            .flatten()
+            .filter(|x| !kids.contains_key(x))
+            .copied()
+            .collect();
+        for (x, sub) in kids {
+            let under = self.build(&sub, depth + 1);
+            let alone = self.top(x);
+            differs |= under != alone;
+            let Some(ident) = under.or(alone) else { continue };
+            let info = &links[x as usize];
+            let (provider, callee) = info.func.clone().unwrap();
+            seen.insert(x);
+            inner.push(InnerCall {
+                at: info.at,
+                len: info.len,
+                kind: info.kind,
+                symbol: match callee {
+                    Wrapper::Symbol(name) => Some(name),
+                    Wrapper::Local(_) => None,
+                },
+                provider,
+                ident,
+            });
+        }
+        if !differs || (imms.is_empty() && inner.is_empty()) {
+            return None;
+        }
+        // A call the function makes that no way through this context was
+        // seen to take still goes, in the copy, where the original's goes.
+        for x in unseen {
+            let Some(ident) = self.top(x) else { continue };
+            if !seen.insert(x) {
+                continue;
+            }
+            let info = &links[x as usize];
+            let (provider, callee) = info.func.clone().unwrap();
+            inner.push(InnerCall {
+                at: info.at,
+                len: info.len,
+                kind: info.kind,
+                symbol: match callee {
+                    Wrapper::Symbol(name) => Some(name),
+                    Wrapper::Local(_) => None,
+                },
+                provider,
+                ident,
+            });
+        }
+        inner.sort_by_key(|c| c.at);
+        self.deepest = self.deepest.max(depth);
+        let mut text = match &wrapper {
+            Wrapper::Symbol(name) => name.clone(),
+            Wrapper::Local(addr) => format!("@{addr:#x}"),
+        };
+        for (imm, n) in &imms {
+            text.push_str(&format!(" {imm:#x}={n}"));
+        }
+        for c in &inner {
+            text.push_str(&format!(" {:#x}>{}", c.at, c.ident));
+        }
+        // Idents nest; keep them short.
+        let ident = if text.len() > 96 {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            format!("{}#{:016x}", text.split(' ').next().unwrap_or(""), h.finish())
+        } else {
+            text
+        };
+        self.clones.entry(object).or_default().entry(ident.clone()).or_insert(CloneSpec { wrapper, imms, inner });
+        Some(ident)
+    }
 }
 
 struct Redirect {
@@ -358,7 +577,6 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     let mut plans: BTreeMap<String, Plan> = BTreeMap::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
-    let mut skip = |why: &str| *skipped.entry(why.to_string()).or_default() += 1;
     let mut in_place = 0usize;
 
     let empty = Vec::new();
@@ -492,7 +710,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // Unwrapped: a caller of a wrapper supplies the constants.
+    // Unwrapped: callers supply the constants, through any number of calls.
     let blocked = if nonempty(&sc["loader_overrides"]) {
         Some("a reached file names a dynamic loader override")
     } else if nonempty(&sc["pthread_cancel_users"]) {
@@ -500,137 +718,182 @@ pub fn main(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    struct Via<'a> {
-        len: u8,
-        kind: u8,
-        callee: &'a str,
-        /// for a call within one object: the function called
-        target: u64,
-        provider: &'a str,
-        /// site -> the specializations this call instruction reaches it with
-        per_site: BTreeMap<&'a str, BTreeSet<Option<Key>>>,
-    }
-    let mut calls: BTreeMap<(&str, u64), Via> = BTreeMap::new();
-    let mut deeper = 0usize;
+    let mut link_ids: HashMap<(String, u64), u32> = HashMap::new();
+    let mut links: Vec<LinkInfo> = Vec::new();
+    let mut recs: Vec<Rec> = Vec::new();
     for s in sites {
         let (object, site) = (s["object"].as_str().unwrap_or(""), s["site"].as_str().unwrap_or(""));
         let view = view_of(object, site);
         for c in s["calls"].as_array().into_iter().flatten() {
             let nr = c["nr"].as_i64().unwrap_or(-1);
-            let key = keys.key_of(nr, args_of(&c["args"]), &paths_of(&c["paths"]), None);
+            // Without a number the copy could be patched with, the site stays generic.
+            let usable = view.as_ref().is_some_and(|(view_nr, _, _, _)| *view_nr == nr);
+            let raw: Raw = usable.then(|| (nr, args_of(&c["args"]), paths_of(&c["paths"])));
             for v in c["via"].as_array().into_iter().flatten() {
-                let (callee, importer) = (v["callee"].as_str().unwrap_or("-"), v["object"].as_str().unwrap_or(""));
-                let kind = v["kind"].as_u64().unwrap_or(0) as u8;
-                let target = parse_hex(&v["target"]);
-                let within = importer == object && callee == "-" && target != 0;
-                let across = importer != object && callee != "-";
-                if !(within || across) || !(callsites::K_CALL..=callsites::K_JMP_MEM).contains(&kind) {
-                    continue;
+                // From the innermost call outwards, as far as each call's
+                // target can be named and lies where the next one starts.
+                let chain: Vec<&Value> = std::iter::once(v).chain(v["chain"].as_array().into_iter().flatten()).collect();
+                let mut inside = object;
+                let mut usable_links: Vec<u32> = Vec::new();
+                for l in chain.iter().rev() {
+                    let info = LinkInfo {
+                        object: l["object"].as_str().unwrap_or("").to_string(),
+                        at: parse_hex(&l["at"]),
+                        len: l["len"].as_u64().unwrap_or(0) as u8,
+                        kind: l["kind"].as_u64().unwrap_or(0) as u8,
+                        callee: l["callee"].as_str().unwrap_or("-").to_string(),
+                        target: parse_hex(&l["target"]),
+                        func: None,
+                    };
+                    let func = if info.at == 0 || !(callsites::K_CALL..=callsites::K_JMP_MEM).contains(&info.kind) {
+                        None
+                    } else if info.callee != "-" {
+                        sc["wrappers"][&info.callee].as_str().map(|p| (p.to_string(), Wrapper::Symbol(info.callee.clone())))
+                    } else if info.target != 0 {
+                        Some((info.object.clone(), Wrapper::Local(info.target)))
+                    } else {
+                        None
+                    };
+                    let Some(func) = func.filter(|(o, _)| o == inside) else { break };
+                    if folded.contains(&(info.object.clone(), info.at)) {
+                        break;
+                    }
+                    let id = *link_ids.entry((info.object.clone(), info.at)).or_insert_with(|| {
+                        links.push(LinkInfo { func: Some(func), ..info });
+                        links.len() as u32 - 1
+                    });
+                    usable_links.push(id);
+                    inside = &links[id as usize].object;
                 }
-                if folded.contains(&(importer.to_string(), parse_hex(&v["at"]))) {
-                    continue;
+                if !usable_links.is_empty() {
+                    usable_links.reverse();
+                    recs.push(Rec { links: usable_links, site: site.to_string(), raw: raw.clone() });
                 }
-                if v["depth"].as_u64() != Some(1) {
-                    deeper += usize::from(key.is_some());
-                    continue;
-                }
-                let via = calls.entry((importer, parse_hex(&v["at"]))).or_insert_with(|| Via {
-                    len: v["len"].as_u64().unwrap_or(0) as u8,
-                    kind,
-                    callee,
-                    target: if within { target } else { 0 },
-                    provider: object,
-                    per_site: BTreeMap::new(),
-                });
-                // Without a number the copy could be patched with, the site stays generic.
-                let usable = view.as_ref().is_some_and(|(view_nr, _, _, _)| *view_nr == nr);
-                via.per_site.entry(site).or_default().insert(if usable { key.clone() } else { None });
             }
         }
     }
-    for ((importer, at), via) in &calls {
-        if let Some(why) = blocked {
-            skip(why);
-            continue;
+    let mut by_link: HashMap<u32, Vec<(u32, u16)>> = HashMap::new();
+    for (r, rec) in recs.iter().enumerate() {
+        for (p, l) in rec.links.iter().enumerate() {
+            by_link.entry(*l).or_default().push((r as u32, p as u16));
         }
-        if via.target == 0 && sc["wrappers"][via.callee].as_str() != Some(via.provider) {
-            skip("the wrapper's name has more than one provider");
-            continue;
-        }
-        let mut imms: BTreeMap<u64, u32> = BTreeMap::new();
-        let mut ok = true;
-        for (site, ks) in &via.per_site {
-            if ks.len() != 1 {
-                ok = false;
-                break;
-            }
-            let Some(key) = ks.iter().next().unwrap() else { continue };
-            let Some((_, _, _, imm)) = view_of(via.provider, site) else { continue };
-            match keys.number(key.clone()) {
-                Some(n) if *imms.entry(imm).or_insert(n) == n => {}
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            skip("one call instruction reaches a site in more than one way");
-            continue;
-        }
-        if imms.is_empty() {
-            continue;
-        }
-        let wrapper =
-            if via.target != 0 { Wrapper::Local(via.target) } else { Wrapper::Symbol(via.callee.to_string()) };
-        let ident = format!(
-            "{}:{}",
-            if via.target != 0 { format!("@{:#x}", via.target) } else { via.callee.to_string() },
-            imms.iter().map(|(a, n)| format!("{a:#x}={n}")).collect::<Vec<_>>().join(",")
-        );
-        plans.entry(via.provider.to_string()).or_default().clone.insert(ident.clone(), (wrapper, imms));
-        if via.target != 0 {
-            plans.entry(importer.to_string()).or_default().retarget.push((*at, via.len, via.kind, ident));
-            continue;
-        }
-        plans.entry(importer.to_string()).or_default().redirect.push(Redirect {
-            at: *at,
-            len: via.len,
-            kind: via.kind,
-            callee: via.callee.to_string(),
-            ident,
-            provider: via.provider.to_string(),
-        });
     }
-    if deeper > 0 {
-        *skipped.entry("constants supplied more than one call above the wrapper".into()).or_default() += deeper;
+    let mut calls_in: HashMap<(String, Wrapper), BTreeSet<u32>> = HashMap::new();
+    for rec in &recs {
+        for pair in rec.links.windows(2) {
+            if let Some(func) = &links[pair[0] as usize].func {
+                calls_in.entry(func.clone()).or_default().insert(pair[1]);
+            }
+        }
+    }
+    let inplace: BTreeMap<String, BTreeMap<u64, u32>> = plans.iter().map(|(o, p)| (o.clone(), p.imm.clone())).collect();
+    let mut deep = Deep {
+        recs: &recs,
+        links: &links,
+        by_link: &by_link,
+        calls_in: &calls_in,
+        local,
+        inplace: &inplace,
+        keys: &mut keys,
+        clones: BTreeMap::new(),
+        top: HashMap::new(),
+        deepest: 0,
+    };
+    let mut call_sites = 0usize;
+    let mut tops: Vec<(u32, String)> = Vec::new();
+    if blocked.is_none() {
+        let mut all: Vec<u32> = by_link.keys().copied().collect();
+        all.sort();
+        for l in all {
+            if let Some(ident) = deep.top(l) {
+                tops.push((l, ident));
+            }
+        }
+    } else if let Some(why) = blocked {
+        *skipped.entry(why.to_string()).or_default() += by_link.len();
+    }
+    let deepest = deep.deepest;
+    for (object, clones) in std::mem::take(&mut deep.clones) {
+        plans.entry(object).or_default().clone = clones;
+    }
+    drop(deep);
+    for (l, ident) in tops {
+        let info = &links[l as usize];
+        let (provider, wrapper) = info.func.clone().unwrap();
+        call_sites += 1;
+        let plan = plans.entry(info.object.clone()).or_default();
+        match wrapper {
+            Wrapper::Local(_) => plan.retarget.push((info.at, info.len, info.kind, ident)),
+            Wrapper::Symbol(callee) => {
+                plan.redirect.push(Redirect { at: info.at, len: info.len, kind: info.kind, callee, ident, provider })
+            }
+        }
     }
 
-    // Rewrite. Pass 1 learns where each copy lands; pass 2 writes the result.
+    // Rewrite. A copy that cannot be made takes what depends on it with it;
+    // once the set of copies is settled, one pass learns where each lands
+    // and the last writes the result.
     let load = |path: &str| -> Result<Elf, String> {
         Elf::parse(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).ok_or_else(|| format!("{path}: not ELF"))
     };
-    let steps_for = |plan: &Plan, distances: Option<&HashMap<(String, String), i64>>| -> (Vec<Step>, usize) {
+    type Placed = HashMap<(String, String), i64>;
+    type Failed = BTreeSet<(String, String)>;
+    let steps_for = |object: &str, plan: &Plan, distances: &Placed, failed: &Failed, last: bool| -> (Vec<Step>, Vec<String>, usize) {
         let mut steps: Vec<Step> = plan.imm.iter().map(|(a, n)| Step::Imm { vaddr: *a, value: *n }).collect();
-        for (id, (_, (wrapper, imms))) in plan.clone.iter().enumerate() {
+        // Copies that others in this object call come first.
+        let mut order: Vec<&String> = Vec::new();
+        fn visit<'a>(object: &str, plan: &'a Plan, ident: &'a String, failed: &Failed, order: &mut Vec<&'a String>) {
+            if order.contains(&ident) || failed.contains(&(object.to_string(), ident.clone())) {
+                return;
+            }
+            let Some(spec) = plan.clone.get(ident) else { return };
+            for c in spec.inner.iter().filter(|c| c.symbol.is_none()) {
+                visit(object, plan, &c.ident, failed, order);
+            }
+            order.push(ident);
+        }
+        for ident in plan.clone.keys() {
+            visit(object, plan, ident, failed, &mut order);
+        }
+        let id_of = |ident: &String| order.iter().position(|k| *k == ident);
+        for (id, ident) in order.iter().enumerate() {
+            let spec = &plan.clone[*ident];
             steps.push(Step::Clone {
                 id,
-                what: match wrapper {
+                what: match &spec.wrapper {
                     Wrapper::Symbol(name) => Callee::Symbol(name.clone()),
                     Wrapper::Local(addr) => Callee::Local(*addr),
                 },
-                imms: imms.iter().map(|(a, n)| (*a, *n)).collect(),
+                imms: spec.imms.iter().map(|(a, n)| (*a, *n)).collect(),
+                inner: spec
+                    .inner
+                    .iter()
+                    .map(|c| Inner {
+                        vaddr: c.at,
+                        len: c.len,
+                        kind: c.kind,
+                        to: match &c.symbol {
+                            None => To::Copy(id_of(&c.ident).unwrap_or(usize::MAX)),
+                            Some(symbol) => To::Remote {
+                                symbol: symbol.clone(),
+                                distance: distances.get(&(c.provider.clone(), c.ident.clone())).copied().unwrap_or(0),
+                            },
+                        },
+                    })
+                    .collect(),
             });
         }
-        for (at, len, kind, ident) in &plan.retarget {
-            let id = plan.clone.keys().position(|k| k == ident).unwrap();
-            steps.push(Step::Retarget { id, vaddr: *at, len: *len, kind: *kind });
-        }
         let mut uncopied = 0;
-        if let Some(distances) = distances {
+        if last {
+            for (at, len, kind, ident) in &plan.retarget {
+                match id_of(ident) {
+                    Some(id) => steps.push(Step::Retarget { id, vaddr: *at, len: *len, kind: *kind }),
+                    None => uncopied += 1,
+                }
+            }
             for (id, r) in plan.redirect.iter().enumerate() {
                 match distances.get(&(r.provider.clone(), r.ident.clone())) {
-                    Some(d) => steps.push(Step::Redirect {
+                    Some(d) if !failed.contains(&(r.provider.clone(), r.ident.clone())) => steps.push(Step::Redirect {
                         id,
                         vaddr: r.at,
                         len: r.len,
@@ -638,7 +901,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
                         symbol: r.callee.clone(),
                         distance: *d,
                     }),
-                    None => uncopied += 1,
+                    _ => uncopied += 1,
                 }
             }
             // Last, as the rewriter expects.
@@ -651,49 +914,78 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 });
             }
         }
-        (steps, uncopied)
+        (steps, order.into_iter().cloned().collect(), uncopied)
     };
-    let mut distances: HashMap<(String, String), i64> = HashMap::new();
+    let mut distances: Placed = HashMap::new();
+    let mut failed: Failed = BTreeSet::new();
     let mut uncopyable: BTreeMap<String, usize> = BTreeMap::new();
-    for (object, plan) in plans.iter().filter(|(_, p)| !p.clone.is_empty()) {
-        let elf = load(object)?;
-        let (steps, _) = steps_for(plan, None);
-        let (_, done) = callsites::rewrite(object, &elf, &steps);
-        let idents: Vec<&String> = plan.clone.keys().collect();
-        let mut clone_index = 0;
-        for (step, d) in steps.iter().zip(&done) {
-            if let Step::Clone { .. } = step {
-                match d {
-                    Done::Cloned(id, delta) => {
-                        distances.insert((object.clone(), idents[*id].clone()), *delta);
+    let mut elfs: BTreeMap<&String, Elf> = BTreeMap::new();
+    for object in plans.keys() {
+        elfs.insert(object, load(object)?);
+    }
+    for round in 0.. {
+        if round > 64 {
+            return Err("the set of copied functions did not settle".into());
+        }
+        // What depends on a copy that failed fails with it.
+        loop {
+            let mut more: Failed = BTreeSet::new();
+            for (object, plan) in &plans {
+                for (ident, spec) in &plan.clone {
+                    let here = (object.clone(), ident.clone());
+                    if !failed.contains(&here) && spec.inner.iter().any(|c| failed.contains(&(c.provider.clone(), c.ident.clone()))) {
+                        more.insert(here);
                     }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            *uncopyable.entry("a function it calls could not be copied".into()).or_default() += more.len();
+            failed.extend(more);
+        }
+        let mut changed = false;
+        for (object, plan) in plans.iter().filter(|(_, p)| !p.clone.is_empty()) {
+            let (steps, order, _) = steps_for(object, plan, &distances, &failed, false);
+            let (_, done) = callsites::rewrite(object, &elfs[object], &steps);
+            for (step, d) in steps.iter().zip(&done) {
+                let Step::Clone { id, .. } = step else { continue };
+                let here = (object.clone(), order[*id].clone());
+                match d {
+                    Done::Cloned(_, delta) => changed |= distances.insert(here, *delta) != Some(*delta),
                     Done::Skipped(why) => {
+                        if std::env::var_os("NIXAMURA_VERBOSE").is_some() {
+                            eprintln!("specialize: no copy in {object}: {why}");
+                        }
                         let why = why.split_once(": ").map(|(_, w)| w).unwrap_or(why);
                         *uncopyable.entry(why.to_string()).or_default() += 1;
+                        failed.insert(here);
+                        changed = true;
                     }
                     _ => {}
                 }
-                clone_index += 1;
             }
         }
-        let _ = clone_index;
+        if !changed {
+            break;
+        }
     }
     let mut unwrapped = 0usize;
     let mut folds_done = 0usize;
+    let mut copies_made = 0usize;
     let mut replace: Vec<(String, String)> = Vec::new();
     for (i, (object, plan)) in plans.iter().enumerate() {
-        let elf = load(object)?;
-        let (steps, uncopied) = steps_for(plan, Some(&distances));
+        let (steps, order, uncopied) = steps_for(object, plan, &distances, &failed, true);
         if uncopied > 0 {
-            *skipped.entry("the wrapper could not be copied".into()).or_default() += uncopied;
+            *skipped.entry("the function called could not be copied".into()).or_default() += uncopied;
         }
-        let (bytes, done) = callsites::rewrite(object, &elf, &steps);
-        let idents: Vec<&String> = plan.clone.keys().collect();
+        let (bytes, done) = callsites::rewrite(object, &elfs[object], &steps);
         for d in &done {
             match d {
                 Done::Redirected(_) => unwrapped += 1,
                 Done::Cloned(id, delta) => {
-                    if distances.get(&(object.clone(), idents[*id].clone())) != Some(delta) {
+                    copies_made += 1;
+                    if distances.get(&(object.clone(), order[*id].clone())) != Some(delta) {
                         return Err(format!("{object}: a copied function moved between passes"));
                     }
                 }
@@ -791,6 +1083,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     c.push(format!("unsigned long nxm_sc_misses[{}];", ordered.len() + 1));
     c.push(format!("unsigned long nxm_kind_hits[{}];", ordered.len() + 1));
     c.push(format!("unsigned long nxm_kind_misses[{}];", ordered.len() + 1));
+    c.push(format!("unsigned long nxm_sc_cost[{}];", ordered.len() + 1));
+    c.push(format!("unsigned long nxm_sc_timed[{}];", ordered.len() + 1));
     c.push("const char *const nxm_sc_names[] = {".into());
     let mut report_entries = Vec::new();
     let mut with_recipes = 0usize;
@@ -862,18 +1156,36 @@ pub fn main(args: &[String]) -> Result<(), String> {
             for (i, v) in &fixed {
                 c.push(format!("\tr.{} = {v:#x}UL;", REGS[*i]));
             }
-            c.push(format!("\t__attribute__((always_inline)) return __x64_{entry}(&r);"));
+            c.push(format!("\t[[clang::always_inline]] return __x64_{entry}(&r);"));
         }
         c.push("}".into());
         c.push(String::new());
     }
-    c.push("long nxm_sc_call(const struct pt_regs *regs, unsigned int which)".into());
+    c.push("static __always_inline long nxm_sc_dispatch(const struct pt_regs *regs, unsigned int which)".into());
     c.push("{".into());
     c.push("\tswitch (which) {".into());
     for k in 0..ordered.len() {
         c.push(format!("\tcase {k}: return nxm_sc_{k}(regs);"));
     }
     c.extend(["\t}".to_string(), "\treturn -ENOSYS;".into(), "}".into(), String::new()]);
+    c.extend(
+        [
+            "long nxm_sc_call(const struct pt_regs *regs, unsigned int which)",
+            "{",
+            "\tif (nxm_measuring()) {",
+            "\t\tu64 before = nxm_measure_now();",
+            "\t\tlong ret = nxm_sc_dispatch(regs, which);",
+            "",
+            "\t\tnxm_sc_cost[which] += nxm_measure_now() - before;",
+            "\t\tnxm_sc_timed[which]++;",
+            "\t\treturn ret;",
+            "\t}",
+            "\treturn nxm_sc_dispatch(regs, which);",
+            "}",
+            "",
+        ]
+        .map(String::from),
+    );
     std::fs::write(format!("{out_dir}/special.c"), c.join("\n")).map_err(|e| e.to_string())?;
 
     let generic_sites = sites
@@ -902,8 +1214,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "constant_paths_not_fixed": keys.unfixed_paths,
         "in_place": in_place,
         "unwrapped": unwrapped,
-        "wrapper_copies": distances.len(),
-        "call_sites_through_wrappers": calls.len(),
+        "wrapper_copies": copies_made,
+        "call_sites_through_wrappers": call_sites,
+        "deepest_copy_chain": deepest,
         "sites": sites.len(),
         "generic_sites": generic_sites,
         "skipped": skipped,
@@ -924,12 +1237,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
     std::fs::write(format!("{out_dir}/special.json"), serde_json::to_string_pretty(&report).unwrap() + "\n")
         .map_err(|e| e.to_string())?;
     eprintln!(
-        "specialize: {} entries; {} sites patched in place, {} of {} call sites unwrapped through {} wrapper copies, {} objects rewritten",
+        "specialize: {} entries; {} sites patched in place, {} of {} call sites unwrapped through {} function copies (chains up to {} calls deep), {} objects rewritten",
         ordered.len(),
         in_place,
         unwrapped,
-        calls.len(),
-        distances.len(),
+        call_sites,
+        copies_made,
+        deepest,
         replace.len()
     );
     for (why, n) in skipped.iter().chain(uncopyable.iter()) {

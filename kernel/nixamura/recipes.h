@@ -13,5 +13,9 @@ struct pt_regs;
 
 bool nxm_r_sendto_tcp4(const struct pt_regs *regs, long *ret);
 bool nxm_r_recvfrom_tcp4(const struct pt_regs *regs, long *ret);
+bool nxm_r_read_tcp4(const struct pt_regs *regs, long *ret);
+bool nxm_r_write_tcp4(const struct pt_regs *regs, long *ret);
+bool nxm_r_readv_tcp4(const struct pt_regs *regs, long *ret);
+bool nxm_r_writev_tcp4(const struct pt_regs *regs, long *ret);
 
 #endif

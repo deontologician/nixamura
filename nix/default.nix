@@ -139,6 +139,59 @@ rec {
       '';
   special2 = specialize "--snapshot ${snapshot} --level1 ${special1}/special.json";
 
+  # What each specialized entry costs, with and without its specialization.
+  # The image is booted twice with per-entry accounting on, under an
+  # emulator whose clock advances one nanosecond per instruction, and given
+  # nixamura.snapshot.exercise each time; the second boot forces every guard
+  # to miss, so each entry runs the ordinary handler.
+  measurements =
+    pkgs.runCommand "nixamura-measurements"
+      {
+        nativeBuildInputs = [
+          tools
+          pkgs.qemu_kvm
+          pkgs.curl
+        ];
+      }
+      ''
+        mkdir -p $out
+        ${lib.concatMapStrings (f: "export port_${toString f.guest}=${toString f.host}\n") forwards}
+        boot() {
+          console=$PWD/$1.log
+          qemu-system-x86_64 \
+            -machine pc,accel=tcg -cpu max -m 1024 -icount shift=0 \
+            -nodefaults -no-reboot -display none -serial "file:$console" \
+            -kernel ${image}/bzImage \
+            -append "loglevel=7 nixamura.measure=1 nixamura.report=${toString snap.period} $2" \
+            -netdev "user,id=n0${
+              lib.concatMapStrings (f: ",hostfwd=tcp:127.0.0.1:${toString f.host}-:${toString f.guest}") forwards
+            }" \
+            -device virtio-net-pci,netdev=n0 &
+          qemu=$!
+          reports() { grep -c 'nixamura: specialized calls:' "$console" || true; }
+          wait_reports() {
+            for _ in $(seq 1 1800); do
+              [ "$(reports)" -ge "$1" ] && return 0
+              kill -0 $qemu 2>/dev/null || { cat "$console"; echo "the measuring boot ended early" >&2; exit 1; }
+              sleep 1
+            done
+            cat "$console"; echo "the measuring boot printed no report" >&2; exit 1
+          }
+          wait_reports 1
+          sleep ${toString snap.settle}
+          (
+            set -e
+            ${snap.exercise}
+          ) || { cat "$console"; echo "nixamura.snapshot.exercise failed" >&2; exit 1; }
+          wait_reports $(( $(reports) + 2 ))
+          kill $qemu; wait $qemu 2>/dev/null || true
+        }
+        boot specialized ""
+        boot generic "nixamura.inject=1"
+        nixamura measure --specialized specialized.log --generic generic.log \
+          --out $out/measurements.json | tee $out/measurements.txt
+      '';
+
   special =
     {
       "0" = null;
@@ -430,7 +483,7 @@ rec {
 
     passthru = {
       inherit residual kernel kernelTree syscallTable syscalls special tools;
-    } // lib.optionalAttrs (config.nixamura.level >= 2) { inherit snapshot image1; };
+    } // lib.optionalAttrs (special != null) { inherit measurements; } // lib.optionalAttrs (config.nixamura.level >= 2) { inherit snapshot image1; };
   };
 
   # Boot the image in QEMU. The guest's port 80 is forwarded to

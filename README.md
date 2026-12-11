@@ -118,10 +118,23 @@ they used. A process that makes a removed call anyway gets `SIGSYS`, and the
 console says which call it was.
 
 This is all or nothing. If one reachable call site has a number the analysis
-cannot bound, every system call is kept, and the manifest says so. That
-happens today for any closure that links libcap, which calls `syscall()`
-through a table of function pointers: redis and PostgreSQL keep all 383
-calls for that reason, while the appliance keeps 220.
+cannot bound, every system call is kept, and the manifest says so.
+
+Two places need more than following calls, and each is handled by a model
+that the manifest lists as an assumption (`kernel/syscall-surface/models`):
+
+- **libcap** calls `syscall()` through a table of function pointers. The
+  analysis finds the library's private functions that do nothing but jump
+  to `syscall`, and treats every indirect call in the library as a call to
+  each of them. With that, a redis closure is bounded at 256 of 383 calls.
+- **Go** programs make every call through a few assembly stubs that take
+  the number on the stack. The analysis keeps a Go function's stack
+  arguments across calls, restarts at the stack-growth check, reads
+  function names from `.gopclntab` when the symbol table is stripped, and
+  models `runtime.runPerThreadSyscall`, which replays a call recorded
+  elsewhere. That bounds caddy, coredns, etcd, nats and ntfy. grafana and
+  minio keep their numbers in variables the analysis does not follow, so
+  those two still keep every call.
 
 ### Level 1: one kernel entry per kind of call
 
@@ -138,22 +151,36 @@ The programs are rewritten to use those numbers. Three cases:
 - **In place.** The function that executes `syscall` also loads the number,
   and its arguments are constant there. The immediate that loads the number
   is overwritten.
-- **Unwrapped across objects.** The constants are at a call to a libc
-  wrapper from another object. The wrapper is copied, the copy loads the
-  specialized number, and the call is redirected to the copy.
-- **Unwrapped within an object.** The same, for a call to an internal
-  function (most of libc's own calls).
+- **Unwrapped.** The constants are at a call some way above the `syscall`
+  instruction: `fopen` calls `_IO_file_open` calls `__open_nocancel`, and
+  only the outermost caller knows the flags. The analysis records the whole
+  chain of calls between the constants and the instruction. The planner
+  copies each function on the chain, so that the copy of the innermost one
+  loads the specialized number, each copy calls the next copy, and the call
+  that has the constants is redirected to the first. A function is copied
+  only where a longer chain tells the planner something a shorter one did
+  not, and identical copies are shared. Chains go up to 12 calls deep and
+  cross object boundaries.
+
+A copy that itself makes calls needs unwind information, or an exception or
+a backtrace passing through it would stop there. The rewriter copies the
+function's `.eh_frame` record for the copy, checks that any landing pads
+lie inside it, and rebuilds `.eh_frame_hdr`; where it cannot, the copy is
+not made. `tests/deep.cc` throws a C++ exception from beneath a chain of
+copies and catches it above them.
 
 Each entry compares the registers with its constants first and runs the
 ordinary handler on a mismatch, so a wrong plan costs a comparison, not
 correctness. Calls whose number or arguments depend on run-time input keep
 the ordinary entry.
 
-Limits. Constants are followed through one call above the wrapper, no
-further; in the appliance that leaves about 17,700 deeper call paths on
-ordinary wrappers. Wrapper copying is refused when a program uses
-`pthread_cancel`, when an object binds lazily, or when a name has two
-providers.
+Limits. Copying is refused when a program uses `pthread_cancel`, when an
+object binds lazily, when a name has two providers, when a function has a
+computed jump or a short jump that leaves it, and in Go objects for any
+function that makes calls (Go's own unwind tables are not rewritten). A
+call through `syscall()` whose number the caller supplies keeps the
+ordinary entry. Where a copy on a chain is refused, the calls through it
+stay on the ordinary wrappers.
 
 **Fixed paths.** PID 1 marks every file in the store immutable before it
 starts anything. An open of a constant store path with read-only flags is
@@ -186,14 +213,24 @@ operations with the ones it was written for. On a mismatch it has done
 nothing and the ordinary handler runs. The snapshot therefore decides only
 where a recipe is tried, never whether the image is correct.
 
-There are two recipes: `sendto` and `recvfrom` on a TCP socket over IPv4.
-`special.json` lists what else the snapshot saw (in the appliance: `writev`,
-`readv`, `accept4`, `close` and others on TCP sockets, `epoll_wait`, `fstat`
-and `read` on tmpfs files), which is the list of recipes worth writing next.
+There are six recipes, all for a TCP socket over IPv4: `sendto`,
+`recvfrom`, `read`, `write`, `readv` and `writev`. `special.json` lists what
+else the snapshot saw (in the appliance: `accept4`, `close` and others on
+TCP sockets, `epoll_wait`, `fstat` and `read` on tmpfs files), which is the
+list of recipes worth writing next.
 
 Booting any image with `nixamura.inject=1` makes every specialization guard
 report a miss, so the whole image runs on its fallback paths.
 `nixamura.report=<seconds>` prints hit and miss counts.
+
+**Measuring.** `nixamura.measure=1` accounts the calling task's CPU time
+inside each specialized entry. `config.system.build.nixamura.image.measurements`
+boots the image twice under QEMU with `-icount shift=0`, where the clock
+advances one nanosecond per instruction, runs the snapshot's exercise each
+time, and forces every guard to miss in the second boot. The result is a
+table of instructions per call for each entry, with and without its
+specialization. The figure covers the handler, not the entry and exit
+assembly, which is the same for both.
 
 ## What a module may use
 

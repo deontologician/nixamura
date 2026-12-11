@@ -23,6 +23,7 @@
 //!     are assumed to keep nothing.
 
 pub mod fold;
+pub mod unwind;
 
 use crate::elf::{self, Elf};
 use iced_x86::{
@@ -107,8 +108,8 @@ impl Val {
     }
 }
 
-const NSLOT: usize = 48;
-const SLOT_BIAS: i64 = 32; // slot index of offset 0 (the return address)
+const NSLOT: usize = 160;
+const SLOT_BIAS: i64 = 128; // slot index of offset 0 (the return address)
 
 #[derive(Clone, Copy)]
 struct St {
@@ -179,9 +180,35 @@ pub const K_CALL_MEM: u8 = 3;
 pub const K_JMP_MEM: u8 = 4;
 pub const K_SYSCALL: u8 = 5;
 pub const K_FALL: u8 = 6;
+/// A call through a pointer, to a function a model names (see `RELAY_MODELS`).
+pub const K_RELAY: u8 = 7;
+
+/// Libraries known to make system calls through a table of function
+/// pointers whose default entries only forward to libc's `syscall()`. This
+/// is knowledge about the library, not something read off its code: the
+/// forwarding functions are private to the library, the table's entries are
+/// called only by the library's own indirect calls, and those calls pass
+/// the system call number as their first argument. The analysis finds the
+/// forwarding functions by their shape and treats every indirect call in the
+/// library whose first argument is not plainly something else as a call to
+/// each of them. libcap: `struct syscaller_s` in cap_proc.c.
+const RELAY_MODELS: [&str; 1] = ["libcap.so.2"];
 
 const TPL_CAP: usize = 192;
-const MAX_DEPTH: u8 = 8;
+const MAX_DEPTH: u8 = 12;
+
+/// One call on the way from a function to a system call: the instruction,
+/// and what it calls. A list from the outside in.
+#[derive(Debug)]
+pub struct Link {
+    pub object: Arc<str>,
+    pub at: u64,
+    pub len: u8,
+    pub kind: u8,
+    pub callee: Option<Arc<str>>,
+    pub target: u64,
+    pub next: Option<Arc<Link>>,
+}
 
 /// One system call as a function makes it, in terms of the function's inputs.
 #[derive(Clone, Debug)]
@@ -202,6 +229,9 @@ pub struct Tpl {
     pub via_target: u64,
     /// How many calls lie between `via` and the site.
     pub depth: u8,
+    /// Object holding `via`, and the calls between it and the site.
+    pub via_object: Option<Arc<str>>,
+    pub chain: Option<Arc<Link>>,
     /// The texts that `Kind::Str` values in this summary point to. Only set
     /// on summaries handed from one object to another.
     pub strings: Vec<Arc<str>>,
@@ -212,7 +242,13 @@ impl Tpl {
     /// Everything that matters to an importer, as text: two summaries with
     /// the same text instantiate the same way.
     pub fn signature(&self) -> String {
-        format!("{} {:x} {:?} {:?} {} {:?}", self.origin, self.site, self.nr, self.a, self.depth, self.strings)
+        let mut chain = format!("{:x}", self.via);
+        let mut link = self.chain.as_deref();
+        while let Some(l) = link {
+            chain.push_str(&format!(">{:x}", l.at));
+            link = l.next.as_deref();
+        }
+        format!("{} {:x} {:?} {:?} {} {:?} {chain}", self.origin, self.site, self.nr, self.a, self.depth, self.strings)
     }
 }
 
@@ -262,6 +298,8 @@ pub struct Record {
     /// Address of the immediate that loads the number, when it can be patched.
     pub nr_imm: u64,
     pub depth: u8,
+    /// The calls between `via` and the site, outermost first.
+    pub chain: Vec<Arc<Link>>,
 }
 
 #[derive(Default)]
@@ -277,6 +315,8 @@ pub struct Output {
     pub summaries: Vec<(Arc<str>, Tpl)>,
     /// Functions whose address is taken (or the entry point).
     pub taken: Vec<u64>,
+    /// Forwarding functions a library model accounts for (`RELAY_MODELS`).
+    pub relays: Vec<u64>,
     /// Functions nothing visibly leads to: reached, if at all, by a jump the
     /// analysis could not follow from the function before them.
     pub orphans: Vec<u64>,
@@ -333,6 +373,17 @@ pub struct Object<'a> {
     exports: Vec<(Arc<str>, u64)>,
     taken_imports: Vec<Arc<str>>,
     regions: Vec<Region>,
+    /// Go's stack-growth entry points. A call to one does not come back:
+    /// the runtime moves the stack and runs the calling function again from
+    /// its start, with the arguments it was first given.
+    restarts: Vec<u64>,
+    /// Variables in writable data, from the symbol table: (start, end,
+    /// could change). One that no instruction of the object writes, whose
+    /// address is not taken or stored anywhere, that is not exported and
+    /// that no relocation touches still holds what the file holds.
+    globals: Vec<(u64, u64, bool)>,
+    /// Forwarding functions of a modelled library (`RELAY_MODELS`).
+    relays: Vec<u64>,
     imports: HashMap<Arc<str>, Vec<Tpl>>,
     strings: Vec<Arc<str>>,
     path_args: &'a [u8],
@@ -424,6 +475,33 @@ impl<'a> Object<'a> {
         self.regions.binary_search_by_key(&a, |r| r.addr).ok()
     }
 
+    fn global_at(&self, a: u64) -> Option<usize> {
+        let i = self.globals.partition_point(|g| g.0 <= a);
+        (i > 0 && a < self.globals[i - 1].1).then(|| i - 1)
+    }
+
+    /// Something other than a plain read reaches the variable at `a`.
+    fn touch_global(&mut self, a: u64) {
+        if let Some(g) = self.global_at(a) {
+            self.globals[g].2 = true;
+        }
+    }
+
+    /// What a load of 4 or 8 bytes at `a` yields, when the variable there
+    /// can only hold what the file holds.
+    fn global_const(&self, a: u64, size: usize) -> Option<i64> {
+        let g = self.globals[self.global_at(a)?];
+        if g.2 || a + size as u64 > g.1 {
+            return None;
+        }
+        let off = self.elf.offset_of(a, size as u64)?;
+        match size {
+            8 => elf::u64_at(&self.elf.data, off).map(|v| v as i64),
+            4 => elf::u32_at(&self.elf.data, off).map(|v| v as i64),
+            _ => None,
+        }
+    }
+
     fn sym_at(&self, a: u64) -> Option<Arc<str>> {
         let i = self.syms.partition_point(|(addr, _)| *addr <= a);
         (i > 0).then(|| self.syms[i - 1].1.clone())
@@ -464,6 +542,9 @@ impl<'a> Object<'a> {
             exports: Vec::new(),
             taken_imports: Vec::new(),
             regions: Vec::new(),
+            restarts: Vec::new(),
+            globals: Vec::new(),
+            relays: Vec::new(),
             imports: HashMap::new(),
             strings: Vec::new(),
             path_args,
@@ -509,6 +590,15 @@ impl<'a> Object<'a> {
             let dynamic = s.kind == elf::SHT_DYNSYM;
             let (syms, strtab) = elf.symbols(s);
             for sym in syms {
+                if sym.kind() == 1 /* STT_OBJECT */ && sym.size != 0 {
+                    let writable_data = elf.shdrs.get(sym.shndx as usize).is_some_and(|sec| {
+                        sec.kind == elf::SHT_PROGBITS && sec.flags & 3 == 3 && sec.flags & elf::SHF_EXECINSTR == 0
+                    });
+                    if writable_data {
+                        let exported = dynamic && sym.bind() != elf::STB_LOCAL;
+                        o.globals.push((sym.value, sym.value + sym.size, exported));
+                    }
+                }
                 if sym.kind() != elf::STT_FUNC && sym.kind() != elf::STT_GNU_IFUNC {
                     continue;
                 }
@@ -523,12 +613,52 @@ impl<'a> Object<'a> {
                 }
             }
         }
+        // Variables: merge symbols that overlap, so each address has one answer.
+        o.globals.sort();
+        let mut merged: Vec<(u64, u64, bool)> = Vec::new();
+        for g in std::mem::take(&mut o.globals) {
+            match merged.last_mut() {
+                Some(last) if g.0 < last.1 => {
+                    last.1 = last.1.max(g.1);
+                    last.2 |= g.2;
+                }
+                _ => merged.push(g),
+            }
+        }
+        o.globals = merged;
+        let mut relocated: Vec<u64> = Vec::new();
+        if o.is_go {
+            // A stripped Go binary still names its functions, in the table
+            // its own runtime uses.
+            for (addr, name) in gopclntab(elf) {
+                if o.text_of(addr).is_none() {
+                    continue;
+                }
+                o.mark(addr, F_CUT);
+                let name = o.intern(&name);
+                if name.starts_with("runtime.morestack") {
+                    o.restarts.push(addr);
+                }
+                o.syms.push((addr, name));
+            }
+            for (addr, name) in o.syms.clone() {
+                if name.starts_with("runtime.morestack") && !o.restarts.contains(&addr) {
+                    o.restarts.push(addr);
+                }
+            }
+        }
         for s in elf.shdrs.iter().filter(|s| s.kind == elf::SHT_RELA) {
             let (syms, strtab) = match elf.shdrs.get(s.link as usize) {
                 Some(symsec) if symsec.kind == elf::SHT_DYNSYM || symsec.kind == elf::SHT_SYMTAB => elf.symbols(symsec),
                 _ => (Vec::new(), 0),
             };
             for rel in elf.relas(s) {
+                relocated.push(rel.offset);
+                relocated.push(rel.addend as u64);
+                if let Some(sym) = syms.get(rel.sym as usize).filter(|_| rel.sym != 0) {
+                    relocated.push(sym.value);
+                    relocated.push(sym.value.wrapping_add(rel.addend as u64));
+                }
                 let mut slot = GotSlot { slot: rel.offset, name: None, local: 0 };
                 match rel.kind {
                     elf::R_X86_64_RELATIVE | elf::R_X86_64_IRELATIVE => {
@@ -561,6 +691,9 @@ impl<'a> Object<'a> {
         }
         o.slots.sort_by_key(|s| s.slot);
         o.slots.dedup_by_key(|s| s.slot);
+        for a in relocated {
+            o.touch_global(a);
+        }
         o.syms.sort_by(|a, b| a.0.cmp(&b.0));
         o.mark(elf.entry, F_CUT | F_TAKEN);
         o
@@ -590,6 +723,13 @@ impl<'a> Object<'a> {
             let (lo, hi, offset) = (self.texts[ti].lo, self.texts[ti].hi, self.texts[ti].offset);
             let bytes = &self.elf.data[offset..offset + (hi - lo) as usize];
             let mut marks: Vec<(u64, u8)> = Vec::new();
+            let mut touched: Vec<u64> = Vec::new();
+            let track = !self.globals.is_empty();
+            let (g_lo, g_hi) = (
+                self.globals.first().map(|g| g.0).unwrap_or(0),
+                self.globals.last().map(|g| g.1).unwrap_or(0),
+            );
+            let mut info = InstructionInfoFactory::new();
             let mut pos = 0usize;
             let mut term = true;
             let mut d = Decoder::with_ip(64, bytes, lo, DecoderOptions::NONE);
@@ -612,6 +752,39 @@ impl<'a> Object<'a> {
                 }
                 self.texts[ti].flags[here] |= F_INSN | if term { F_TERM } else { 0 };
                 term = false;
+                if track {
+                    // Any way of reaching a variable other than reading it
+                    // at a fixed address.
+                    for k in 0..i.op_count() {
+                        match i.op_kind(k) {
+                            OpKind::Memory => {
+                                let addr = if i.is_ip_rel_memory_operand() {
+                                    i.ip_rel_memory_address()
+                                } else if i.memory_base() == Register::None {
+                                    i.memory_displacement64()
+                                } else {
+                                    continue;
+                                };
+                                if addr < g_lo || addr >= g_hi {
+                                    continue;
+                                }
+                                let plain_read = i.mnemonic() != Mnemonic::Lea
+                                    && i.memory_index() == Register::None
+                                    && info.info(&i).used_memory().iter().all(|m| m.access() == OpAccess::Read);
+                                if !plain_read {
+                                    touched.push(addr);
+                                }
+                            }
+                            OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64 => {
+                                let v = i.immediate(k);
+                                if v >= g_lo && v < g_hi {
+                                    touched.push(v);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if i.mnemonic() == Mnemonic::Syscall {
                     self.texts[ti].flags[here] |= F_SYSCALL;
                 }
@@ -637,6 +810,27 @@ impl<'a> Object<'a> {
             }
             for (a, f) in marks {
                 self.mark(a, f);
+            }
+            for a in touched {
+                self.touch_global(a);
+            }
+        }
+        // A variable's address kept in data, relocated or not.
+        if let (Some(first), Some(last)) = (self.globals.first().copied(), self.globals.last().copied()) {
+            let mut found = Vec::new();
+            for p in self.elf.phdrs.iter().filter(|p| p.kind == elf::PT_LOAD) {
+                let mut off = 0u64;
+                while off + 8 <= p.filesz {
+                    if let Some(word) = elf::u64_at(&self.elf.data, (p.offset + off) as usize) {
+                        if word >= first.0 && word < last.1 {
+                            found.push(word);
+                        }
+                    }
+                    off += 8;
+                }
+            }
+            for a in found {
+                self.touch_global(a);
             }
         }
         // Code after a terminator that nothing jumps to: reached some other way.
@@ -717,6 +911,7 @@ impl<'a> Object<'a> {
             t.site = 0;
             t.via = 0;
             t.via_target = 0;
+            t.chain = None;
             t.callee = None;
             t.a = [UNK; 6];
         }
@@ -724,7 +919,9 @@ impl<'a> Object<'a> {
     }
 
     /// A value from a callee's summary, seen from the call site.
-    fn subst(v: Val, s: &St) -> Val {
+    /// `pushed`: what the transfer put on the stack (8 for a call, nothing
+    /// for a jump).
+    fn subst(v: Val, s: &St, pushed: i64) -> Val {
         let out = match v.k {
             Kind::Entry => {
                 if v.r as usize == RSP {
@@ -734,11 +931,12 @@ impl<'a> Object<'a> {
                 }
             }
             Kind::Slot => {
-                // The callee's entry stack pointer is ours minus the return address.
+                // The callee's entry stack pointer is ours, minus the
+                // return address if one was pushed.
                 if s.r[RSP].k != Kind::StackAddr {
                     return UNK;
                 }
-                let off = s.r[RSP].v - 8 + v.v;
+                let off = s.r[RSP].v - pushed + v.v;
                 let idx = off / 8 + SLOT_BIAS;
                 if off % 8 != 0 || idx < 0 || idx >= NSLOT as i64 {
                     return UNK;
@@ -792,9 +990,10 @@ impl<'a> Object<'a> {
                     if !self.tpl_open(&t) || t.round != self.cur_round - 1 {
                         continue;
                     }
-                    t.nr = Self::subst(t.nr, s);
+                    let pushed = if kind == K_CALL || kind == K_CALL_MEM || kind == K_RELAY { 8 } else { 0 };
+                    t.nr = Self::subst(t.nr, s, pushed);
                     for k in 0..6 {
-                        t.a[k] = Self::subst(t.a[k], s);
+                        t.a[k] = Self::subst(t.a[k], s, pushed);
                     }
                     if t.depth >= MAX_DEPTH {
                         // Followed far enough: whatever is still open stays unknown.
@@ -807,6 +1006,18 @@ impl<'a> Object<'a> {
                             }
                         }
                     }
+                    if t.via != 0 {
+                        t.chain = Some(Arc::new(Link {
+                            object: t.via_object.take().unwrap_or_else(|| self.path.clone()),
+                            at: t.via,
+                            len: t.via_len,
+                            kind: t.via_kind,
+                            callee: t.callee.take(),
+                            target: t.via_target,
+                            next: t.chain.take(),
+                        }));
+                    }
+                    t.via_object = Some(self.path.clone());
                     t.via = at;
                     t.via_len = len;
                     t.via_kind = kind;
@@ -870,7 +1081,18 @@ impl<'a> Object<'a> {
                     s.r[i] = UNK;
                 }
             }
-            s.wipe_slots();
+            // A Go function's own frame holds nothing it expects a call
+            // to keep, but the slots above its return address are another
+            // matter: they are where it was told to spill its register
+            // arguments (or, for assembly, where its arguments are), and no
+            // callee of its own is given them.
+            if s.esc || s.r[RSP].k != Kind::StackAddr {
+                s.wipe_slots();
+            } else {
+                for i in 0..=SLOT_BIAS as usize {
+                    s.s[i] = UNK;
+                }
+            }
             return;
         }
         for i in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] {
@@ -907,9 +1129,10 @@ impl<'a> Object<'a> {
         }
     }
 
-    /// The instruction's memory operand as a stack slot:
-    /// Ok(Some(i)) resolved, Ok(None) not the stack, Err(()) the stack but unknown where.
-    fn mem_slot(s: &St, i: &Instruction) -> Result<Option<usize>, ()> {
+    /// The instruction's memory operand as an offset in the stack frame
+    /// (0: the return address): Ok(Some(off)) resolved, Ok(None) not the
+    /// stack, Err(()) the stack but unknown where.
+    fn mem_off(s: &St, i: &Instruction) -> Result<Option<i64>, ()> {
         if i.segment_prefix() != Register::None {
             return Ok(None);
         }
@@ -920,17 +1143,27 @@ impl<'a> Object<'a> {
         if i.memory_index() != Register::None {
             return Err(());
         }
-        let off = s.r[idx].v + i.memory_displacement64() as i64;
-        let slot = off / 8 + SLOT_BIAS;
-        if off % 8 != 0 || slot < 0 || slot >= NSLOT as i64 {
-            return Err(());
+        Ok(Some(s.r[idx].v + i.memory_displacement64() as i64))
+    }
+
+    /// A write of `size` bytes at a known frame offset. Every slot it
+    /// touches is now unknown, unless it is exactly one slot. Slots outside
+    /// the tracked range were never known.
+    fn store_at(s: &mut St, off: i64, size: i64, v: Val) {
+        let exact = size == 8 && off % 8 == 0;
+        let first = off.div_euclid(8) + SLOT_BIAS;
+        let last = (off + size.max(1) - 1).div_euclid(8) + SLOT_BIAS;
+        for slot in first.max(0)..=last.min(NSLOT as i64 - 1) {
+            s.s[slot as usize] = if exact { v } else { UNK };
         }
-        Ok(Some(slot as usize))
     }
 
     fn store(s: &mut St, i: &Instruction, v: Val) {
-        match Self::mem_slot(s, i) {
-            Ok(Some(slot)) => s.s[slot] = if i.memory_size().size() == 8 { v } else { UNK },
+        match Self::mem_off(s, i) {
+            Ok(Some(off)) => match i.memory_size().size() {
+                0 => s.wipe_slots(),
+                size => Self::store_at(s, off, size as i64, v),
+            },
             Err(()) => s.wipe_slots(),
             Ok(None) => {
                 if s.esc {
@@ -941,12 +1174,16 @@ impl<'a> Object<'a> {
     }
 
     fn load_mem(s: &St, i: &Instruction) -> Val {
-        match Self::mem_slot(s, i) {
-            Ok(Some(slot)) => match i.memory_size().size() {
-                8 => s.s[slot],
-                4 => s.s[slot].width(Width::Zero32),
-                _ => UNK,
-            },
+        let slot = match Self::mem_off(s, i) {
+            Ok(Some(off)) if off % 8 == 0 => off / 8 + SLOT_BIAS,
+            _ => return UNK,
+        };
+        if slot < 0 || slot >= NSLOT as i64 {
+            return UNK;
+        }
+        match i.memory_size().size() {
+            8 => s.s[slot as usize],
+            4 => s.s[slot as usize].width(Width::Zero32),
             _ => UNK,
         }
     }
@@ -1003,6 +1240,8 @@ impl<'a> Object<'a> {
                         callee: None,
                         via_target: 0,
                         depth: 0,
+                        via_object: None,
+                        chain: None,
                         strings: Vec::new(),
                         round: 0,
                     };
@@ -1028,8 +1267,15 @@ impl<'a> Object<'a> {
                     } else {
                         (0, None, K_CALL)
                     };
+                    if target != 0 && self.restarts.contains(&target) {
+                        return;
+                    }
                     if target != 0 || slot.is_some() {
                         self.on_transfer(r, mode, kind, target, slot, &s, ip, i.len() as u8);
+                    } else if !self.relays.is_empty() && !matches!(s.r[RDI].k, Kind::Unknown | Kind::StackAddr | Kind::Image) {
+                        for k in 0..self.relays.len() {
+                            self.on_transfer(r, mode, K_RELAY, self.relays[k], None, &s, ip, i.len() as u8);
+                        }
                     }
                     self.clobber_after_call(&mut s);
                     continue;
@@ -1138,7 +1384,17 @@ impl<'a> Object<'a> {
                                 }
                             }
                         }
-                        Val { def: 0, ..Self::load_mem(&s, &i) }
+                        let fixed = if i.is_ip_rel_memory_operand() {
+                            self.global_const(i.ip_rel_memory_address(), i.memory_size().size())
+                        } else if i.memory_base() == Register::None && i.memory_index() == Register::None {
+                            self.global_const(i.memory_displacement64(), i.memory_size().size())
+                        } else {
+                            None
+                        };
+                        match fixed {
+                            Some(v) => Val::constant(v),
+                            None => Val { def: 0, ..Self::load_mem(&s, &i) },
+                        }
                     } else {
                         UNK
                     };
@@ -1215,10 +1471,8 @@ impl<'a> Object<'a> {
                             UNK
                         };
                         s.r[RSP].v -= 8;
-                        match Self::rsp_slot(&s) {
-                            Some(slot) => s.s[slot] = if v.k == Kind::StackAddr { UNK } else { v },
-                            None => s.wipe_slots(),
-                        }
+                        let off = s.r[RSP].v;
+                        Self::store_at(&mut s, off, 8, if v.k == Kind::StackAddr { UNK } else { v });
                     } else {
                         s.wipe_slots();
                     }
@@ -1319,8 +1573,42 @@ impl<'a> Object<'a> {
 
     // ------------------------------------------------------------- driver
 
+    /// The forwarding functions of a modelled library: private functions
+    /// that do nothing but jump to `syscall`.
+    fn find_relays(&mut self) {
+        let soname = self.elf.dynamic().iter().find(|(tag, _)| *tag == elf::DT_SONAME).map(|(_, v)| *v);
+        let modelled = soname
+            .and_then(|v| self.elf.dynstr(&self.elf.dynamic(), v))
+            .is_some_and(|name| RELAY_MODELS.contains(&name));
+        if !modelled {
+            return;
+        }
+        for r in 0..self.regions.len() {
+            let addr = self.regions[r].addr;
+            if self.exports.iter().any(|(_, a)| *a == addr) {
+                continue;
+            }
+            let mut a = addr;
+            for _ in 0..3 {
+                let Some(i) = self.decode(a) else { break };
+                if i.flow_control() == FlowControl::UnconditionalBranch && i.op0_kind() == OpKind::NearBranch64 {
+                    let slot = self.thunk_slot(i.near_branch_target());
+                    if slot.and_then(|s| s.name).is_some_and(|n| &*n == "syscall") {
+                        self.relays.push(addr);
+                    }
+                    break;
+                }
+                if i.flow_control() != FlowControl::Next {
+                    break;
+                }
+                a += i.len() as u64;
+            }
+        }
+    }
+
     pub fn run(mut self) -> Output {
         self.sweep();
+        self.find_relays();
         // Round 0: system call sites and the call graph.
         for r in 0..self.regions.len() {
             self.analyze(r, Mode::Record);
@@ -1399,12 +1687,14 @@ impl<'a> Object<'a> {
                             via_target: 0,
                             nr_imm: 0,
                             depth: 0,
+                            chain: Vec::new(),
                         });
                     }
                 }
             }
         }
         out.taken_imports = self.taken_imports.clone();
+        out.relays = self.relays.clone();
         for (name, addr) in &self.exports {
             let Some(r) = self.region_at(*addr) else { continue };
             out.exports.push((name.clone(), *addr));
@@ -1438,7 +1728,7 @@ impl<'a> Object<'a> {
         for r in &self.regions {
             let f = self.flag(r.addr);
             let orph = f & F_ORPH != 0;
-            if f & F_TAKEN != 0 {
+            if f & F_TAKEN != 0 && !self.relays.contains(&r.addr) {
                 out.taken.push(r.addr);
             }
             if orph {
@@ -1484,6 +1774,12 @@ impl<'a> Object<'a> {
                         out.symbols.insert(t.site, sym);
                     }
                 }
+                if nr.is_none() {
+                    // The function a call of unknown number is made from.
+                    if let Some(sym) = self.sym_at(r.addr) {
+                        out.symbols.entry(r.addr).or_insert(sym);
+                    }
+                }
                 out.records.push(Record {
                     region: r.addr,
                     open: self.tpl_open(t),
@@ -1499,6 +1795,7 @@ impl<'a> Object<'a> {
                     via_target: t.via_target,
                     nr_imm: if nr.is_some() { t.nr.def } else { 0 },
                     depth: t.depth,
+                    chain: std::iter::successors(t.chain.clone(), |l| l.next.clone()).collect(),
                 });
             }
         }
@@ -1514,6 +1811,30 @@ pub fn extract(path: &str, elf: &Elf, arity: &[i32], path_args: &[u8], imports: 
     o.run()
 }
 
+/// Function entry points and names from a Go binary's line table (the
+/// layout Go has used since 1.18).
+fn gopclntab(elf: &Elf) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let Some(sec) = elf.shdrs.iter().find(|s| elf.section_name(s) == ".gopclntab") else { return out };
+    let (lo, hi) = (sec.offset as usize, (sec.offset + sec.size) as usize);
+    let Some(d) = elf.data.get(lo..hi) else { return out };
+    let magic = elf::u32_at(d, 0);
+    if !matches!(magic, Some(0xffff_fff0) | Some(0xffff_fff1)) || d.get(7) != Some(&8) {
+        return out;
+    }
+    let word = |k: usize| elf::u64_at(d, 8 + 8 * k);
+    let (Some(nfunc), Some(text), Some(names), Some(tab)) = (word(0), word(2), word(3), word(7)) else { return out };
+    let (names, tab) = (names as usize, tab as usize);
+    for k in 0..nfunc as usize {
+        let (Some(entry), Some(func)) = (elf::u32_at(d, tab + 8 * k), elf::u32_at(d, tab + 8 * k + 4)) else { break };
+        let Some(name_off) = elf::u32_at(d, tab + func as usize + 4) else { break };
+        let start = names + name_off as usize;
+        let Some(len) = d.get(start..).and_then(|r| r.iter().position(|b| *b == 0)) else { break };
+        out.push((text + entry as u64, String::from_utf8_lossy(&d[start..start + len]).into_owned()));
+    }
+    out
+}
+
 // ----------------------------------------------------------------- rewrite
 
 /// One step of a rewriting plan (see `specialize`).
@@ -1523,7 +1844,9 @@ pub enum Step {
     Imm { vaddr: u64, value: u32 },
     /// Copy a function into a new segment and apply the immediates to the
     /// copy: a wrapper monomorphized for one kind of call.
-    Clone { id: usize, what: Callee, imms: Vec<(u64, u32)> },
+    /// Calls inside the copy can be sent to other copies (`inner`), which is
+    /// how a constant is carried through several levels of calls.
+    Clone { id: usize, what: Callee, imms: Vec<(u64, u32)>, inner: Vec<Inner> },
     /// The direct call at `vaddr` goes to a function of this object. Make
     /// it go to copy `id` of that function.
     Retarget { id: usize, vaddr: u64, len: u8, kind: u8 },
@@ -1536,6 +1859,22 @@ pub enum Step {
     /// marker, the read copies from `bytes` (the file, carried in the new
     /// segment), the closes do nothing. All of it or none.
     Fold { open: fold::CallAt, read: fold::CallAt, closes: Vec<fold::CallAt>, bytes: Vec<u8> },
+}
+
+/// A call instruction inside a function being copied, and where the copy's
+/// version of it should go.
+pub struct Inner {
+    pub vaddr: u64,
+    pub len: u8,
+    pub kind: u8,
+    pub to: To,
+}
+
+pub enum To {
+    /// Copy `id` in this object (made by an earlier step).
+    Copy(usize),
+    /// The copy `distance` bytes after the imported function `symbol`.
+    Remote { symbol: String, distance: i64 },
 }
 
 /// Which function to copy.
@@ -1566,6 +1905,7 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
         obj.sweep(); // function boundaries, for copies made by address
     }
     let mut copies: HashMap<usize, u64> = HashMap::new();
+    let mut unwind = unwind::Unwind::load(elf);
     let mut src = elf.data.clone(); // what copies are made from: imm patches included
     let mut buf = elf.data.clone();
     let mut seg: Vec<u8> = Vec::new();
@@ -1630,7 +1970,7 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
                 }
                 None => done.push(Done::Skipped("immediate not in the file".into())),
             },
-            Step::Clone { id, what, imms } => {
+            Step::Clone { id, what, imms, inner } => {
                 let result = (|| -> Result<i64, String> {
                     if note.is_none() {
                         return Err("no spare program header".into());
@@ -1643,6 +1983,10 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
                             let r = obj.region_at(*addr).ok_or("not a function entry")?;
                             let t = &obj.texts[obj.text_of(*addr).ok_or("not code")?];
                             let end = obj.regions.get(r + 1).map(|n| n.addr).filter(|a| *a <= t.hi).unwrap_or(t.hi);
+                            // Or to the end of its unwind range, which
+                            // takes in landing pads after the last return.
+                            let described = unwind.as_ref().filter(|_| !obj.is_go).and_then(|u| u.end_of(elf, *addr));
+                            let end = described.filter(|e| *e > end && *e <= t.hi).unwrap_or(end);
                             local = format!("the function at {addr:#x}");
                             (local.as_str(), (*addr, end - addr))
                         }
@@ -1655,11 +1999,22 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
                     let delta = (seg_va + at as u64) as i64 - addr as i64;
                     let mut d = Decoder::with_ip(64, &src[start..start + size as usize], addr, DecoderOptions::NONE);
                     let mut i = Instruction::default();
+                    let mut falls = false;
+                    let mut calls = false;
                     while d.can_decode() {
                         d.decode_out(&mut i);
                         if i.is_invalid() {
                             return Err(format!("{symbol}: undecodable instruction"));
                         }
+                        falls = !matches!(
+                            i.flow_control(),
+                            FlowControl::Return
+                                | FlowControl::UnconditionalBranch
+                                | FlowControl::IndirectBranch
+                                | FlowControl::Interrupt
+                                | FlowControl::Exception
+                        );
+                        calls |= matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
                         let co = d.get_constant_offsets(&i);
                         let at_insn = (i.ip() - addr) as usize;
                         match i.flow_control() {
@@ -1697,6 +2052,65 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
                             return Err(format!("site outside {symbol}"));
                         }
                         put32(&mut copy[(va - addr) as usize..], *value);
+                    }
+                    let base = seg_va + at as u64;
+                    if falls {
+                        // The original runs on into what follows it; so must the copy.
+                        let from = base + copy.len() as u64 + 5;
+                        copy.push(0xe9);
+                        copy.extend_from_slice(&((addr + size).wrapping_sub(from) as u32).to_le_bytes());
+                    }
+                    for c in inner {
+                        if c.vaddr < addr || c.vaddr + c.len as u64 > addr + size {
+                            return Err(format!("{symbol}: an inner call lies outside it"));
+                        }
+                        let o = (c.vaddr - addr) as usize;
+                        let b = &src[start + o..start + o + c.len as usize];
+                        let encoded = match c.kind {
+                            K_CALL => b.len() == 5 && b[0] == 0xe8,
+                            K_JMP => b.len() == 5 && b[0] == 0xe9,
+                            K_CALL_MEM => b.len() == 6 && b[0] == 0xff && b[1] == 0x15,
+                            K_JMP_MEM => b.len() == 6 && b[0] == 0xff && b[1] == 0x25,
+                            _ => false,
+                        };
+                        if !encoded {
+                            return Err(format!("{symbol}: unexpected inner call encoding"));
+                        }
+                        let target = match &c.to {
+                            To::Copy(inner_id) => {
+                                *copies.get(inner_id).ok_or_else(|| format!("{symbol}: an inner copy could not be made"))?
+                            }
+                            To::Remote { symbol: callee, distance } => {
+                                if !now {
+                                    return Err(format!("{symbol}: the object binds lazily"));
+                                }
+                                let slot = obj.slots.iter().find(|s| s.name.as_deref() == Some(callee.as_str()));
+                                let slot = slot.ok_or_else(|| format!("{symbol}: no GOT slot for an inner call"))?;
+                                // mov slot(%rip), %r11; lea distance(%r11), %r11; jmp *%r11
+                                let stub = base + copy.len() as u64;
+                                copy.extend_from_slice(&[0x4c, 0x8b, 0x1d]);
+                                copy.extend_from_slice(&(slot.slot.wrapping_sub(stub + 7) as u32).to_le_bytes());
+                                copy.extend_from_slice(&[0x4d, 0x8d, 0x9b]);
+                                copy.extend_from_slice(&(*distance as u32).to_le_bytes());
+                                copy.extend_from_slice(&[0x41, 0xff, 0xe3]);
+                                stub
+                            }
+                        };
+                        copy[o] = if c.kind == K_CALL || c.kind == K_CALL_MEM { 0xe8 } else { 0xe9 };
+                        put32(&mut copy[o + 1..], target.wrapping_sub(base + o as u64 + 5) as u32);
+                        if c.len == 6 {
+                            copy[o + 5] = 0x90;
+                        }
+                    }
+                    // A copy that makes calls can have an exception or a
+                    // stack walk pass through it, and needs its frame
+                    // described like the original's.
+                    let described = match unwind.as_mut() {
+                        Some(u) if !obj.is_go => u.copy(elf, addr, size, base, copy.len() as u64),
+                        _ => Err("the object has no unwind table that could describe it".into()),
+                    };
+                    if let (Err(why), true) = (described, calls) {
+                        return Err(format!("{symbol}: {why}"));
                     }
                     let at = reserve(&mut seg, copy.len());
                     seg[at..at + copy.len()].copy_from_slice(&copy);
@@ -1852,6 +2266,18 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
     if !seg.is_empty() {
         let note = note.expect("a segment was written without a program header for it");
         let off = (buf.len() + 0xfff) & !0xfff;
+        if let Some(u) = unwind.as_ref().filter(|u| !u.is_empty()) {
+            let at = reserve(&mut seg, u.len());
+            match u.emit(seg_va + at as u64) {
+                Ok((bytes, hdr)) => {
+                    seg[at..at + bytes.len()].copy_from_slice(&bytes);
+                    let hdr_at = (at + hdr) as u64;
+                    u.repoint(elf, &mut buf, off as u64 + hdr_at, seg_va + hdr_at, (bytes.len() - hdr) as u64);
+                }
+                // The copies stay; they are then described as before: not at all.
+                Err(_) => seg.truncate(at),
+            }
+        }
         let ph = elf.phoff as usize + note * elf.phentsize as usize;
         buf[ph..ph + 4].copy_from_slice(&elf::PT_LOAD.to_le_bytes());
         buf[ph + 4..ph + 8].copy_from_slice(&(elf::PF_R | elf::PF_X).to_le_bytes());
@@ -1962,6 +2388,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
             r.depth,
             r.paths.iter().flatten().map(|p| &**p).collect::<Vec<_>>().join(" ")
         );
+        if r.nr.is_none() && !r.open {
+            println!("U\t{:#x}\t{}", r.region, out.symbols.get(&r.region).map(|s| &**s).unwrap_or("-"));
+        }
     }
     for (from, to) in &out.edges {
         match to {

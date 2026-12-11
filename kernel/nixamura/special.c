@@ -14,6 +14,8 @@ unsigned long nxm_sc_hits[1];
 unsigned long nxm_sc_misses[1];
 unsigned long nxm_kind_hits[1];
 unsigned long nxm_kind_misses[1];
+unsigned long nxm_sc_cost[1];
+unsigned long nxm_sc_timed[1];
 const char *const nxm_sc_names[] = {
 	""
 };

@@ -145,6 +145,24 @@ pub fn emit_manifest(
             ]);
             let trap = "kernel/nixamura/strict.c: a removed call is logged on the console \
                         and the caller is killed with SIGSYS";
+            let models = st.get("library_models").map(len).unwrap_or(0);
+            let modeled_sites = py::to_str(&stat("modeled_sites"));
+            if models > 0 || modeled_sites != "0" {
+                fixed(
+                    "kernel/syscall-surface/models",
+                    &format!(
+                        "Some call sites take their number from a place the analysis cannot follow \
+                         by reading code, and are covered by what is known of the library instead: \
+                         {modeled_sites} sites in glibc's setxid broadcast and Go's all-threads \
+                         replay (both repeat a call another site made in view), and {models} \
+                         libraries that call syscall() through a private table of function \
+                         pointers (libcap). These are statements about those libraries, not \
+                         derived from the closure.",
+                    ),
+                    "tools/src/analyze.rs (MODELS, GO_REPLAY); tools/src/callsites.rs (RELAY_MODELS)",
+                    trap,
+                );
+            }
             if py::truthy(syscalls.at("open")?) {
                 fixed(
                     "kernel/syscall-surface",

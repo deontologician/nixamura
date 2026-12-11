@@ -45,6 +45,13 @@ const SETXID: [i64; 7] = [105, 106, 113, 114, 116, 117, 119];
 const MODELS: [&str; 4] =
     ["__nptl_setxid", "__GI___nptl_setxid", "__nptl_setxid_sighandler", "__GI___nptl_setxid_sighandler"];
 
+/// Go's counterpart of the setxid broadcast: `syscall.AllThreadsSyscall`
+/// makes a call on the current thread, then has every other thread repeat
+/// it from a record of its number and arguments. This is the function that
+/// repeats. The first call is an ordinary call site with the number in a
+/// register, and is analysed as one.
+const GO_REPLAY: &str = "runtime.runPerThreadSyscall";
+
 pub struct Obj {
     pub path: String,
     pub real: String,
@@ -624,9 +631,15 @@ pub fn main(args: &[String]) -> Result<(), String> {
                         .and_then(|j| objs[*j].out.symbols.get(&rec.site))
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "-".into());
+                    let caller = o.out.symbols.get(&rec.region).map(|s| &**s).unwrap_or("-");
                     if MODELS.contains(&sym.as_str()) {
                         modeled += 1;
                         SETXID.to_vec()
+                    } else if o.out.is_go && caller == GO_REPLAY {
+                        // It makes no call that was not first made, with its
+                        // number in view, by the function that asked.
+                        modeled += 1;
+                        Vec::new()
                     } else {
                         dynamic.entry((rec.origin.to_string(), rec.site)).or_insert_with(|| {
                             json!({"object": &*rec.origin, "site": hex(rec.site), "symbol": sym, "reached_in": o.path})
@@ -641,6 +654,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 let via = json!({
                     "object": o.path, "at": hex(rec.via), "len": rec.via_len, "kind": rec.via_kind,
                     "callee": rec.callee.as_deref().unwrap_or("-"), "target": hex(rec.via_target), "nr_imm": hex(rec.nr_imm), "depth": rec.depth,
+                    "chain": rec.chain.iter().map(|l| json!({
+                        "object": &*l.object, "at": hex(l.at), "len": l.len, "kind": l.kind,
+                        "callee": l.callee.as_deref().unwrap_or("-"), "target": hex(l.target),
+                    })).collect::<Vec<_>>(),
                 });
                 let k = match calls.iter().position(|c| c.nr == n && c.args == rec.args && c.paths == rec.paths) {
                     Some(k) => k,
@@ -726,6 +743,16 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "objects": objs.len(),
         "objects_loaded": r.loaded.len(),
         "modeled_sites": modeled,
+        "library_models": objs
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| r.loaded.contains(i) && !o.out.relays.is_empty())
+            .map(|(_, o)| json!({
+                "object": o.path,
+                "functions": o.out.relays.iter().map(|a| hex(*a)).collect::<Vec<_>>(),
+                "model": "system calls through a private table of function pointers that forward to syscall(): called only by this library's own indirect calls, with the number as first argument",
+            }))
+            .collect::<Vec<_>>(),
         "executables": count(&|_, o| o.executable),
         "executables_reached": count(&|i, o| o.executable && loaded(i)),
         "plugins": count(&|_, o| o.plugin),

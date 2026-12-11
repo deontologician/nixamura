@@ -38,6 +38,7 @@ let
   nixamura = appliance.config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
+  deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
 
@@ -115,6 +116,7 @@ in
   restart-test-image = restartTest.image;
   inherit smoke;
   fixed-test = fixedTest;
+  deep-test = deepTest;
   redis-test = redisTest;
   postgresql-test = postgresqlTest;
 
@@ -135,6 +137,12 @@ in
     fixed =
       qemuTest "fixed" ./tests/fixed-test.sh
         "${fixedTest.image}/bzImage ${fixedTest.image}/special.json";
+    # A C++ program whose system call arguments are fixed several calls
+    # above the call: copies of the functions in between, exceptions
+    # through them, and the entries the calls arrive at.
+    deep =
+      qemuTest "deep" ./tests/deep-test.sh
+        "${deepTest.image}/bzImage ${deepTest.image}/special.json";
     # A stock NixOS module, unmodified: notify readiness, privileged
     # ExecStartPre, resource limits, build-time uid allocation.
     redis = pkgs.runCommand "nixamura-redis-test" {
