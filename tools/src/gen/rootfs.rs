@@ -283,6 +283,10 @@ pub fn emit_initramfs_list(
     }
 
     list.comment("systemd.tmpfiles directories owned by the services' users");
+    // Parents before children, whatever order the rules came in: a parent
+    // listed implicitly, for a child, would be root's.
+    let mut directories: Vec<&Json> = directories.iter().collect();
+    directories.sort_by_cached_key(|item| item.at("path").map(py::to_str).unwrap_or_default());
     for item in directories {
         let path = py::to_str(item.at("path")?);
         let parts: Vec<&str> = path.trim_end_matches('/').trim_matches('/').split('/').collect();
