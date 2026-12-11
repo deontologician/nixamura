@@ -321,22 +321,37 @@ Some cautions about these numbers.
 
 ## Stock modules
 
-"Compiles" below means the extractor and generator accept the module as
-nixpkgs ships it, with a minimal `enable = true` configuration and its
-assumptions acknowledged. Only the ones marked booted have been run.
+`tests/smoke.nix` is a corpus of 18 service modules as nixpkgs ships them,
+each with a minimal `enable = true` configuration. For each one the corpus
+builds an image at level 1, boots it, and requires a protocol-level answer
+from the service: an HTTP response, an SSH banner, a DNS reply, an MQTT
+CONNACK, an NTP reply.
 
-- **Booted in QEMU and exercised by a test:** nginx, redis, PostgreSQL.
-- **Compiles, not booted:** openssh, caddy, haproxy, lighttpd, memcached,
+- **Boot and answer (18):** openssh, caddy, haproxy, lighttpd, memcached,
   unbound, coredns, knot, chrony, mosquitto, nats, etcd, minio, mariadb,
-  prometheus, grafana, gitea, ntfy-sh.
-- **Refused:** dnsmasq (`Type=dbus`), vsftpd (`Type=forking` with
-  `Restart=always`), tor (`RootDirectory=` and bind mounts).
+  prometheus, grafana, gitea, ntfy-sh. Together with nginx, redis and
+  PostgreSQL, which have their own checks.
+- **Refused at build time:** dnsmasq (`Type=dbus`), vsftpd (`Type=forking`
+  with `Restart=always`), tor (`RootDirectory=` and bind mounts).
 
-A module that compiles can still fail at run time for a reason the
-acknowledged assumptions cover, for example a program that needs DNS or a
-file under `/etc` that was not listed in `nixamura.etc`. That is what
-acknowledging the assumption means, and it is the main gap between "compiles"
-and "works".
+One answer is a shallow test. It shows the service started with the files,
+directories, accounts and privileges it needs; it does not show that every
+feature of the service works without what the acknowledged assumptions
+leave out (sandboxing, DNS, journald and so on).
+
+Running the corpus is how most of the extractor's gaps were found. What a
+stock module relies on beyond its unit's own settings, and what is now
+carried for it:
+
+- a unit file shipped by the package (`systemd.packages`), which systemd
+  merges with the module's settings; caddy's capabilities and `Type=notify`
+  come from there;
+- `/etc` entries the module adds, including ones only a config file in the
+  store names;
+- directories from `systemd.tmpfiles` rules for the service's user, with
+  quoted paths, created parents first;
+- home directories with `createHome`;
+- the `/var/run` link.
 
 ## How this maps to the spec
 
