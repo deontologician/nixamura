@@ -22,6 +22,7 @@
     "service/nginx/sandboxing"
     "service/nginx/reload"
     "service/nginx/start-limit"
+    "service/nginx/runtime-directory"
   ];
 
   systemd.services.hello = {

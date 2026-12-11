@@ -75,6 +75,14 @@ UNIX PACKET UNIX98_PTYS TMPFS_XATTR TMPFS_POSIX_ACL
 """.split()
 
 # <Kind>Directory= settings and where systemd puts them.
+NOTIFY_DIR = "/run/nixamura"
+
+CONDITIONS = {
+    "ConditionPathExists": "nxm_path_exists",
+    "ConditionPathIsDirectory": "nxm_path_is_directory",
+    "ConditionFileNotEmpty": "nxm_file_not_empty",
+}
+
 DIRECTORY_KINDS = {
     "RuntimeDirectory": ("/run", "RUNTIME_DIRECTORY"),
     "StateDirectory": ("/var/lib", "STATE_DIRECTORY"),
@@ -94,22 +102,93 @@ def as_list(value):
     return value if isinstance(value, list) else [value]
 
 
-def parse_command(text, where):
-    """Split one systemd Exec* line into argv.
+def expand_specifiers(text, spec, where):
+    """Resolve systemd %-specifiers. All of them are static facts here."""
+    out, i = [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch != "%":
+            out.append(ch)
+            i += 1
+            continue
+        key = text[i + 1 : i + 2]
+        if key not in spec:
+            raise GenError(f"{where}: specifier %{key} is not supported")
+        out.append(spec[key])
+        i += 2
+    return "".join(out)
 
-    Only the plain subset is accepted: words, single quotes, double quotes.
-    Anything systemd would expand or treat specially at run time is refused,
-    because expanding it is exactly the work this generator must do instead.
+
+ESCAPES = {"n": "\n", "t": "\t", "s": " ", "\\": "\\", '"': '"', "'": "'", "$": "$", ";": ";"}
+
+
+def parse_command(text, where, env=None, spec=None):
+    """Compile one systemd Exec* line into (argv, flags).
+
+    systemd would parse this line every time the unit starts: strip the
+    prefixes, resolve specifiers, substitute environment variables, split
+    words. All of its inputs are static, so it is done once, here. Anything
+    that depends on run-time state ($MAINPID, a variable the unit does not
+    set) is an error.
     """
-    if text[:1] in "@-:+!|":
-        raise GenError(f"{where}: executable prefix {text[0]!r} is not supported")
-    argv, word, quote, have = [], [], None, False
-    for ch in text:
-        if quote:
+    env = env or {}
+    flags = set()
+    while text[:1] in "@-:+!|":
+        if text[0] == "-":
+            flags.add("NXM_IGNORE_FAILURE")
+        elif text[0] == "+":
+            flags.add("NXM_PRIVILEGED")
+        else:
+            raise GenError(f"{where}: executable prefix {text[0]!r} is not supported")
+        text = text[1:]
+    text = expand_specifiers(text, spec or {"%": "%"}, where)
+
+    def lookup(name):
+        if name not in env:
+            raise GenError(f"{where}: ${name} is not set by the unit, so its value is not static")
+        return env[name]
+
+    argv, word, quote, have, i = [], [], None, False, 0
+    while i < len(text):
+        ch = text[i]
+        i += 1
+        if ch == "\\":
+            nxt = text[i : i + 1]
+            if nxt == "\n":
+                i += 1
+                continue
+            if nxt not in ESCAPES:
+                raise GenError(f"{where}: escape \\{nxt} is not supported")
+            word.append(ESCAPES[nxt])
+            have = True
+            i += 1
+        elif ch == "$" and quote != "'":
+            if text[i : i + 1] == "$":
+                word.append("$")
+                have = True
+                i += 1
+            elif text[i : i + 1] == "{":
+                end = text.find("}", i)
+                if end < 0:
+                    raise GenError(f"{where}: unterminated ${{")
+                word.append(lookup(text[i + 1 : end]))
+                have = True
+                i = end + 1
+            else:
+                match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", text[i:])
+                whole = match and not have and not quote and (
+                    i + match.end() == len(text) or text[i + match.end()].isspace()
+                )
+                if not whole:
+                    # systemd leaves a $ that is not a whole word alone.
+                    word.append("$")
+                    have = True
+                else:
+                    argv.extend(lookup(match.group(0)).split())
+                    i += match.end()
+        elif quote:
             if ch == quote:
                 quote = None
-            elif ch == "\\":
-                raise GenError(f"{where}: backslash escapes are not supported")
             else:
                 word.append(ch)
         elif ch in "'\"":
@@ -118,8 +197,6 @@ def parse_command(text, where):
             if have:
                 argv.append("".join(word))
             word, have = [], False
-        elif ch in "$%;\\":
-            raise GenError(f"{where}: {ch!r} (expansion or separator) is not supported")
         else:
             word.append(ch)
             have = True
@@ -127,9 +204,22 @@ def parse_command(text, where):
         raise GenError(f"{where}: unterminated quote")
     if have:
         argv.append("".join(word))
+    if ";" in argv:
+        raise GenError(f"{where}: ';' command separators are not supported")
     if not argv or not argv[0].startswith("/"):
         raise GenError(f"{where}: command must start with an absolute path")
-    return argv
+    return argv, sorted(flags)
+
+
+def exec_lines(value):
+    """An Exec* setting as a list of lines; an empty line resets the list."""
+    lines = []
+    for line in as_list(value):
+        if str(line).strip() == "":
+            lines = []
+        else:
+            lines.append(str(line))
+    return lines
 
 
 def parse_duration_ms(value, where):
@@ -205,19 +295,29 @@ def parse_assignments(items, where):
 
 
 def read_environment_file(path, where):
-    """EnvironmentFile=: evaluated at build time, so the file must be in the store."""
+    """EnvironmentFile=: read now, because the file is part of the closure.
+
+    A file outside the Nix store would be read when the service starts, and
+    something could write it before then, so its content is not a static fact.
+    """
+    path = path.lstrip("-")
     if not path.startswith("/nix/store/"):
-        raise GenError(f"{where}: EnvironmentFile={path} is not a store path; its contents are not static")
+        raise GenError(f"{where}: EnvironmentFile={path} is outside the Nix store, so it is not static")
     env = {}
     with open(path) as handle:
-        for line in handle:
-            line = line.strip()
+        for raw in handle:
+            line = raw.strip()
             if not line or line[0] in "#;":
                 continue
-            match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s\"'\\]*)", line)
+            match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", line)
             if not match:
                 raise GenError(f"{where}: cannot parse line in {path}: {line!r}")
-            env[match.group(1)] = match.group(2)
+            value = match.group(2)
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            elif re.search(r"[\s\"'\\]", value):
+                raise GenError(f"{where}: cannot parse line in {path}: {line!r}")
+            env[match.group(1)] = value
     return env
 
 
@@ -246,38 +346,46 @@ def c_caps(names, default):
     return " | ".join(f"NXM_CAP({n})" for n in names)
 
 
+class Command:
+    def __init__(self, argv, flags):
+        self.argv, self.flags = argv, flags
+
+
 class Service:
     """One appliance service, with every unit setting resolved to a value."""
 
-    def __init__(self, fact):
+    def __init__(self, fact, host="localhost"):
         self.name = fact["name"]
         self.ident = c_ident(self.name)
         self.description = fact.get("description") or self.name
         self.after = [u.removesuffix(".service") for u in fact.get("after", [])]
+        self.requires = [u.removesuffix(".service") for u in fact.get("requires", [])]
         self.uid, self.gid = fact["uid"], fact["gid"]
         self.groups = fact.get("groups", [])
         self.user = fact["user"]
         sc = dict(fact["serviceConfig"])
         where = f"service {self.name}"
+        prefix, _, instance = self.name.partition("@")
+        spec = {
+            "%": "%", "n": self.name + ".service", "N": self.name, "p": prefix, "i": instance,
+            "t": "/run", "S": "/var/lib", "C": "/var/cache", "L": "/var/log", "E": "/etc",
+            "T": "/tmp", "V": "/var/tmp", "H": host,
+        }
 
-        # Type=notify only changes when dependents may start, and the
-        # extractor refuses a notify service that has dependents.
-        kind = sc.pop("Type", "simple")
-        if kind not in ("simple", "exec", "notify"):
-            raise GenError(f"{where}: Type={kind} is not supported")
+        self.kind = sc.pop("Type", None) or ("simple" if sc.get("ExecStart") else "oneshot")
+        if self.kind in ("exec", "idle"):
+            self.kind = "simple"
+        if self.kind == "notify-reload":
+            self.kind = "notify"
+        if self.kind not in ("simple", "notify", "oneshot", "forking"):
+            raise GenError(f"{where}: Type={self.kind} is not supported")
         sc.pop("NotifyAccess", None)
-
-        start = as_list(sc.pop("ExecStart", None))
-        if len(start) != 1:
-            raise GenError(f"{where}: exactly one ExecStart is required")
-        self.argv = parse_command(start[0], f"{where}: ExecStart")
-        self.pre = [
-            parse_command(cmd, f"{where}: ExecStartPre")
-            for cmd in as_list(sc.pop("ExecStartPre", None))
-        ]
-
+        sc.pop("PIDFile", None)  # only needed to supervise, and forking units are not restarted
+        sc.pop("RemainAfterExit", None)
+        sc.pop("RuntimeDirectoryPreserve", None)
         sc.pop("User", None)
         sc.pop("Group", None)
+        sc.pop("SupplementaryGroups", None)
 
         self.restart = sc.pop("Restart", "no")
         if self.restart not in ("no", "always", "on-failure"):
@@ -298,10 +406,18 @@ class Service:
             else None
         )
         self.no_new_privs = bool(sc.pop("NoNewPrivileges", False))
+        self.nice = int(sc.pop("Nice")) if "Nice" in sc else None
+        self.oom_score_adj = int(sc.pop("OOMScoreAdjust")) if "OOMScoreAdjust" in sc else None
 
-        self.cwd = sc.pop("WorkingDirectory", None)
-        if self.cwd is not None and not str(self.cwd).startswith("/"):
-            raise GenError(f"{where}: WorkingDirectory={self.cwd} must be an absolute path")
+        self.cwd, self.cwd_optional = sc.pop("WorkingDirectory", None), False
+        if self.cwd is not None:
+            self.cwd = expand_specifiers(str(self.cwd), spec, where)
+            if self.cwd.startswith("-"):
+                self.cwd, self.cwd_optional = self.cwd[1:], True
+            if self.cwd == "~":
+                self.cwd = self.user["home"]
+            if not self.cwd.startswith("/"):
+                raise GenError(f"{where}: WorkingDirectory={self.cwd} must be an absolute path")
         self.rlimits = []
         for key in sorted(k for k in sc if k.startswith("Limit")):
             if key[5:] not in RLIMITS:
@@ -312,9 +428,10 @@ class Service:
         # overrides Environment=, which overrides the manager's defaults.
         self.dirs = []  # (path, mode)
         self.env = dict(fact.get("environment", {}))
-        self.env.update(parse_assignments(as_list(sc.pop("Environment", [])), where))
-        for path in as_list(sc.pop("EnvironmentFile", [])):
-            self.env.update(read_environment_file(str(path), where))
+        assignments = [expand_specifiers(str(a), spec, where) for a in as_list(sc.pop("Environment", []))]
+        self.env.update(parse_assignments(assignments, where))
+        for path in exec_lines(sc.pop("EnvironmentFile", [])):
+            self.env.update(read_environment_file(path, where))
         if fact.get("explicitUser"):
             # systemd sets these for a service that names a User=.
             self.env.setdefault("USER", self.user["name"])
@@ -322,17 +439,82 @@ class Service:
             self.env.setdefault("HOME", self.user["home"])
             self.env.setdefault("SHELL", self.user["shell"])
         for key, (base, var) in DIRECTORY_KINDS.items():
-            names = str(sc.pop(key, "")).split()
+            names = " ".join(str(n) for n in as_list(sc.pop(key, ""))).split()
             mode = parse_mode(sc.pop(key + "Mode", "0755"), f"{where}: {key}Mode")
             for name in names:
-                if "/" in name or name in (".", ".."):
-                    raise GenError(f"{where}: {key}={name}: nested names are not supported")
+                parts = name.split("/")
+                if any(part in ("", ".", "..") for part in parts) or ":" in name:
+                    raise GenError(f"{where}: {key}={name} is not supported")
+                # systemd creates missing parents root-owned, mode 0755.
+                for depth in range(1, len(parts)):
+                    self.dirs.append((f"{base}/{'/'.join(parts[:depth])}", None))
                 self.dirs.append((f"{base}/{name}", mode))
             if names:
                 self.env[var] = ":".join(f"{base}/{n}" for n in names)
+        # Credentials are files fixed at build time, so they go in the image.
+        self.credentials = []  # (name, source path or None, literal or None)
+        for item in as_list(sc.pop("SetCredential", [])):
+            name, sep, value = str(item).partition(":")
+            if not sep or "/" in name:
+                raise GenError(f"{where}: cannot parse SetCredential={item}")
+            self.credentials.append((name, None, value))
+        for item in as_list(sc.pop("LoadCredential", [])):
+            name, sep, source = str(item).partition(":")
+            if not sep or "/" in name or not source.startswith("/nix/store/"):
+                raise GenError(
+                    f"{where}: LoadCredential={item}: only a credential read from the Nix store is static"
+                )
+            self.credentials.append((name, source, None))
+        if self.credentials:
+            self.credentials_dir = f"/run/credentials/{self.name}.service"
+            self.env["CREDENTIALS_DIRECTORY"] = self.credentials_dir
+        if self.kind == "notify":
+            self.notify_path = f"{NOTIFY_DIR}/{self.ident}"
+            self.env["NOTIFY_SOCKET"] = self.notify_path
+
+        def commands(key):
+            return [
+                Command(*parse_command(line, f"{where}: {key}", self.env, spec))
+                for line in exec_lines(sc.pop(key, None))
+            ]
+
+        self.pre = commands("ExecStartPre")
+        self.start = commands("ExecStart")
+        self.post = commands("ExecStartPost")
+        if self.kind != "oneshot" and len(self.start) != 1:
+            raise GenError(f"{where}: exactly one ExecStart is required for Type={self.kind}")
+        if self.kind in ("oneshot", "forking") and self.restart != "no":
+            raise GenError(f"{where}: Restart= with Type={self.kind} is not supported")
+        # A forking unit is started when its launcher exits, like a oneshot;
+        # the daemon it leaves behind is reparented to PID 1.
+        self.waited = self.kind in ("oneshot", "forking")
+
+        self.conditions = []  # C expressions, all of which must hold
+        any_of = []
+        for key, values in sorted(fact.get("conditions", {}).items()):
+            test = CONDITIONS.get(key)
+            if test is None:
+                raise GenError(f"{where}: {key} is not supported")
+            for value in as_list(values):
+                value = str(value)
+                triggering = value.startswith("|")
+                value = value[1:] if triggering else value
+                negate = value.startswith("!")
+                value = value[1:] if negate else value
+                value = expand_specifiers(value, spec, where)
+                if not value.startswith("/"):
+                    raise GenError(f"{where}: {key}={value} must be an absolute path")
+                expr = f"{'!' if negate else ''}{test}({c_string(value)})"
+                (any_of if triggering else self.conditions).append(expr)
+        if any_of:
+            self.conditions.append("(" + " || ".join(any_of) + ")")
+        self.argv = self.start[0].argv if self.start else []
 
         if sc:
             raise GenError(f"{where}: settings not understood: {', '.join(sorted(sc))}")
+
+    def executables(self):
+        return [c.argv[0] for c in self.pre + self.start + self.post]
 
 
 def order_services(services):
@@ -352,6 +534,9 @@ def order_services(services):
 
     for svc in services:
         visit(svc, frozenset())
+    # A unit with dependents is waited for before they start.
+    for svc in services:
+        svc.sync = any(svc.name in other.after for other in services)
     return order
 
 
@@ -377,59 +562,9 @@ def emit_closure_c(facts, services):
     w("")
 
     for svc in services:
-        env = [f"{k}={v}" for k, v in sorted(svc.env.items())]
-        w(f"/* {svc.name}: {svc.description} */")
-        w(f"static const char *const {svc.ident}_envp[] = {{")
-        for item in env:
-            w(f"\t{c_string(item)},")
-        w("\tNULL,")
-        w("};")
-        for i, argv in enumerate(svc.pre):
-            w(f"static const char *const {svc.ident}_pre{i}_argv[] = {{")
-            for arg in argv:
-                w(f"\t{c_string(arg)},")
-            w("\tNULL,")
-            w("};")
-            w(f"static const struct nxm_cmd {svc.ident}_pre{i} = {{")
-            w(f"\t.name = {c_string(svc.name)},")
-            w(f"\t.argv = {svc.ident}_pre{i}_argv,")
-            w(f"\t.envp = {svc.ident}_envp,")
-            w("};")
-        w(f"static const char *const {svc.ident}_argv[] = {{")
-        for arg in svc.argv:
-            w(f"\t{c_string(arg)},")
-        w("\tNULL,")
-        w("};")
-        w("")
-        if svc.groups:
-            gids = ", ".join(str(g) for g in svc.groups)
-            w(f"static const gid_t {svc.ident}_groups[] = {{ {gids} }};")
-        w(f"static int {svc.ident}_start(void *restart_delay_ms)")
-        w("{")
-        w("\tnxm_delay((unsigned long)restart_delay_ms);")
-        w("\tnxm_setsid();")
-        ambient = c_caps(svc.ambient, "0")
-        bounding = c_caps(svc.bounding, "CAP_VALID_MASK")
-        for name, soft, hard in svc.rlimits:
-            w(f"\tnxm_rlimit(RLIMIT_{name}, {soft}, {hard});")
-        if svc.cwd:
-            w(f"\tif (nxm_chdir({c_string(svc.cwd)}))")
-            w("\t\tdo_exit(200 << 8);")
-        groups = f"{svc.ident}_groups, {len(svc.groups)}" if svc.groups else "NULL, 0"
-        w(f"\tif (nxm_become({svc.uid}, {svc.gid}, {groups},")
-        w(f"\t\t       {ambient},")
-        w(f"\t\t       {bounding}))")
-        w("\t\tdo_exit(126 << 8);")
-        w(f"\tnxm_umask({svc.umask:04o});")
-        if svc.no_new_privs:
-            w("\tnxm_no_new_privs();")
-        for i in range(len(svc.pre)):
-            w(f"\tif (nxm_run(&{svc.ident}_pre{i}))")
-            w("\t\tdo_exit(1 << 8);")
-        w(f"\treturn nxm_exec({c_string(svc.name)}, {svc.ident}_argv, {svc.ident}_envp);")
-        w("}")
-        w("")
+        emit_service(w, svc)
 
+    notify = [s for s in services if s.kind == "notify"]
     w("/*")
     w(" * Boot-time setup. Runs once, before init memory is freed. The directory")
     w(" * tree, including each service's runtime, log and cache directories, is")
@@ -449,28 +584,141 @@ def emit_closure_c(facts, services):
     w("}")
     w("late_initcall_sync(nixamura_setup);")
     w("")
+    w("/* Runs whenever PID 1 wakes: discard status messages from notify units. */")
+    w("static void nixamura_idle(void)")
+    w("{")
+    for svc in notify:
+        w(f"\tnxm_notify_drain(&{svc.ident}_unit);")
+    w("}")
+    w("")
     w("/*")
-    w(" * PID 1. Starts every service in dependency order, then supervises: when")
-    w(" * a child exits, the matching service is started again if its unit said")
-    w(" * Restart=always. Orphans are reparented here and reaped by the same loop.")
+    w(" * PID 1. Starts every unit in dependency order, then supervises: when a")
+    w(" * child exits, the matching unit's restart policy runs. Orphans are")
+    w(" * reparented here and reaped by the same loop.")
     w(" */")
     w("int nixamura_main(void)")
     w("{")
+    w("\tnxm_init_task = current;")
+    w(f"\tpr_info(\"nixamura: starting {len(services)} units\\n\");")
+    for svc in notify:
+        w(f"\tnxm_notify_open(&{svc.ident}_unit, {c_string(svc.notify_path)});")
     for svc in services:
-        w(f"\tpid_t {svc.ident};")
-    w("")
-    w(f"\tpr_info(\"nixamura: starting {len(services)} services\\n\");")
-    for svc in services:
-        w(f"\t{svc.ident} = nxm_spawn({c_string(svc.name)}, {svc.ident}_start, 0);")
+        w(f"\t{svc.ident}_up();")
     w("")
     w("\tfor (;;) {")
     w("\t\tint status;")
-    w("\t\tpid_t dead = nxm_reap(&status);")
+    w("\t\tpid_t dead = nxm_reap(&status, nixamura_idle);")
     w("")
     first = True
     for svc in services:
-        w(f"\t\t{'' if first else '} else '}if (dead == {svc.ident}) {{")
+        if svc.waited:
+            continue
+        w(f"\t\t{'' if first else 'else '}if (dead == {svc.ident}_unit.pid)")
+        w(f"\t\t\t{svc.ident}_exited(status);")
         first = False
+    w("\t}")
+    w("}")
+    return "\n".join(out) + "\n"
+
+
+def emit_service(w, svc):
+    u = f"{svc.ident}_unit"
+    w(f"/* {svc.name}: {svc.description} */")
+    w(f"static struct nxm_unit {u} = {{")
+    w(f"\t.name = {c_string(svc.name)},")
+    w("\t.pid = -1,")
+    w(f"\t.started = COMPLETION_INITIALIZER({u}.started),")
+    w("};")
+    w(f"static const char *const {svc.ident}_envp[] = {{")
+    for item in [f"{k}={v}" for k, v in sorted(svc.env.items())]:
+        w(f"\t{c_string(item)},")
+    w("\tNULL,")
+    w("};")
+    if svc.groups:
+        gids = ", ".join(str(g["gid"]) for g in svc.groups)
+        w(f"static const gid_t {svc.ident}_groups[] = {{ {gids} }};")
+    w("")
+    w("/* The unit's execution context, applied to a thread about to exec. */")
+    w(f"static int {svc.ident}_enter(bool privileged)")
+    w("{")
+    for name, soft, hard in svc.rlimits:
+        w(f"\tnxm_rlimit(RLIMIT_{name}, {soft}, {hard});")
+    if svc.nice is not None:
+        w(f"\tnxm_nice({svc.nice});")
+    if svc.oom_score_adj is not None:
+        w(f"\tnxm_oom_score_adj({svc.oom_score_adj});")
+    if svc.cwd:
+        if svc.cwd_optional:
+            w(f"\tnxm_chdir({c_string(svc.cwd)});")
+        else:
+            w(f"\tif (nxm_chdir({c_string(svc.cwd)}))")
+            w("\t\treturn -ENOENT;")
+    w(f"\tnxm_umask({svc.umask:04o});")
+    w("\tif (privileged)")
+    w("\t\treturn 0;")
+    if svc.no_new_privs:
+        w("\tnxm_no_new_privs();")
+    groups = f"{svc.ident}_groups, {len(svc.groups)}" if svc.groups else "NULL, 0"
+    w(f"\treturn nxm_become({svc.uid}, {svc.gid}, {groups},")
+    w(f"\t\t\t  {c_caps(svc.ambient, '0')},")
+    w(f"\t\t\t  {c_caps(svc.bounding, 'CAP_VALID_MASK')});")
+    w("}")
+    w("")
+
+    def command(label, cmd):
+        w(f"static const char *const {svc.ident}_{label}_argv[] = {{")
+        for arg in cmd.argv:
+            w(f"\t{c_string(arg)},")
+        w("\tNULL,")
+        w("};")
+        w(f"static const struct nxm_cmd {svc.ident}_{label} = {{")
+        w(f"\t.name = {c_string(svc.name)},")
+        w(f"\t.argv = {svc.ident}_{label}_argv,")
+        w(f"\t.envp = {svc.ident}_envp,")
+        w(f"\t.enter = {svc.ident}_enter,")
+        if cmd.flags:
+            w(f"\t.flags = {' | '.join(cmd.flags)},")
+        w("};")
+
+    oneshot = svc.waited
+    steps = [(f"pre{i}", c) for i, c in enumerate(svc.pre)]
+    if oneshot:
+        steps += [(f"start{i}", c) for i, c in enumerate(svc.start)]
+    posts = [(f"post{i}", c) for i, c in enumerate(svc.post)]
+    for label, cmd in steps + posts:
+        command(label, cmd)
+    if not oneshot:
+        w(f"static const char *const {svc.ident}_argv[] = {{")
+        for arg in svc.argv:
+            w(f"\t{c_string(arg)},")
+        w("\tNULL,")
+        w("};")
+    w("")
+    w(f"static int {svc.ident}_start(void *restart_delay_ms)")
+    w("{")
+    w("\tnxm_delay((unsigned long)restart_delay_ms);")
+    w("\tnxm_setsid();")
+    w("\tnxm_stdin_null();")
+    for label, _ in steps:
+        w(f"\tif (nxm_run(&{svc.ident}_{label}))")
+        w("\t\tgoto fail;")
+    if oneshot:
+        w(f"\tnxm_started(&{u}, false);")
+        w("\tdo_exit(0);")
+    else:
+        privileged = "true" if "NXM_PRIVILEGED" in svc.start[0].flags else "false"
+        w(f"\tif ({svc.ident}_enter({privileged}))")
+        w("\t\tgoto fail;")
+        w(f"\tnxm_started(&{u}, false);")
+        w(f"\treturn nxm_exec({c_string(svc.name)}, {svc.ident}_argv, {svc.ident}_envp);")
+    if steps or not oneshot:
+        w("fail:")
+        w(f"\tnxm_started(&{u}, true);")
+        w("\tdo_exit(1 << 8);")
+    w("}")
+    w("")
+
+    if not oneshot:
         codes = " || ".join(["nxm_exited(status, 0)"] + svc.success)
         clean = f"{codes} || nxm_clean_signal(status)"
         prevent = " || ".join(svc.no_restart)
@@ -482,26 +730,64 @@ def emit_closure_c(facts, services):
             cond = "false"
         if prevent and cond != "false":
             cond = f"({cond}) && !({prevent})"
-        spawn = f"{svc.ident} = nxm_spawn({c_string(svc.name)}, {svc.ident}_start, {svc.restart_ms});"
+        again = f"restarting in {svc.restart_ms} ms"
+        w("/* Restart policy, resolved from Restart= and the exit-status settings. */")
+        w(f"static void {svc.ident}_exited(int status)")
+        w("{")
+        w(f"\t{u}.pid = -1;")
         if cond == "false":
-            w(f"\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x)\\n\", status);")
-            w(f"\t\t\t{svc.ident} = -1;")
-        elif cond == "true":
-            w(f"\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), restarting in {svc.restart_ms} ms\\n\", status);")
-            w(f"\t\t\t{spawn}")
+            w(f"\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x)\\n\", status);")
         else:
-            w(f"\t\t\tif ({cond}) {{")
-            w(f"\t\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), restarting in {svc.restart_ms} ms\\n\", status);")
-            w(f"\t\t\t\t{spawn}")
-            w("\t\t\t} else {")
-            w(f"\t\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), not restarting\\n\", status);")
-            w(f"\t\t\t\t{svc.ident} = -1;")
-            w("\t\t\t}")
-    if services:
-        w("\t\t}")
-    w("\t}")
+            if cond != "true":
+                w(f"\tif (!({cond})) {{")
+                w(f"\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), not restarting\\n\", status);")
+                w("\t\treturn;")
+                w("\t}")
+            w(f"\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), {again}\\n\", status);")
+            w(f"\tnxm_spawn(&{u}, {svc.ident}_start, {svc.restart_ms});")
+        w("}")
+        w("")
+
+    w(f"static void {svc.ident}_up(void)")
+    w("{")
+    if oneshot or svc.kind == "notify":
+        w("\tint status;")
+        w("")
+    if svc.conditions:
+        w(f"\tif (!({' && '.join(svc.conditions)})) {{")
+        w(f"\t\tpr_info(\"nixamura: {svc.name} skipped, start condition not met\\n\");")
+        w("\t\treturn;")
+        w("\t}")
+    for dep in svc.requires:
+        w(f"\tif ({c_ident(dep)}_unit.failed) {{")
+        w(f"\t\tpr_err(\"nixamura: {svc.name}: not started, {dep} failed\\n\");")
+        w(f"\t\t{u}.failed = true;")
+        w("\t\treturn;")
+        w("\t}")
+    w(f"\tnxm_spawn(&{u}, {svc.ident}_start, 0);")
+    if oneshot:
+        w(f"\tstatus = nxm_wait_exit(&{u});")
+        w("\tif (status) {")
+        w(f"\t\tpr_err(\"nixamura: {svc.name} failed (status 0x%x)\\n\", status);")
+        w(f"\t\t{u}.failed = true;")
+        w("\t}")
+    elif svc.sync or svc.kind == "notify" or posts:
+        w(f"\tif (!nxm_wait_started(&{u}))")
+        w("\t\treturn;")
+    if svc.kind == "notify":
+        w(f"\tif (!nxm_wait_ready(&{u}, &status)) {{")
+        w(f"\t\t{u}.failed = true;")
+        w(f"\t\t{svc.ident}_exited(status);")
+        w("\t\treturn;")
+        w("\t}")
+    for label, _ in posts:
+        w(f"\tif (nxm_run(&{svc.ident}_{label})) {{")
+        w(f"\t\t{u}.failed = true;")
+        w(f"\t\tnxm_kill(&{u});")
+        w("\t\treturn;")
+        w("\t}")
     w("}")
-    return "\n".join(out) + "\n"
+    w("")
 
 
 # --------------------------------------------------------------------------
@@ -517,9 +803,6 @@ def kernel_config(facts, services, outdir):
     """Kconfig fragment: (option, value, the fact that requires it)."""
     net = facts["network"]
     iface = net["interface"]
-    script_execs = [
-        argv[0] for svc in services for argv in [svc.argv] + svc.pre if is_script(argv[0])
-    ]
     cmdline = (
         " ".join(["console=ttyS0"] + facts.get("kernelParams", [])) + " "
         f"ip={iface['address']}::{net['defaultGateway']}:"
@@ -564,8 +847,7 @@ def kernel_config(facts, services, outdir):
     need("CMDLINE", f'"{cmdline}"', "boot.kernelParams, networking.interfaces, networking.defaultGateway")
 
     need("BINFMT_ELF", "y", "service executables are ELF")
-    if script_execs:
-        need("BINFMT_SCRIPT", "y", "#! script executed: " + script_execs[0])
+    need("BINFMT_SCRIPT", "y", "service programs may be #! scripts")
     need("MULTIUSER", "y", "services run as: " + ", ".join(sorted({s.user["name"] for s in services})))
     need("DEVTMPFS", "y", "residual init mounts /dev")
     need("PROC_FS", "y", "residual init mounts /proc")
@@ -609,15 +891,22 @@ def emit_kernel_config(opts):
 def emit_etc(facts, services, outdir):
     users = {"root": (0, 0, "/root", "/bin/sh")}
     groups = {"root": 0}
+    members = {}
     for svc in services:
         users[svc.user["name"]] = (svc.uid, svc.gid, svc.user["home"], svc.user["shell"])
         groups[svc.user["group"]] = svc.gid
+        for extra in svc.groups:
+            groups[extra["name"]] = extra["gid"]
+            members.setdefault(extra["name"], set()).add(svc.user["name"])
     files = {
         "passwd": "".join(
             f"{name}:x:{uid}:{gid}::{home}:{shell}\n"
             for name, (uid, gid, home, shell) in sorted(users.items(), key=lambda kv: kv[1][0])
         ),
-        "group": "".join(f"{name}:x:{gid}:\n" for name, gid in sorted(groups.items(), key=lambda kv: kv[1])),
+        "group": "".join(
+            f"{name}:x:{gid}:{','.join(sorted(members.get(name, [])))}\n"
+            for name, gid in sorted(groups.items(), key=lambda kv: kv[1])
+        ),
         "hosts": f"127.0.0.1 localhost\n::1 localhost\n127.0.0.2 {facts['hostName']}\n",
         # Names resolve from the files above only; there is no resolver.
         "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files\n",
@@ -630,7 +919,28 @@ def emit_etc(facts, services, outdir):
     return sorted(files)
 
 
-def emit_initramfs_list(services, store_paths, etc_files, outdir):
+BASE_DIR_MODES = [
+    ("/dev", 0o755),
+    ("/proc", 0o555),
+    ("/sys", 0o555),
+    ("/etc", 0o755),
+    ("/root", 0o700),
+    ("/run", 0o755),
+    ("/tmp", 0o1777),
+    ("/var", 0o755),
+    ("/var/empty", 0o555),
+    ("/var/lib", 0o755),
+    ("/var/cache", 0o755),
+    ("/var/log", 0o755),
+    ("/var/tmp", 0o1777),
+    ("/nix", 0o755),
+    ("/nix/store", 0o755),
+]
+
+BASE_DIRS = {path for path, _ in BASE_DIR_MODES}
+
+
+def emit_initramfs_list(services, store_paths, etc_files, outdir, links=None):
     lines = ["# GENERATED by nixamura: the root filesystem, in gen_init_cpio format."]
     stats = {"files": 0, "dirs": 0, "symlinks": 0, "bytes": 0}
 
@@ -643,31 +953,53 @@ def emit_initramfs_list(services, store_paths, etc_files, outdir):
         entry(f"dir {path} {mode:o} {uid} {gid}", path)
         stats["dirs"] += 1
 
-    for path, mode in [
-        ("/dev", 0o755),
-        ("/proc", 0o555),
-        ("/sys", 0o555),
-        ("/etc", 0o755),
-        ("/root", 0o700),
-        ("/run", 0o755),
-        ("/tmp", 0o1777),
-        ("/var", 0o755),
-        ("/var/empty", 0o555),
-        ("/var/lib", 0o755),
-        ("/var/cache", 0o755),
-        ("/var/log", 0o755),
-        ("/nix", 0o755),
-        ("/nix/store", 0o755),
-    ]:
+    for path, mode in BASE_DIR_MODES:
         add_dir(path, mode)
 
     lines.append("# console for PID 1 before devtmpfs is mounted")
     lines.append("nod /dev/console 600 0 0 c 5 1")
 
     lines.append("# service directories (RuntimeDirectory=, LogsDirectory=, ...)")
+    made = set()
+    if any(svc.kind == "notify" for svc in services):
+        add_dir(NOTIFY_DIR, 0o755)
     for svc in services:
         for path, mode in svc.dirs:
-            add_dir(path, mode, svc.uid, svc.gid)
+            if path in made:
+                continue
+            made.add(path)
+            if mode is None:
+                add_dir(path, 0o755)
+            else:
+                add_dir(path, mode, svc.uid, svc.gid)
+
+    for svc in services:
+        if not svc.credentials:
+            continue
+        for path in ("/run/credentials", svc.credentials_dir):
+            if path not in made:
+                made.add(path)
+                add_dir(path, 0o755 if path == "/run/credentials" else 0o500, *(
+                    (0, 0) if path == "/run/credentials" else (svc.uid, svc.gid)))
+        os.makedirs(os.path.join(outdir, "credentials", svc.ident), exist_ok=True)
+        for name, source, literal in svc.credentials:
+            if source is None:
+                source = os.path.join(outdir, "credentials", svc.ident, name)
+                with open(source, "w") as handle:
+                    handle.write(literal)
+            entry(f"file {svc.credentials_dir}/{name} {source} 400 {svc.uid} {svc.gid}", name)
+            stats["files"] += 1
+
+    lines.append("# paths NixOS provides to every program")
+    for path, target in sorted((links or {}).items()):
+        parts = path.strip("/").split("/")
+        for depth in range(1, len(parts)):
+            parent = "/" + "/".join(parts[:depth])
+            if parent not in made and parent not in BASE_DIRS:
+                made.add(parent)
+                add_dir(parent, 0o755)
+        entry(f"slink {path} {target} 777 0 0", path)
+        stats["symlinks"] += 1
 
     lines.append("# generated from the facts")
     for name in etc_files:
@@ -729,16 +1061,28 @@ def emit_manifest(facts, services, config_opts, store_paths, stats):
     add(
         "service-set",
         "static",
-        f"The system runs exactly these services, started in this order: {names}.",
-        "nixamura.services; systemd After= ordering",
+        f"The system runs exactly these units, started in this order: {names}. "
+        f"Roots: {', '.join(facts.get('roots', []))}; the rest are pulled in by Wants=, "
+        f"Requires= or a target ({', '.join(facts.get('targets', [])) or 'no targets'}).",
+        "nixamura.services; systemd Wants=, Requires=, After=, Before=",
         immutable,
     )
+    if facts.get("allocatedIds"):
+        add(
+            "ids/allocated",
+            "static",
+            "Accounts without a static id get one at build time instead of at activation: "
+            + ", ".join(facts["allocatedIds"]) + ".",
+            "users.users; users.groups",
+            "none needed: ids are only visible through the generated /etc/passwd and /etc/group",
+        )
     for svc in services:
         add(
             f"service/{svc.name}/exec",
             "static",
-            f"{svc.name} runs {' '.join(svc.argv)} as uid {svc.uid}, gid {svc.gid}, "
-            f"umask {svc.umask:04o}, restart={svc.restart}.",
+            f"{svc.name} (Type={svc.kind}) runs "
+            f"{'; '.join(' '.join(c.argv) for c in svc.pre + svc.start + svc.post) or 'nothing'} "
+            f"as uid {svc.uid}, gid {svc.gid}, umask {svc.umask:04o}, restart={svc.restart}.",
             f"systemd.services.{svc.name}.serviceConfig; users.users.{svc.user['name']}",
             immutable,
         )
@@ -802,10 +1146,10 @@ def main():
 
     outdir = os.path.abspath(args.out)
     os.makedirs(outdir, exist_ok=True)
-    services = order_services([Service(fact) for fact in facts["services"]])
+    services = order_services([Service(fact, facts["hostName"]) for fact in facts["services"]])
 
     etc_files = emit_etc(facts, services, outdir)
-    initramfs, stats = emit_initramfs_list(services, store_paths, etc_files, outdir)
+    initramfs, stats = emit_initramfs_list(services, store_paths, etc_files, outdir, facts.get("links"))
     config_opts = kernel_config(facts, services, outdir)
     outputs = {
         "closure.c": emit_closure_c(facts, services),

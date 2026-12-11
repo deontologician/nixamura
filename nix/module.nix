@@ -38,6 +38,20 @@
       '';
     };
 
+    etc = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "ssl/certs/ca-certificates.crt"
+        "services"
+      ];
+      description = ''
+        Names under `environment.etc` to carry into the image, as the symlinks
+        NixOS would create. Everything else under /etc is not carried, which
+        is what the `system-options` assumption states.
+      '';
+    };
+
     platform = lib.mkOption {
       type = lib.types.enum [ "qemu-x86_64" ];
       default = "qemu-x86_64";

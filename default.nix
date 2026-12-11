@@ -37,6 +37,8 @@ let
   ];
   nixamura = appliance.config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
+  redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
+  postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
 
   qemuTest =
     name: script: args:
@@ -61,6 +63,8 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
+  redis-test = redisTest;
+  postgresql-test = postgresqlTest;
 
   checks = {
     # The image answers exactly as the stock NixOS baseline does.
@@ -69,6 +73,22 @@ in
         "${nixamura.image}/bzImage ${./tests/expected-response.txt}";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
+    # A stock NixOS module, unmodified: notify readiness, privileged
+    # ExecStartPre, resource limits, build-time uid allocation.
+    redis = pkgs.runCommand "nixamura-redis-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.redis
+      ];
+    } "bash ${./tests/redis-test.sh} ${redisTest.image}/bzImage | tee $out";
+    # Three units from one root: a notify service, a target, and a oneshot
+    # ordered after the service's readiness.
+    postgresql = pkgs.runCommand "nixamura-postgresql-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.postgresql
+      ];
+    } "bash ${./tests/postgresql-test.sh} ${postgresqlTest.image}/bzImage | tee $out";
     generator =
       pkgs.runCommand "nixamura-generator-test" { nativeBuildInputs = [ pkgs.python3Minimal ]; }
         ''

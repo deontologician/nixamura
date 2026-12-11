@@ -33,6 +33,13 @@
 #include <uapi/linux/mount.h>
 #include <uapi/linux/wait.h>
 
+#include <linux/un.h>
+#include <linux/net.h>
+#include <linux/file.h>
+#include <linux/completion.h>
+#include <linux/oom.h>
+#include <net/sock.h>
+#include <net/net_namespace.h>
 #include "../exit.h"
 
 #define NXM_CAP(c) (1ULL << (c))
@@ -169,6 +176,81 @@ static inline void nxm_delay(unsigned int ms)
 		schedule_timeout_killable(msecs_to_jiffies(ms));
 }
 
+/* Services read end-of-file on stdin, as under systemd. */
+static inline void nxm_stdin_null(void)
+{
+	struct file *f = filp_open("/dev/null", O_RDONLY, 0);
+
+	if (IS_ERR(f))
+		return;
+	replace_fd(0, f, 0);
+	fput(f);
+}
+
+/* Condition*= checks, evaluated when the unit is about to start. */
+static inline bool nxm_path_exists(const char *name)
+{
+	struct path path;
+
+	if (kern_path(name, LOOKUP_FOLLOW, &path))
+		return false;
+	path_put(&path);
+	return true;
+}
+
+static inline bool nxm_path_is_directory(const char *name)
+{
+	struct path path;
+
+	if (kern_path(name, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path))
+		return false;
+	path_put(&path);
+	return true;
+}
+
+static inline bool nxm_file_not_empty(const char *name)
+{
+	struct path path;
+	bool ok;
+
+	if (kern_path(name, LOOKUP_FOLLOW, &path))
+		return false;
+	ok = d_is_reg(path.dentry) && i_size_read(d_inode(path.dentry)) > 0;
+	path_put(&path);
+	return ok;
+}
+
+/* Nice= and OOMScoreAdjust= */
+static inline void nxm_nice(int nice)
+{
+	set_user_nice(current, nice);
+}
+
+static inline void nxm_oom_score_adj(int adj)
+{
+	current->signal->oom_score_adj = adj;
+	current->signal->oom_score_adj_min = adj;
+}
+
+/*
+ * Run-time state of one unit. Lives in kernel memory, so the service's
+ * start thread and PID 1 share it directly.
+ */
+struct nxm_unit {
+	const char *name;
+	struct completion started;	/* start commands done, about to exec */
+	bool failed;
+	pid_t pid;
+	struct socket *notify;		/* Type=notify readiness socket */
+};
+
+static inline void nxm_started(struct nxm_unit *unit, bool failed)
+{
+	if (failed)
+		unit->failed = true;
+	complete_all(&unit->started);
+}
+
 /*
  * Replace this thread's image with the service program. Returns 0 on
  * success; the thread function must then return so the thread drops into
@@ -185,22 +267,30 @@ static inline int nxm_exec(const char *name, const char *const *argv,
 	do_exit(127 << 8);
 }
 
+#define NXM_PRIVILEGED		1	/* "+" prefix: run as root */
+#define NXM_IGNORE_FAILURE	2	/* "-" prefix */
+
 struct nxm_cmd {
 	const char *name;
 	const char *const *argv;
 	const char *const *envp;
+	/* Applies the unit's execution context to the calling thread. */
+	int (*enter)(bool privileged);
+	unsigned int flags;
 };
 
 static inline int nxm_cmd_thread(void *arg)
 {
 	const struct nxm_cmd *cmd = arg;
 
+	if (cmd->enter(cmd->flags & NXM_PRIVILEGED))
+		do_exit(126 << 8);
 	return nxm_exec(cmd->name, cmd->argv, cmd->envp);
 }
 
 /*
- * ExecStartPre: run a command to completion in the service's context.
- * Returns 0 if it exited successfully.
+ * Run one start command to completion. Returns 0 if it succeeded or its
+ * failure is to be ignored.
  */
 static inline int nxm_run(const struct nxm_cmd *cmd)
 {
@@ -212,30 +302,149 @@ static inline int nxm_run(const struct nxm_cmd *cmd)
 		return pid;
 	if (kernel_wait(pid, &status) < 0)
 		return -ECHILD;
-	if (status)
-		pr_err("nixamura: %s: %s exited with status 0x%x\n", cmd->name,
-		       cmd->argv[0], status);
-	return status ? -EIO : 0;
+	if (!status)
+		return 0;
+	pr_err("nixamura: %s: %s exited with status 0x%x%s\n", cmd->name,
+	       cmd->argv[0], status,
+	       cmd->flags & NXM_IGNORE_FAILURE ? " (ignored)" : "");
+	return cmd->flags & NXM_IGNORE_FAILURE ? 0 : -EIO;
 }
 
-/* Start a service thread; @delay_ms is passed through to the thread. */
-static inline pid_t nxm_spawn(const char *name, int (*fn)(void *),
-			      unsigned long delay_ms)
+/* Start a unit's thread; @delay_ms is passed through to the thread. */
+static inline void nxm_spawn(struct nxm_unit *unit, int (*fn)(void *),
+			     unsigned long delay_ms)
 {
-	pid_t pid = user_mode_thread(fn, (void *)delay_ms, SIGCHLD);
+	unit->pid = user_mode_thread(fn, (void *)delay_ms, SIGCHLD);
+	if (unit->pid < 0) {
+		pr_err("nixamura: %s: cannot start (%d)\n", unit->name, unit->pid);
+		nxm_started(unit, true);
+	}
+}
 
-	if (pid < 0)
-		pr_err("nixamura: %s: cannot start (%d)\n", name, pid);
-	return pid;
+/* Wait until the unit's start commands have run; false if they failed. */
+static inline bool nxm_wait_started(struct nxm_unit *unit)
+{
+	wait_for_completion(&unit->started);
+	return !unit->failed;
+}
+
+/* Wait for a oneshot unit's thread to finish. */
+static inline int nxm_wait_exit(struct nxm_unit *unit)
+{
+	int status = 0;
+
+	if (unit->pid < 0)
+		return -1;
+	if (kernel_wait(unit->pid, &status) < 0)
+		status = -1;
+	unit->pid = -1;
+	return status;
+}
+
+static inline void nxm_kill(struct nxm_unit *unit)
+{
+	if (unit->pid > 0)
+		kill_pid(find_vpid(unit->pid), SIGTERM, 1);
+}
+
+/*
+ * Type=notify. Each notify unit has its own datagram socket, named in its
+ * NOTIFY_SOCKET, so a readiness message needs no sender check.
+ */
+static struct task_struct *nxm_init_task;
+
+static inline void nxm_notify_data_ready(struct sock *sk)
+{
+	if (nxm_init_task)
+		wake_up_process(nxm_init_task);
+}
+
+static inline void nxm_notify_open(struct nxm_unit *unit, const char *path)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	umode_t umask = current->fs->umask;
+	int err;
+
+	strscpy(addr.sun_path, path, sizeof(addr.sun_path));
+	err = sock_create_kern(&init_net, AF_UNIX, SOCK_DGRAM, 0, &unit->notify);
+	if (!err) {
+		current->fs->umask = 0;
+		err = kernel_bind(unit->notify, (struct sockaddr *)&addr,
+				  sizeof(addr));
+		current->fs->umask = umask;
+	}
+	if (err) {
+		pr_err("nixamura: %s: cannot create %s (%d)\n", unit->name, path, err);
+		unit->notify = NULL;
+		return;
+	}
+	unit->notify->sk->sk_data_ready = nxm_notify_data_ready;
+}
+
+/* Read queued messages; true if one of them announced readiness. */
+static inline bool nxm_notify_drain(struct nxm_unit *unit)
+{
+	static char buf[4096];
+	bool ready = false;
+
+	if (!unit->notify)
+		return false;
+	for (;;) {
+		struct msghdr msg = { .msg_flags = MSG_DONTWAIT };
+		struct kvec iov = { .iov_base = buf, .iov_len = sizeof(buf) - 1 };
+		int n = kernel_recvmsg(unit->notify, &msg, &iov, 1,
+				       sizeof(buf) - 1, MSG_DONTWAIT);
+
+		if (n <= 0)
+			return ready;
+		buf[n] = 0;
+		if (!strncmp(buf, "READY=1", 7) || strstr(buf, "\nREADY=1"))
+			ready = true;
+	}
+}
+
+/* Non-blocking: has this unit's main process exited? */
+static inline bool nxm_exited_now(struct nxm_unit *unit, int *status)
+{
+	struct wait_opts wo = {
+		.wo_type = PIDTYPE_PID,
+		.wo_pid = find_get_pid(unit->pid),
+		.wo_flags = WEXITED | WNOHANG,
+	};
+	long pid = __do_wait(&wo);
+
+	put_pid(wo.wo_pid);
+	if (pid <= 0)
+		return false;
+	*status = wo.wo_stat;
+	return true;
+}
+
+/*
+ * Wait for a notify unit to announce readiness. Returns false, with the
+ * wait status, if its main process exits first.
+ */
+static inline bool nxm_wait_ready(struct nxm_unit *unit, int *status)
+{
+	for (;;) {
+		if (nxm_notify_drain(unit)) {
+			pr_info("nixamura: %s ready\n", unit->name);
+			return true;
+		}
+		if (unit->pid < 0 || nxm_exited_now(unit, status))
+			return false;
+		schedule_timeout_uninterruptible(msecs_to_jiffies(10));
+	}
 }
 
 /*
  * Block until any child exits; return its pid and wait status. PID 1 is not
  * a kernel thread proper, so this is do_wait() spelled out with the default
- * wake function.
+ * wake function. @idle runs each time PID 1 wakes, to empty notify sockets.
  */
-static inline pid_t nxm_reap(int *status)
+static inline pid_t nxm_reap(int *status, void (*idle)(void))
 {
+	nxm_init_task = current;
 	for (;;) {
 		struct wait_opts wo = {
 			.wo_type = PIDTYPE_MAX,
@@ -247,8 +456,9 @@ static inline pid_t nxm_reap(int *status)
 		add_wait_queue(&current->signal->wait_chldexit, &wo.child_wait);
 		for (;;) {
 			set_current_state(TASK_INTERRUPTIBLE);
+			idle();
 			pid = __do_wait(&wo);
-			if (pid != -ERESTARTSYS)
+			if (pid != -ERESTARTSYS && pid != -ECHILD)
 				break;
 			if (signal_pending(current))
 				flush_signals(current);
@@ -260,11 +470,6 @@ static inline pid_t nxm_reap(int *status)
 		if (pid > 0) {
 			*status = wo.wo_stat;
 			return pid;
-		}
-		if (pid == -ECHILD) {
-			/* Nothing left to supervise. */
-			pr_emerg("nixamura: no services left running\n");
-			schedule_timeout_uninterruptible(MAX_SCHEDULE_TIMEOUT);
 		}
 	}
 }

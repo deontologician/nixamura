@@ -2,7 +2,7 @@
 #
 # Reads an evaluated NixOS configuration and returns the static facts the
 # generator needs, as a plain attribute set that serializes to JSON
-# (schema nixamura.closure/v1).
+# (schema nixamura.closure/v2).
 #
 # Three rules keep this honest:
 #
@@ -31,8 +31,8 @@ let
     filterAttrs
     hasPrefix
     mapAttrs
-    subtractLists
     optional
+    optionalString
     optionals
     concatMap
     unique
@@ -70,6 +70,14 @@ let
     "AmbientCapabilities"
     "CapabilityBoundingSet"
     "NoNewPrivileges"
+    "ExecStartPost"
+    "RemainAfterExit"
+    "RuntimeDirectoryPreserve"
+    "Nice"
+    "OOMScoreAdjust"
+    "LoadCredential"
+    "SetCredential"
+    "PIDFile"
   ]
   ++ concatMap
     (d: [
@@ -127,22 +135,58 @@ let
       "FinalKillSignal"
       "SendSIGKILL"
       "SendSIGHUP"
+      "WatchdogSec"
     ];
 
-  # Units outside the appliance that a service may refer to. Each is satisfied
-  # by construction: the residual init mounts filesystems and the kernel
-  # configures the network before any service starts, and nothing shuts down.
+  # Resource control. cgroup limits are not applied.
+  isResourceKey =
+    k:
+    k != "MemoryDenyWriteExecute"
+    && (
+      hasPrefix "Memory" k
+      || hasPrefix "CPU" k
+      || hasPrefix "IO" k
+      || hasPrefix "Tasks" k
+      || elem k [
+        "Slice"
+        "Delegate"
+        "OOMPolicy"
+      ]
+    );
+
+  # Where output goes. Covered by the system-wide `logging` assumption.
+  isLoggingKey = k: hasPrefix "Syslog" k || hasPrefix "LogLevel" k || hasPrefix "LogRateLimit" k;
+  consoleLike = [
+    "journal"
+    "journal+console"
+    "syslog"
+    "kmsg"
+    "console"
+    "inherit"
+    "tty"
+  ];
+
+  # Units reached by construction: the residual init mounts filesystems and
+  # the kernel configures the network before any service starts, and nothing
+  # shuts down. Wanting one of these pulls nothing else into the appliance.
   satisfiedUnits = [
     "basic.target"
     "local-fs.target"
+    "local-fs-pre.target"
     "multi-user.target"
     "network.target"
+    "network-pre.target"
     "network-online.target"
     "nss-lookup.target"
+    "nss-user-lookup.target"
+    "remote-fs.target"
+    "remote-fs-pre.target"
     "shutdown.target"
     "sysinit.target"
     "system.slice"
     "systemd-journald.socket"
+    "time-set.target"
+    "time-sync.target"
     "-.mount"
   ];
 
@@ -154,6 +198,14 @@ let
     "Wants"
     "Requires"
     "Conflicts"
+    "PartOf"
+    # Every path is on the root filesystem or one the residual init mounts.
+    "RequiresMountsFor"
+    "DefaultDependencies"
+    # Checked when the unit is about to start, as systemd does.
+    "ConditionPathExists"
+    "ConditionPathIsDirectory"
+    "ConditionFileNotEmpty"
   ];
 
   # NixOS adds these to every unit. They point into the general-purpose
@@ -163,56 +215,186 @@ let
     "TZDIR"
   ];
 
-  # Commands the generator can compile: no systemd prefixes, specifiers,
-  # variable expansion or command separators.
-  plainCommand = c: builtins.isString c && builtins.match "/[^$%;\\\\]*" c != null;
+  list = v: if builtins.isList v then v else [ v ];
+  svcs = filterAttrs (_: u: u.enable) config.systemd.services;
+  tgts = filterAttrs (_: u: u.enable) config.systemd.targets;
+  isService = lib.hasSuffix ".service";
+  isTarget = lib.hasSuffix ".target";
+  base = u: lib.removeSuffix ".target" (lib.removeSuffix ".service" u);
+  allUnits =
+    lib.mapAttrs' (n: v: lib.nameValuePair "${n}.service" v) svcs
+    // lib.mapAttrs' (n: v: lib.nameValuePair "${n}.target" v) tgts;
 
-  applianceUnits = map (n: "${n}.service") cfg.services;
-  known = u: elem u applianceUnits || elem u satisfiedUnits;
+  # What starting a unit pulls in: its own Wants= and Requires=, and every
+  # unit that declares itself wantedBy or requiredBy it.
+  pulledBy =
+    u:
+    unique (
+      (
+        if allUnits ? ${u} then
+          allUnits.${u}.wants ++ allUnits.${u}.requires ++ (allUnits.${u}.bindsTo or [ ])
+        else
+          [ ]
+      )
+      ++ attrNames (filterAttrs (_: o: elem u (o.wantedBy ++ o.requiredBy)) allUnits)
+    );
+  roots = map (n: "${n}.service") cfg.services;
+  closureUnits = map (i: i.key) (
+    builtins.genericClosure {
+      startSet = map (key: { inherit key; }) roots;
+      operator =
+        i:
+        map (key: { inherit key; }) (
+          builtins.filter (u: !(elem u satisfiedUnits)) (pulledBy i.key)
+        );
+    }
+  );
+  applianceUnits = builtins.filter (u: isService u && allUnits ? ${u}) closureUnits;
+  applianceTargets = builtins.filter (u: isTarget u && allUnits ? ${u}) closureUnits;
+  applianceNames = map base applianceUnits;
+
+  # A pulled-in unit that does not exist. Wants= on a missing unit is a no-op
+  # in systemd; anything stronger, or a unit kind not compiled, is a problem.
+  missing = builtins.filter (u: !(allUnits ? ${u})) closureUnits;
+  requiredSomewhere =
+    u: builtins.any (o: allUnits ? ${o} && elem u allUnits.${o}.requires) closureUnits;
+  closureProblems =
+    map (u: "unit '${u}' is pulled in but is not a NixOS-defined service or target") (
+      builtins.filter (u: !(isService u || isTarget u) || requiredSomewhere u || elem u roots) missing
+    )
+    ++ map (u: "'${u}' is wanted but not defined in this configuration; define it or drop the Wants=") (
+      builtins.filter (u: (isService u || isTarget u) && !(requiredSomewhere u) && !(elem u roots)) missing
+    );
+
+  # Services that must have started before a target counts as reached.
+  targetMembers =
+    t:
+    builtins.filter isService (
+      concatMap (
+        x:
+        if isTarget x.key then
+          builtins.filter (u: elem u applianceUnits) (pulledBy x.key)
+          ++ builtins.filter (u: elem x.key allUnits.${u}.before) applianceUnits
+        else
+          [ ]
+      ) (
+        builtins.genericClosure {
+          startSet = [ { key = t; } ];
+          operator =
+            i:
+            map (key: { inherit key; }) (
+              builtins.filter (u: isTarget u && elem u applianceTargets) (pulledBy i.key)
+            );
+        }
+      )
+    );
+
+  # Users and groups without a static id get one here, deterministically:
+  # system accounts count down from 999, others up from 1000, in name order,
+  # skipping ids already taken.
+  allocate =
+    accounts: idOf: isSystem:
+    let
+      used = builtins.filter (i: i != null) (lib.mapAttrsToList (_: idOf) accounts);
+      free =
+        step: n: taken:
+        if elem n taken then free step (n + step) taken else n;
+      go =
+        start: step: names: taken:
+        (builtins.foldl'
+          (
+            acc: n:
+            let
+              id = free step acc.next acc.taken;
+            in
+            {
+              ids = acc.ids // {
+                ${n} = id;
+              };
+              taken = acc.taken ++ [ id ];
+              next = id + step;
+            }
+          )
+          {
+            ids = { };
+            inherit taken;
+            next = start;
+          }
+          names
+        );
+      dynamic = attrNames (filterAttrs (_: a: idOf a == null) accounts);
+      sys = go 999 (-1) (builtins.filter (n: isSystem accounts.${n}) dynamic) used;
+      normal = go 1000 1 (builtins.filter (n: !(isSystem accounts.${n})) dynamic) sys.taken;
+    in
+    mapAttrs (_: idOf) (filterAttrs (_: a: idOf a != null) accounts) // sys.ids // normal.ids;
+  # DynamicUser= services get a fixed id from systemd's dynamic range.
+  dynamicNames = builtins.filter (
+    n:
+    (svcs.${n}.serviceConfig.DynamicUser or false)
+    && !(config.users.users ? ${svcs.${n}.serviceConfig.User or n})
+  ) applianceNames;
+  dynamicIds = lib.listToAttrs (lib.imap0 (i: n: lib.nameValuePair n (61184 + i)) dynamicNames);
+
+  uids = allocate config.users.users (u: u.uid) (u: !u.isNormalUser);
+  gids = allocate config.users.groups (g: g.gid) (_: true);
 
   service =
     name:
     let
-      exists = config.systemd.services ? ${name};
-      unit = config.systemd.services.${name};
+      unit = svcs.${name};
+      self = "${name}.service";
       sc = unit.serviceConfig;
       p = msg: "service '${name}': ${msg}";
-      list = v: if builtins.isList v then v else [ v ];
 
-      user = sc.User or "root";
+      dynamic = dynamicIds ? ${name};
+      user = sc.User or (if sc.DynamicUser or false then name else "root");
       userCfg = config.users.users.${user} or null;
-      group = sc.Group or (if userCfg == null then "root" else userCfg.group);
+      group = sc.Group or (if userCfg == null then (if dynamic then user else "root") else userCfg.group);
       groupCfg = config.users.groups.${group} or null;
       extraGroupNames = unique (
         (if userCfg == null then [ ] else userCfg.extraGroups)
         ++ attrNames (filterAttrs (_: g: elem user g.members) config.users.groups)
         ++ concatMap (lib.splitString " ") (list (sc.SupplementaryGroups or [ ]))
       );
-      extraGroups = map (g: {
-        name = g;
-        gid = config.users.groups.${g}.gid or null;
-      }) (builtins.filter (g: g != group && g != "") extraGroupNames);
+      extraGroups = builtins.filter (g: g != group && g != "") extraGroupNames;
 
-      type = sc.Type or "simple";
-      dependents = builtins.filter (
-        other:
-        other != name
-        && elem "${name}.service" (
-          config.systemd.services.${other}.after or [ ]
-        )
-      ) cfg.services;
-      commands = list (sc.ExecStart or [ ]) ++ list (sc.ExecStartPre or [ ]);
+      type = sc.Type or (if sc ? ExecStart then "simple" else "oneshot");
+      stdio = builtins.filter (k: sc ? ${k}) [
+        "StandardOutput"
+        "StandardError"
+      ];
       unknownKeys = builtins.filter (
-        k: !(isCarriedKey k || isSandboxKey k || isReloadKey k || isStopKey k)
+        k:
+        !(
+          isCarriedKey k
+          || isSandboxKey k
+          || isReloadKey k
+          || isStopKey k
+          || isResourceKey k
+          || isLoggingKey k
+          || elem k stdio
+          || k == "StandardInput"
+          || k == "DynamicUser"
+        )
       ) (attrNames sc);
       unknownUnitKeys = builtins.filter (
         k: !(elem k unitConfigKeys || hasPrefix "StartLimit" k || hasPrefix "X-" k)
       ) (attrNames unit.unitConfig);
-      refs = what: v: optional (builtins.filter (u: !(known u)) v != [ ]) (
-        p "${what} units outside the appliance: ${concatStringsSep ", " (builtins.filter (u: !(known u)) v)}"
-      );
       empty =
         what: v: optional (v != [ ]) (p "${what} = [ ${concatStringsSep " " v} ] is not supported");
+
+      # Start order among appliance services: After=, others' Before=, and
+      # targets in between.
+      after = unique (
+        builtins.filter (u: u != self) (
+          builtins.filter (u: elem u applianceUnits) unit.after
+          ++ builtins.filter (o: elem self allUnits.${o}.before) applianceUnits
+          ++ concatMap targetMembers (builtins.filter (u: elem u applianceTargets) unit.after)
+        )
+      );
+      requires = builtins.filter (u: elem u after) (
+        unit.requires ++ builtins.filter (o: elem self allUnits.${o}.requiredBy) applianceUnits
+      );
 
       problems =
         optional (unknownKeys != [ ]) (p "unsupported serviceConfig keys: ${concatStringsSep ", " unknownKeys}")
@@ -222,101 +404,123 @@ let
         ++ optional (!(elem type [
           "simple"
           "exec"
+          "idle"
           "notify"
+          "notify-reload"
+          "oneshot"
+          "forking"
         ])) (p "Type=${type} is not supported")
-        ++ optional (type == "notify" && dependents != [ ]) (
-          p "Type=notify with services ordered after it (${concatStringsSep ", " dependents}) is not supported"
+        ++ optional (type == "forking" && (sc.Restart or "no") != "no") (
+          p "Type=forking with Restart=${sc.Restart} is not supported"
         )
         ++ optional (!(elem (sc.Restart or "no") [
           "no"
           "always"
           "on-failure"
         ])) (p "Restart=${sc.Restart} is not supported")
-        ++ optional (builtins.length (list (sc.ExecStart or [ ])) != 1) (p "exactly one ExecStart is required")
-        ++ map (c: p "command uses systemd expansion or prefixes: ${toString c}") (
-          builtins.filter (c: !(plainCommand c)) commands
+        ++ optional (type == "oneshot" && (sc.Restart or "no") != "no") (
+          p "Restart= on a oneshot service is not supported"
         )
-        ++ refs "ordered after" unit.after
-        ++ refs "ordered before" unit.before
-        ++ refs "wants" unit.wants
-        ++ refs "requires" unit.requires
-        ++ refs "conflicts with" unit.conflicts
+        ++ map (k: p "${k}=${toString sc.${k}} is not supported") (
+          builtins.filter (k: !(elem sc.${k} consoleLike)) stdio
+        )
+        ++ optional ((sc.StandardInput or "null") != "null") (
+          p "StandardInput=${sc.StandardInput} is not supported"
+        )
+        ++ map (u: p "conflicts with ${u}, which is also in the appliance") (
+          builtins.filter (u: elem u applianceUnits) unit.conflicts
+        )
         ++ empty "bindsTo" unit.bindsTo
-        ++ empty "partOf" unit.partOf
         ++ empty "onFailure" unit.onFailure
         ++ empty "startAt" (list unit.startAt)
-        ++ optional (userCfg == null) (p "User=${user} is not declared in users.users")
-        ++ optional (userCfg != null && userCfg.uid == null) (
-          p "user '${user}' has no static uid; set users.users.${user}.uid"
+        ++ optional (config.systemd.sockets ? ${name}) (p "socket activation is not supported")
+        ++ optional (config.systemd.timers ? ${name}) (p "timer activation is not supported")
+        ++ optional (config.systemd.paths ? ${name}) (p "path activation is not supported")
+        ++ optional (userCfg == null && !dynamic) (p "User=${user} is not declared in users.users")
+        ++ optional (groupCfg == null && !(dynamic && group == user)) (
+          p "Group=${group} is not declared in users.groups"
         )
-        ++ optional (groupCfg == null) (p "Group=${group} is not declared in users.groups")
-        ++ optional (groupCfg != null && groupCfg.gid == null) (
-          p "group '${group}' has no static gid; set users.groups.${group}.gid"
-        )
-        ++ map (g: p "supplementary group '${g.name}' has no static gid") (
-          builtins.filter (g: g.gid == null) extraGroups
+        ++ map (g: p "supplementary group '${g}' is not declared in users.groups") (
+          builtins.filter (g: !(gids ? ${g})) extraGroups
         );
 
       sandboxing = filterAttrs (k: _: isSandboxKey k) sc;
       reload = filterAttrs (k: _: isReloadKey k) sc;
-      stop = filterAttrs (k: _: isStopKey k) sc;
+      stop = filterAttrs (k: _: isStopKey k) sc // lib.optionalAttrs (unit.partOf != [ ]) { PartOf = 1; };
+      resources = filterAttrs (k: _: isResourceKey k) sc;
       startLimit = filterAttrs (k: _: hasPrefix "StartLimit" k) unit.unitConfig;
+      runtimeDir =
+        sc ? RuntimeDirectory
+        && (sc.Restart or "no") != "no"
+        && !(elem (sc.RuntimeDirectoryPreserve or "no") [
+          "yes"
+          "restart"
+          true
+        ]);
       a = suffix: statement: detail: {
         id = "service/${name}/${suffix}";
-        statement = "${name} ${statement}: ${concatStringsSep ", " (attrNames detail)}.";
+        statement = "${name} ${statement}${
+          optionalString (detail != { }) ": ${concatStringsSep ", " (attrNames detail)}"
+        }.";
         source = "systemd.services.${name}";
         guard = "none: the settings are not enforced";
       };
     in
-    if !exists then
-      {
-        problems = [ "no such systemd service '${name}'" ];
-        assumptions = [ ];
-        carried = null;
-      }
-    else
-      {
-        inherit problems;
-        assumptions =
-          optional (sandboxing != { }) (a "sandboxing" "behaves the same without its systemd sandboxing" sandboxing)
-          ++ optional (reload != { }) (a "reload" "is never reloaded" reload)
-          ++ optional (stop != { }) (
-            a "stop" "is never stopped, and processes it leaves behind when it exits are not killed" stop
-          )
-          ++ optional (startLimit != { }) (a "start-limit" "is restarted without a start rate limit" startLimit);
-        carried = {
-          inherit name type;
-          uid = userCfg.uid;
-          gid = groupCfg.gid;
-          groups = map (g: g.gid) extraGroups;
-          # Start order among appliance services, from After= and Before=.
-          after = unique (
-            builtins.filter (u: elem u applianceUnits) unit.after
-            ++ map (o: "${o}.service") (
-              builtins.filter (
-                o: o != name && elem "${name}.service" (config.systemd.services.${o}.before or [ ])
-              ) cfg.services
-            )
+    {
+      inherit problems;
+      assumptions =
+        optional (sandboxing != { }) (a "sandboxing" "behaves the same without its systemd sandboxing" sandboxing)
+        ++ optional (reload != { }) (a "reload" "is never reloaded" reload)
+        ++ optional (stop != { }) (
+          a "stop" "is never stopped, start and stop timeouts are not enforced, and processes it leaves behind when it exits are not killed" stop
+        )
+        ++ optional (resources != { }) (a "resource-control" "runs without its cgroup resource controls" resources)
+        ++ optional (startLimit != { }) (a "start-limit" "is restarted without a start rate limit" startLimit)
+        ++ optional dynamic (
+          a "dynamic-user"
+            "runs as uid ${toString dynamicIds.${name}}, fixed at build time, and behaves the same without the sandboxing DynamicUser= implies"
+            { }
+        )
+        ++ optional runtimeDir (
+          a "runtime-directory" "finds the contents of its RuntimeDirectory still there after a restart" { }
+        );
+      carried = {
+        inherit
+          name
+          type
+          after
+          requires
+          ;
+        uid = if dynamic then dynamicIds.${name} else uids.${user} or null;
+        gid = if dynamic && group == user then dynamicIds.${name} else gids.${group} or null;
+        conditions = filterAttrs (k: _: hasPrefix "Condition" k) unit.unitConfig;
+        groups = map (g: {
+          name = g;
+          gid = gids.${g} or null;
+        }) extraGroups;
+        description = unit.description;
+        user = {
+          name = user;
+          inherit group;
+          home = strip (userCfg.home or "/");
+          shell = strip (
+            if userCfg == null then
+              "/run/current-system/sw/bin/nologin"
+            else if userCfg.shell ? shellPath then
+              "${userCfg.shell}${userCfg.shell.shellPath}"
+            else
+              toString userCfg.shell
           );
-          description = unit.description;
-          user = {
-            name = user;
-            inherit group;
-            home = strip userCfg.home;
-            shell = strip (
-              if userCfg.shell ? shellPath then
-                "${userCfg.shell}${userCfg.shell.shellPath}"
-              else
-                toString userCfg.shell
-            );
-          };
-          explicitUser = sc ? User;
-          environment = filterAttrs (k: v: !(elem k profileEnv) && v != null) unit.environment;
-          serviceConfig = filterAttrs (k: _: isCarriedKey k) sc;
         };
+        explicitUser = sc ? User;
+        environment = filterAttrs (k: v: !(elem k profileEnv) && v != null) unit.environment;
+        serviceConfig =
+          filterAttrs (k: _: isCarriedKey k) sc
+          // lib.optionalAttrs dynamic { NoNewPrivileges = true; };
       };
+    };
 
-  services = map service cfg.services;
+  services = map service applianceNames;
 
   interfaces = lib.concatLists (
     lib.mapAttrsToList (
@@ -328,26 +532,31 @@ let
     ) config.networking.interfaces
   );
 
-  otherUnits = builtins.filter (n: !(elem n cfg.services)) (
-    attrNames (
-      filterAttrs (_: u: u.enable && (u.wantedBy != [ ] || u.requiredBy != [ ])) config.systemd.services
-    )
+  otherUnits = builtins.filter (n: !(elem n applianceNames)) (
+    attrNames (filterAttrs (_: u: u.wantedBy != [ ] || u.requiredBy != [ ]) svcs)
   );
+  allocated =
+    kind: ids: accounts: idOf:
+    lib.mapAttrsToList (n: id: "${kind} ${n}=${toString id}") (
+      filterAttrs (n: _: idOf accounts.${n} == null) ids
+    );
 
   systemAssumptions = [
     {
       id = "services";
       statement =
-        "The appliance is exactly nixamura.services. They do not depend on any other "
-        + "unit of the NixOS system: ${concatStringsSep ", " otherUnits}.";
+        "The appliance is nixamura.services and the units they want or require: "
+        + "${concatStringsSep ", " applianceNames}. They do not depend on any other unit of the "
+        + "NixOS system: ${concatStringsSep ", " otherUnits}.";
       source = "nixamura.services; evaluated systemd.services";
       guard = "none";
     }
     {
       id = "system-options";
       statement =
-        "Nothing configured outside those services affects them: /etc files, sysctls, "
-        + "tmpfiles rules, extra mounts, PAM and security wrappers are not carried.";
+        "Nothing configured outside those services affects them. /bin/sh, /usr/bin/env and the "
+        + "/etc entries in nixamura.etc are carried; other /etc files, sysctls, tmpfiles rules, "
+        + "extra mounts, PAM and security wrappers are not.";
       source = "the rest of the NixOS configuration";
       guard = "none";
     }
@@ -395,6 +604,10 @@ let
       builtins.length interfaces != 1
     ) "exactly one interface with one static IPv4 address is supported"
     ++ optional (config.networking.defaultGateway == null) "networking.defaultGateway must be set"
+    ++ closureProblems
+    ++ map (n: "nixamura.etc lists '${n}', which is not in environment.etc") (
+      builtins.filter (n: !(config.environment.etc ? ${n})) cfg.etc
+    )
     ++ concatMap (s: s.problems) services
     ++ map (id: "nixamura.assume lists '${id}', which does not apply to this configuration") stale
     ++ optionals (unacknowledged != [ ]) [
@@ -422,6 +635,23 @@ else
       ipv6 = config.networking.enableIPv6;
     };
     services = map (s: s.carried) services;
+    roots = cfg.services;
+    # Paths every NixOS program may assume, as symlinks into the store.
+    links =
+      {
+        "/bin/sh" = "${config.environment.binsh}";
+      }
+      // lib.optionalAttrs (config.environment.usrbinenv != null) {
+        "/usr/bin/env" = "${config.environment.usrbinenv}";
+      }
+      // lib.listToAttrs (
+        map (n: lib.nameValuePair "/etc/${n}" "${config.environment.etc.${n}.source}") cfg.etc
+      );
+    targets = applianceTargets;
+    # Ids NixOS would assign at activation time, assigned here instead.
+    allocatedIds =
+      allocated "user" uids config.users.users (u: u.uid)
+      ++ allocated "group" gids config.users.groups (g: g.gid);
     # Recorded for the manifest only: no string context, so nothing here pulls
     # store paths into the image.
     assumptions = stripDeep assumptions;
