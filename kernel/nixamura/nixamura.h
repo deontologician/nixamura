@@ -283,8 +283,13 @@ static inline int nxm_cmd_thread(void *arg)
 {
 	const struct nxm_cmd *cmd = arg;
 
-	if (cmd->enter(cmd->flags & NXM_PRIVILEGED))
+	int err = cmd->enter(cmd->flags & NXM_PRIVILEGED);
+
+	if (err) {
+		pr_err("nixamura: %s: could not set up the process for %s (%d)\n",
+		       cmd->name, cmd->argv[0], err);
 		do_exit(126 << 8);
+	}
 	return nxm_exec(cmd->name, cmd->argv, cmd->envp);
 }
 

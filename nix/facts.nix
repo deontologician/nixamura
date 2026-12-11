@@ -636,7 +636,21 @@ let
         uid = uids.${user};
         gid = if group == "-" then 0 else gids.${group} or 0;
       }
-  ) tmpfilesLines;
+  ) tmpfilesLines
+  # Home directories NixOS creates at activation (users.users.<name>.createHome)
+  # for the carried services' users.
+  ++ concatMap (
+    name:
+    let
+      u = config.users.users.${name} or { };
+    in
+    optional ((u.createHome or false) && name != "root" && uids ? ${name}) {
+      path = u.home;
+      mode = "0${u.homeMode or "700"}";
+      uid = uids.${name};
+      gid = gids.${u.group} or 65534;
+    }
+  ) serviceUsers;
 
   otherUnits = builtins.filter (n: !(elem n applianceNames)) (
     attrNames (filterAttrs (_: u: u.wantedBy != [ ] || u.requiredBy != [ ]) svcs)
