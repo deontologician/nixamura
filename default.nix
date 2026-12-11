@@ -84,6 +84,7 @@ let
         passthru = built;
       }
       ''
+        ${pkgs.lib.optionalString (spec ? memory) "export MEMORY=${toString spec.memory}"}
         bash ${./tests/smoke-test.sh} ${name} ${built.image}/bzImage ${toString spec.port} \
           ${if spec.udp or false then "udp" else "tcp"} '${spec.probe}' | tee $out
       ''

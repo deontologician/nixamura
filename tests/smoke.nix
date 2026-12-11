@@ -5,6 +5,7 @@
 #   port   guest port forwarded to the test
 #   probe  what tests/probe.py sends and expects
 #   udp    forward UDP instead of TCP
+#   memory guest memory in MiB, where the default 2048 is not enough
 {
   openssh = {
     roots = [ "sshd" ];
@@ -146,6 +147,8 @@
       };
     port = 3306;
     probe = "banner:MariaDB";
+    # State lives in memory, and InnoDB preallocates its files.
+    memory = 4096;
   };
   prometheus = {
     module = {
