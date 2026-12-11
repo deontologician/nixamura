@@ -1,0 +1,3 @@
+# Names the internalizing LTO link needs kept that gen/lto_keep.py cannot see:
+# they are referred to from inline assembly inside the LTO unit itself.
+__alt_reloc_selftest

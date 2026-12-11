@@ -1,0 +1,87 @@
+From: nixamura
+Subject: [PATCH] x86/entry: dispatch call-site-specialized system calls
+
+A nixamura image carries handlers specialized for the constant arguments of
+particular call sites (kernel/nixamura/special.c, generated per closure).
+The closure's programs are rewritten to reach them through system call
+numbers from NXM_SC_BASE up.
+
+Map such a number back to the call it stands for before any entry work
+runs, so that seccomp filters, ptrace, audit and system call restart see
+the ordinary number. If entry work then leaves the call alone, run the
+specialized handler; otherwise fall through to the ordinary path.
+---
+--- a/arch/x86/entry/syscall_64.c
++++ b/arch/x86/entry/syscall_64.c
+@@ -7,6 +7,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/entry-common.h>
+ #include <linux/nospec.h>
++#include <linux/nixamura.h>
+ #include <asm/syscall.h>
+ 
+ #define __SYSCALL(nr, sym) extern long __x64_##sym(const struct pt_regs *);
+@@ -86,12 +87,26 @@
+ /* Returns true to return using SYSRET, or false to use IRET */
+ __visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
+ {
++	int special = -1;
++
+ 	add_random_kstack_offset();
++	/*
++	 * nixamura: a number above the table names a handler specialized for
++	 * one kind of call site. Everything that looks at the call (seccomp,
++	 * ptrace, restart) sees the ordinary number it stands for.
++	 */
++	if (nxm_sc_is_special(nr)) {
++		special = array_index_nospec(nr - NXM_SC_BASE, NXM_SC_MAX);
++		nr = nxm_sc_generic[special];
++		regs->orig_ax = nr;
++	}
+ 	nr = syscall_enter_from_user_mode(regs, nr);
+ 
+ 	instrumentation_begin();
+ 
+-	if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
++	if (special >= 0 && nr == nxm_sc_generic[special]) {
++		regs->ax = nxm_sc_call(regs, special);
++	} else if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
+ 		/* Invalid system call, but still a system call. */
+ 		regs->ax = __x64_sys_ni_syscall(regs);
+ 	}
+--- /dev/null
++++ b/include/linux/nixamura.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_NIXAMURA_H
++#define _LINUX_NIXAMURA_H
++
++#include <linux/types.h>
++
++struct pt_regs;
++
++/*
++ * System call numbers from NXM_SC_BASE up name handlers specialized for the
++ * constant arguments of particular call sites in the closure's programs.
++ * The table is generated per closure (kernel/nixamura/special.c); the
++ * programs' call sites are rewritten to use these numbers.
++ */
++#define NXM_SC_BASE	1024
++#define NXM_SC_MAX	4096
++
++#ifdef CONFIG_NIXAMURA
++extern const unsigned int nxm_sc_count;
++extern const unsigned short nxm_sc_generic[];
++long nxm_sc_call(const struct pt_regs *regs, unsigned int which);
++
++static __always_inline bool nxm_sc_is_special(int nr)
++{
++	return (unsigned int)nr - NXM_SC_BASE < nxm_sc_count;
++}
++#else
++#define nxm_sc_generic ((const unsigned short *)0)
++static __always_inline bool nxm_sc_is_special(int nr) { return false; }
++static inline long nxm_sc_call(const struct pt_regs *regs, unsigned int which) { return -ENOSYS; }
++#endif
++
++#endif

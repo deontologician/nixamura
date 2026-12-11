@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-2.0
+//! Ask a service one protocol-level question (used by the tests).
+//!
+//!   nixamura probe <host> <port> <probe>
+//!
+//! Succeeds and prints a one-line summary if the service answered. A bare
+//! TCP connect is not enough: QEMU's port forwarding accepts the connection
+//! before it knows whether anything listens in the guest.
+//!
+//! Probes:
+//!   http:<path>         any HTTP status line
+//!   banner:<text>       the server speaks first and says <text>
+//!   send:<text>:<want>  send <text> (with \r \n escapes), expect <want>
+//!   dns:<name>          a DNS reply over TCP, any rcode
+//!   mqtt                MQTT CONNECT, expect CONNACK
+//!   ntp                 an NTP reply over UDP
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn tcp(host: &str, port: u16, payload: &[u8], minimum: usize) -> std::io::Result<Vec<u8>> {
+    let addr = (host, port).to_socket_addrs()?.next().ok_or(std::io::ErrorKind::AddrNotAvailable)?;
+    let mut sock = TcpStream::connect_timeout(&addr, TIMEOUT)?;
+    sock.set_read_timeout(Some(TIMEOUT))?;
+    sock.set_write_timeout(Some(TIMEOUT))?;
+    sock.write_all(payload)?;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while data.len() < minimum.max(1) {
+        let n = sock.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    Ok(data)
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn run(host: &str, port: u16, probe: &str) -> std::io::Result<Result<String, String>> {
+    let (kind, rest) = probe.split_once(':').unwrap_or((probe, ""));
+    let head = |d: &[u8], n: usize| text(&d[..d.len().min(n)]);
+    let verdict = |ok: bool, shown: String| if ok { Ok(shown) } else { Err(shown) };
+    Ok(match kind {
+        "http" => {
+            let data = tcp(host, port, format!("GET {rest} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes(), 12)?;
+            let line = data.split(|b| *b == b'\r').next().unwrap_or(&[]);
+            verdict(data.starts_with(b"HTTP/"), text(line))
+        }
+        "banner" => {
+            let data = tcp(host, port, b"", 1)?;
+            verdict(contains(&data, rest.as_bytes()), head(&data, 60))
+        }
+        "send" => {
+            let (send, want) = rest.rsplit_once(':').unwrap_or(("", rest));
+            let payload = send.replace("\\r", "\r").replace("\\n", "\n");
+            let data = tcp(host, port, payload.as_bytes(), 1)?;
+            verdict(contains(&data, want.as_bytes()), head(&data, 60))
+        }
+        "dns" => {
+            let mut query = vec![0x4e, 0x58, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for part in rest.split('.') {
+                query.push(part.len() as u8);
+                query.extend_from_slice(part.as_bytes());
+            }
+            query.extend_from_slice(&[0, 0, 1, 0, 1]);
+            let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&query);
+            let data = tcp(host, port, &framed, 14)?;
+            if data.len() >= 14 && data[2..4] == [0x4e, 0x58] && data[4] & 0x80 != 0 {
+                Ok(format!("rcode {}, {} bytes", data[5] & 15, data.len() - 2))
+            } else {
+                Err(format!("{:02x?}", &data[..data.len().min(20)]))
+            }
+        }
+        "mqtt" => {
+            let mut connect = vec![0x10, 16, 0, 4];
+            connect.extend_from_slice(b"MQTT");
+            connect.extend_from_slice(&[4, 2, 0, 60, 0, 4]);
+            connect.extend_from_slice(b"nxmt");
+            let data = tcp(host, port, &connect, 4)?;
+            let shown: String = data.iter().take(4).map(|b| format!("{b:02x}")).collect();
+            verdict(data.starts_with(&[0x20, 0x02]), shown)
+        }
+        "ntp" => {
+            let sock = UdpSocket::bind("0.0.0.0:0")?;
+            sock.set_read_timeout(Some(TIMEOUT))?;
+            let mut request = [0u8; 48];
+            request[0] = 0x23;
+            sock.send_to(&request, (host, port))?;
+            let mut data = [0u8; 512];
+            let (n, _) = sock.recv_from(&mut data)?;
+            if n >= 48 && data[0] & 7 == 4 {
+                Ok(format!("stratum {}", data[1]))
+            } else {
+                Err(format!("{:02x?}", &data[..n.min(8)]))
+            }
+        }
+        _ => return Ok(Err(format!("unknown probe '{probe}'"))),
+    })
+}
+
+pub fn main(args: &[String]) -> Result<(), String> {
+    let [host, port, probe] = args else {
+        return Err("usage: nixamura probe <host> <port> <probe>".into());
+    };
+    let port: u16 = port.parse().map_err(|_| format!("bad port {port}"))?;
+    match run(host, port, probe) {
+        Ok(Ok(shown)) => {
+            println!("{shown}");
+            Ok(())
+        }
+        Ok(Err(shown)) => Err(format!("unexpected answer: {shown}")),
+        Err(error) => Err(format!("no answer: {error}")),
+    }
+}

@@ -1,0 +1,48 @@
+From: nixamura
+Subject: [PATCH] lto: drop what the closure does not reach
+
+The kernel's LTO link is relocatable, so the linker treats every global
+symbol as possibly used from outside and nothing unused is ever removed.
+In a nixamura image there is no outside: no modules, and the only code
+that is not part of the LTO unit is the assembly linked alongside it.
+
+Internalize every symbol except those named in .nixamura-keep (what the
+assembly objects and the linker script refer to; see gen/lto_keep.py), and
+remove dead code before the usual LTO pipeline runs. A system call the
+closure's table no longer points at then disappears together with
+everything only it used.
+---
+ Makefile                   | 6 ++++++
+ scripts/Makefile.vmlinux_o | 6 ++++++
+ 2 files changed, 12 insertions(+)
+
+--- a/Makefile
++++ b/Makefile
+@@ -1225,6 +1225,12 @@
+ vmlinux.a: $(KBUILD_VMLINUX_OBJS) scripts/head-object-list.txt FORCE
+ 	$(call if_changed,ar_vmlinux.a)
+ 
++# nixamura: everything the link takes as input, built without linking, so
++# that the list of names to keep can be computed from it.
++PHONY += nixamura_objects
++nixamura_objects: vmlinux.a $(KBUILD_VMLINUX_LIBS) $(KBUILD_LDS)
++	@:
++
+ PHONY += vmlinux_o
+ vmlinux_o: vmlinux.a $(KBUILD_VMLINUX_LIBS)
+ 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.vmlinux_o
+--- a/scripts/Makefile.vmlinux_o
++++ b/scripts/Makefile.vmlinux_o
+@@ -54,6 +54,12 @@
+ 
+ vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)	+= -Map=$@.map
+ 
++# nixamura: see the patch description.
++vmlinux-o-ld-args-$(CONFIG_NIXAMURA)	+= \
++	'--lto-newpm-passes=internalize,globaldce,lto<O2>' \
++	-mllvm -internalize-public-api-file=.nixamura-keep
++vmlinux.o: .nixamura-keep
++
+ quiet_cmd_ld_vmlinux.o = LD      $@
+       cmd_ld_vmlinux.o = \
+ 	$(LD) ${KBUILD_LDFLAGS} -r -o $@ \

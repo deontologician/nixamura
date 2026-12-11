@@ -52,6 +52,25 @@
       '';
     };
 
+    level = lib.mkOption {
+      type = lib.types.enum [
+        0
+        1
+      ];
+      default = 1;
+      description = ''
+        How far the kernel is specialized to the closure's programs.
+
+        0: system calls the programs cannot make are removed, with the kernel
+        code only they reached.
+
+        1: also, every kind of call the programs make with constant arguments
+        gets its own kernel entry with the constants folded in, and the
+        programs' call sites are rewritten to use it. Each entry checks its
+        constants and falls back to the ordinary handler.
+      '';
+    };
+
     platform = lib.mkOption {
       type = lib.types.enum [ "qemu-x86_64" ];
       default = "qemu-x86_64";

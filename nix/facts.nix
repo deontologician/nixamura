@@ -22,6 +22,8 @@
   lib,
   config,
   pkgs,
+  # Return only the ids of the assumptions this configuration needs.
+  idsOnly ? false,
 }:
 let
   inherit (lib)
@@ -550,6 +552,92 @@ let
     ) config.networking.interfaces
   );
 
+  # What the carried services say, as text without string context: used to
+  # find the /etc files and directories they name.
+  mentionText = builtins.unsafeDiscardStringContext (
+    builtins.toJSON (map (s: s.carried.serviceConfig) services)
+  );
+  mentionedPaths = builtins.filter (t: builtins.isString t && lib.hasPrefix "/etc/" t) (
+    builtins.split "[^A-Za-z0-9_./+-]+" mentionText
+  );
+  # environment.etc entries the services name, by file or by a directory
+  # above it, are carried without being listed.
+  etcEntries = filterAttrs (_: e: e.enable) config.environment.etc;
+  etcMentioned = attrNames (
+    filterAttrs (
+      _: e:
+      lib.any (
+        t: t == "/etc/${e.target}" || lib.hasPrefix "${lib.removeSuffix "/" t}/" "/etc/${e.target}"
+      ) mentionedPaths
+    ) etcEntries
+  );
+  etcCarried = unique (cfg.etc ++ etcMentioned);
+
+  # Every declared account, so a daemon that looks a user up by name finds it
+  # under the id NixOS would give it.
+  accounts = {
+    users = lib.mapAttrsToList (n: u: {
+      name = n;
+      uid = uids.${n};
+      gid = gids.${u.group} or 65534;
+      home = u.home;
+      shell = builtins.unsafeDiscardStringContext (toString (u.shell or "/bin/sh"));
+    }) config.users.users;
+    groups = lib.mapAttrsToList (n: g: {
+      name = n;
+      gid = gids.${n};
+      inherit (g) members;
+    }) config.users.groups;
+  };
+
+  # systemd-tmpfiles rules that create a directory for one of the carried
+  # services' users. Other rules are part of the system the appliance leaves
+  # behind (assumption "system-options").
+  serviceUsers = unique (map (s: s.carried.user.name) services);
+  tmpfilesLines =
+    config.systemd.tmpfiles.rules
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        _: paths:
+        lib.concatLists (
+          lib.mapAttrsToList (
+            path: types:
+            lib.mapAttrsToList (type: r: "${type} ${path} ${r.mode or "-"} ${r.user or "-"} ${r.group or "-"}") types
+          ) paths
+        )
+      ) config.systemd.tmpfiles.settings
+    );
+  directories = concatMap (
+    line:
+    let
+      f = builtins.filter (x: builtins.isString x && x != "") (builtins.split "[ \t]+" line);
+      at = i: if builtins.length f > i then builtins.elemAt f i else "-";
+      type = lib.head (lib.stringToCharacters (at 0));
+      user = at 3;
+      group = at 4;
+    in
+    optional
+      (
+        f != [ ]
+        && elem type [
+          "d"
+          "D"
+          "v"
+          "q"
+          "Q"
+        ]
+        && elem user serviceUsers
+        && user != "root"
+        && uids ? ${user}
+      )
+      {
+        path = builtins.unsafeDiscardStringContext (at 1);
+        mode = if at 2 == "-" then "0755" else lib.removePrefix "~" (at 2);
+        uid = uids.${user};
+        gid = if group == "-" then 0 else gids.${group} or 0;
+      }
+  ) tmpfilesLines;
+
   otherUnits = builtins.filter (n: !(elem n applianceNames)) (
     attrNames (filterAttrs (_: u: u.wantedBy != [ ] || u.requiredBy != [ ]) svcs)
   );
@@ -572,9 +660,10 @@ let
     {
       id = "system-options";
       statement =
-        "Nothing configured outside those services affects them. /bin/sh, /usr/bin/env and the "
-        + "/etc entries in nixamura.etc are carried; other /etc files, sysctls, tmpfiles rules, "
-        + "extra mounts, PAM and security wrappers are not.";
+        "Nothing configured outside those services affects them. /bin/sh, /usr/bin/env, declared "
+        + "users and groups, the /etc entries the services name or nixamura.etc lists, and tmpfiles "
+        + "directories owned by the services' users are carried; other /etc files, sysctls, other "
+        + "tmpfiles rules, extra mounts, PAM and security wrappers are not.";
       source = "the rest of the NixOS configuration";
       guard = "none";
     }
@@ -636,7 +725,9 @@ let
       )
     ];
 in
-if problems != [ ] then
+if idsOnly then
+  map (a: a.id) assumptions
+else if problems != [ ] then
   throw "nixamura cannot specialize this configuration:\n${
     concatStringsSep "\n" (map (m: "  - ${m}") problems)
   }"
@@ -662,8 +753,11 @@ else
       "/usr/bin/env" = "${config.environment.usrbinenv}";
     }
     // lib.listToAttrs (
-      map (n: lib.nameValuePair "/etc/${n}" "${config.environment.etc.${n}.source}") cfg.etc
+      map (
+        n: lib.nameValuePair "/etc/${config.environment.etc.${n}.target}" "${config.environment.etc.${n}.source}"
+      ) etcCarried
     );
+    inherit accounts directories;
     targets = applianceTargets;
     # Ids NixOS would assign at activation time, assigned here instead.
     allocatedIds =

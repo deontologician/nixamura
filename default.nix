@@ -40,6 +40,54 @@ let
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
 
+  # Stock modules for the smoke corpus. Each is evaluated twice: once to
+  # learn which assumptions it needs, then with all of them acknowledged.
+  smokeBase = {
+    networking.useDHCP = false;
+    networking.usePredictableInterfaceNames = false;
+    networking.interfaces.eth0.ipv4.addresses = [
+      {
+        address = "10.0.2.15";
+        prefixLength = 24;
+      }
+    ];
+    networking.defaultGateway = "10.0.2.2";
+    networking.firewall.enable = false;
+    boot.consoleLogLevel = 7;
+    boot.loader.grub.enable = false;
+    fileSystems."/".device = "none";
+    system.stateVersion = "25.11";
+  };
+  smokeCorpus = import ./tests/smoke.nix;
+  smoke = builtins.mapAttrs (
+    name: spec:
+    let
+      modules = [
+        smokeBase
+        spec.module
+        {
+          networking.hostName = "smoke-${name}";
+          nixamura.services = spec.roots or [ name ];
+        }
+      ];
+      needed = (evalNixos modules).config.system.build.nixamura.assumptionIds;
+      built =
+        (evalNixos (modules ++ [ { nixamura.assume = needed; } ])).config.system.build.nixamura;
+    in
+    pkgs.runCommand "nixamura-smoke-${name}"
+      {
+        nativeBuildInputs = [
+          pkgs.qemu_kvm
+          built.tools
+        ];
+        passthru = built;
+      }
+      ''
+        bash ${./tests/smoke-test.sh} ${name} ${built.image}/bzImage ${toString spec.port} \
+          ${if spec.udp or false then "udp" else "tcp"} '${spec.probe}' | tee $out
+      ''
+  ) smokeCorpus;
+
   qemuTest =
     name: script: args:
     pkgs.runCommand "nixamura-${name}-test"
@@ -63,6 +111,7 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
+  inherit smoke;
   redis-test = redisTest;
   postgresql-test = postgresqlTest;
 
@@ -89,10 +138,7 @@ in
         pkgs.postgresql
       ];
     } "bash ${./tests/postgresql-test.sh} ${postgresqlTest.image}/bzImage | tee $out";
-    generator =
-      pkgs.runCommand "nixamura-generator-test" { nativeBuildInputs = [ pkgs.python3Minimal ]; }
-        ''
-          python3 ${./tests/test_gen.py} ${./gen/nixamura_gen.py} | tee $out
-        '';
+    # The build-time tools; their unit tests run in the package's check phase.
+    tools = nixamura.tools;
   };
 }

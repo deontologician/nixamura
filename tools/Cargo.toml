@@ -1,0 +1,18 @@
+[package]
+name = "nixamura-tools"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Build-time tools for nixamura: generator, call-site analysis, ELF rewriting"
+
+[[bin]]
+name = "nixamura"
+path = "src/main.rs"
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+debug = 1

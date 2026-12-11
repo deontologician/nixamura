@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0
+//! nixamura's build-time tools, as one program with subcommands.
+//!
+//!   nixamura gen            facts -> residual init, kernel config, manifest
+//!   nixamura mkcpio         pack the image's root filesystem
+//!   nixamura syscall-table  list a kernel tree's system calls, or prune its table
+//!   nixamura lto-keep       names the kernel's LTO link must keep visible
+//!   nixamura callsites      system call sites of one ELF object
+//!   nixamura analyze        system calls a whole closure can make
+//!   nixamura specialize     level 1: per-call-site kernel entries and rewritten programs
+//!   nixamura probe          ask a running service one question (tests)
+//!
+//! Nothing here ends up in an image; the image holds the C these tools
+//! generate and the programs they rewrite.
+
+mod analyze;
+mod callsites;
+mod cpio;
+mod elf;
+mod gen;
+mod lto_keep;
+mod probe;
+mod specialize;
+mod syscall_table;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((command, rest)) = args.split_first() else {
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|probe> ...");
+        return ExitCode::from(2);
+    };
+    let result = match command.as_str() {
+        "gen" => gen::main(rest),
+        "mkcpio" => cpio::main(rest),
+        "syscall-table" => syscall_table::main(rest),
+        "lto-keep" => lto_keep::main(rest),
+        "callsites" => callsites::main(rest),
+        "analyze" => analyze::main(rest),
+        "specialize" => specialize::main(rest),
+        "probe" => probe::main(rest),
+        other => Err(format!("unknown command '{other}'")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("nixamura {command}: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
