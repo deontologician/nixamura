@@ -574,6 +574,7 @@ struct Call {
     args: [Option<i64>; 6],
     paths: [Option<Arc<str>>; 6],
     via: Vec<Value>,
+    seen: HashSet<String>,
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
@@ -608,6 +609,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let mut numbers = BTreeSet::new();
     let mut dynamic: BTreeMap<(String, u64), Value> = BTreeMap::new();
     let mut sites: BTreeMap<(String, u64), Vec<Call>> = BTreeMap::new();
+    // Which entry of a site's list holds a given call; a wrapper everything
+    // goes through has too many to search each time.
+    type CallKey = (String, u64, i64, [Option<i64>; 6], [Option<Arc<str>>; 6]);
+    let mut index: HashMap<CallKey, usize> = HashMap::new();
     let mut modeled = 0usize;
 
     for (i, o) in objs.iter().enumerate() {
@@ -659,14 +664,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
                         "callee": l.callee.as_deref().unwrap_or("-"), "target": hex(l.target),
                     })).collect::<Vec<_>>(),
                 });
-                let k = match calls.iter().position(|c| c.nr == n && c.args == rec.args && c.paths == rec.paths) {
-                    Some(k) => k,
-                    None => {
-                        calls.push(Call { nr: n, args: rec.args, paths: rec.paths.clone(), via: Vec::new() });
-                        calls.len() - 1
-                    }
-                };
-                if !calls[k].via.contains(&via) {
+                let k = *index.entry((rec.origin.to_string(), rec.site, n, rec.args, rec.paths.clone())).or_insert_with(|| {
+                    calls.push(Call { nr: n, args: rec.args, paths: rec.paths.clone(), via: Vec::new(), seen: HashSet::new() });
+                    calls.len() - 1
+                });
+                if calls[k].seen.insert(via.to_string()) {
                     calls[k].via.push(via);
                 }
             }
