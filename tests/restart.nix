@@ -7,6 +7,15 @@
   networking.hostName = "restart-test";
   nixamura.services = [ "once" ];
 
+  # What this image takes on trust; see the manifest for each statement.
+  nixamura.assume = [
+    "services"
+    "system-options"
+    "name-service"
+    "locale-and-time-zone"
+    "logging"
+  ];
+
   systemd.services.once = {
     description = "Answer one request, then exit";
     wantedBy = [ "multi-user.target" ];
@@ -27,6 +36,8 @@
   ];
   networking.defaultGateway = "10.0.2.2";
   networking.firewall.enable = false;
+  # Keep the supervisor's restart messages on the console for the test.
+  boot.consoleLogLevel = 7;
 
   # Not booted as a full NixOS system; these only satisfy module assertions.
   boot.loader.grub.enable = false;

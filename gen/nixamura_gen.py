@@ -23,7 +23,7 @@ import re
 import stat
 import sys
 
-SCHEMA = "nixamura.closure/v1"
+SCHEMA = "nixamura.closure/v2"
 
 # include/uapi/linux/capability.h
 CAPABILITIES = """
@@ -48,12 +48,39 @@ RETBLEED SPECTRE_V1 SPECTRE_V2 SRBDS SSB ITS TSA
 # systemd's default RestartSec.
 DEFAULT_RESTART_MS = 100
 
+# include/uapi/asm-generic/resource.h, by systemd's Limit<NAME>= spelling.
+RLIMITS = {
+    "CPU": 0, "FSIZE": 1, "DATA": 2, "STACK": 3, "CORE": 4, "RSS": 5,
+    "NPROC": 6, "NOFILE": 7, "MEMLOCK": 8, "AS": 9, "LOCKS": 10,
+    "SIGPENDING": 11, "MSGQUEUE": 12, "NICE": 13, "RTPRIO": 14, "RTTIME": 15,
+}
+
+# Signals systemd counts as a clean exit for a service's main process.
+CLEAN_SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM", "SIGPIPE"]
+
+# Optional system call families and the Kconfig option behind each. The
+# closure's binaries are not analysed yet, so the image offers all of them: a
+# program may call anything a general-purpose kernel would accept. Pruning
+# this list per closure is the call-site extractor's job.
+SYSCALL_SURFACE = """
+FUTEX FUTEX_PI EPOLL EVENTFD SIGNALFD TIMERFD AIO IO_URING POSIX_TIMERS
+FILE_LOCKING ADVISE_SYSCALLS MEMBARRIER RSEQ KCMP CACHESTAT_SYSCALL
+SYSVIPC POSIX_MQUEUE CROSS_MEMORY_ATTACH FHANDLE INOTIFY_USER FANOTIFY
+DNOTIFY BPF_SYSCALL SECCOMP PERF_EVENTS SECRETMEM USERFAULTFD KEYS
+NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS TIME_NS
+SECURITY SECURITY_LANDLOCK
+SYSFS_SYSCALL SGETMASK_SYSCALL MODIFY_LDT_SYSCALL X86_IOPL_IOPERM
+X86_VSYSCALL_EMULATION ELF_CORE COREDUMP
+UNIX PACKET UNIX98_PTYS TMPFS_XATTR TMPFS_POSIX_ACL
+""".split()
+
 # <Kind>Directory= settings and where systemd puts them.
 DIRECTORY_KINDS = {
     "RuntimeDirectory": ("/run", "RUNTIME_DIRECTORY"),
     "StateDirectory": ("/var/lib", "STATE_DIRECTORY"),
     "CacheDirectory": ("/var/cache", "CACHE_DIRECTORY"),
     "LogsDirectory": ("/var/log", "LOGS_DIRECTORY"),
+    "ConfigurationDirectory": ("/etc", "CONFIGURATION_DIRECTORY"),
 }
 
 
@@ -130,6 +157,70 @@ def parse_caps(value, where):
     return names
 
 
+def parse_rlimit(value, where):
+    """Limit<NAME>= value -> (soft, hard) as C expressions."""
+
+    def one(text):
+        text = text.strip()
+        if text == "infinity":
+            return "RLIM_INFINITY"
+        if not re.fullmatch(r"\d+", text):
+            raise GenError(f"{where}: cannot parse limit {value!r}")
+        return text + "UL"
+
+    parts = str(value).split(":")
+    if len(parts) > 2:
+        raise GenError(f"{where}: cannot parse limit {value!r}")
+    return one(parts[0]), one(parts[-1])
+
+
+def parse_statuses(value, where):
+    """SuccessExitStatus= and friends, as C conditions on the wait status.
+
+    Numeric exit codes and signal names; systemd's symbolic exit names
+    (TEMPFAIL and so on) are refused.
+    """
+    tests = []
+    for item in as_list(value):
+        for word in str(item).split():
+            if re.fullmatch(r"\d+", word) and int(word) <= 255:
+                tests.append(f"nxm_exited(status, {int(word)})")
+            elif re.fullmatch(r"SIG[A-Z0-9]+", word):
+                tests.append(f"nxm_signaled(status, {word})")
+            else:
+                raise GenError(f"{where}: cannot parse exit status {word!r}")
+    return tests
+
+
+def parse_assignments(items, where):
+    """Environment= entries: plain NAME=value words, no quoting."""
+    env = {}
+    for item in items:
+        for word in str(item).split():
+            match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s\"'\\$]*)", word)
+            if not match:
+                raise GenError(f"{where}: cannot parse environment assignment {word!r}")
+            env[match.group(1)] = match.group(2)
+    return env
+
+
+def read_environment_file(path, where):
+    """EnvironmentFile=: evaluated at build time, so the file must be in the store."""
+    if not path.startswith("/nix/store/"):
+        raise GenError(f"{where}: EnvironmentFile={path} is not a store path; its contents are not static")
+    env = {}
+    with open(path) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line[0] in "#;":
+                continue
+            match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s\"'\\]*)", line)
+            if not match:
+                raise GenError(f"{where}: cannot parse line in {path}: {line!r}")
+            env[match.group(1)] = match.group(2)
+    return env
+
+
 def c_string(text):
     out = []
     for byte in text.encode():
@@ -164,13 +255,17 @@ class Service:
         self.description = fact.get("description") or self.name
         self.after = [u.removesuffix(".service") for u in fact.get("after", [])]
         self.uid, self.gid = fact["uid"], fact["gid"]
+        self.groups = fact.get("groups", [])
         self.user = fact["user"]
         sc = dict(fact["serviceConfig"])
         where = f"service {self.name}"
 
+        # Type=notify only changes when dependents may start, and the
+        # extractor refuses a notify service that has dependents.
         kind = sc.pop("Type", "simple")
-        if kind not in ("simple", "exec"):
+        if kind not in ("simple", "exec", "notify"):
             raise GenError(f"{where}: Type={kind} is not supported")
+        sc.pop("NotifyAccess", None)
 
         start = as_list(sc.pop("ExecStart", None))
         if len(start) != 1:
@@ -187,9 +282,8 @@ class Service:
         self.restart = sc.pop("Restart", "no")
         if self.restart not in ("no", "always", "on-failure"):
             raise GenError(f"{where}: Restart={self.restart} is not supported")
-        if self.restart == "on-failure":
-            # The supervisor does not see exit statuses yet.
-            raise GenError(f"{where}: Restart=on-failure is not supported yet")
+        self.success = parse_statuses(sc.pop("SuccessExitStatus", []), where)
+        self.no_restart = parse_statuses(sc.pop("RestartPreventExitStatus", []), where)
         self.restart_ms = (
             parse_duration_ms(sc.pop("RestartSec"), f"{where}: RestartSec")
             if "RestartSec" in sc
@@ -205,9 +299,23 @@ class Service:
         )
         self.no_new_privs = bool(sc.pop("NoNewPrivileges", False))
 
+        self.cwd = sc.pop("WorkingDirectory", None)
+        if self.cwd is not None and not str(self.cwd).startswith("/"):
+            raise GenError(f"{where}: WorkingDirectory={self.cwd} must be an absolute path")
+        self.rlimits = []
+        for key in sorted(k for k in sc if k.startswith("Limit")):
+            if key[5:] not in RLIMITS:
+                raise GenError(f"{where}: {key} is not a known resource limit")
+            self.rlimits.append((key[5:], *parse_rlimit(sc.pop(key), f"{where}: {key}")))
+
+        # Environment, in systemd's order of precedence: EnvironmentFile=
+        # overrides Environment=, which overrides the manager's defaults.
         self.dirs = []  # (path, mode)
         self.env = dict(fact.get("environment", {}))
-        if self.user["name"] != "root" or "User" in fact["serviceConfig"]:
+        self.env.update(parse_assignments(as_list(sc.pop("Environment", [])), where))
+        for path in as_list(sc.pop("EnvironmentFile", [])):
+            self.env.update(read_environment_file(str(path), where))
+        if fact.get("explicitUser"):
             # systemd sets these for a service that names a User=.
             self.env.setdefault("USER", self.user["name"])
             self.env.setdefault("LOGNAME", self.user["name"])
@@ -293,13 +401,22 @@ def emit_closure_c(facts, services):
         w("\tNULL,")
         w("};")
         w("")
+        if svc.groups:
+            gids = ", ".join(str(g) for g in svc.groups)
+            w(f"static const gid_t {svc.ident}_groups[] = {{ {gids} }};")
         w(f"static int {svc.ident}_start(void *restart_delay_ms)")
         w("{")
         w("\tnxm_delay((unsigned long)restart_delay_ms);")
         w("\tnxm_setsid();")
         ambient = c_caps(svc.ambient, "0")
         bounding = c_caps(svc.bounding, "CAP_VALID_MASK")
-        w(f"\tif (nxm_become({svc.uid}, {svc.gid},")
+        for name, soft, hard in svc.rlimits:
+            w(f"\tnxm_rlimit(RLIMIT_{name}, {soft}, {hard});")
+        if svc.cwd:
+            w(f"\tif (nxm_chdir({c_string(svc.cwd)}))")
+            w("\t\tdo_exit(200 << 8);")
+        groups = f"{svc.ident}_groups, {len(svc.groups)}" if svc.groups else "NULL, 0"
+        w(f"\tif (nxm_become({svc.uid}, {svc.gid}, {groups},")
         w(f"\t\t       {ambient},")
         w(f"\t\t       {bounding}))")
         w("\t\tdo_exit(126 << 8);")
@@ -324,6 +441,10 @@ def emit_closure_c(facts, services):
     w('\tnxm_mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID);')
     w('\tnxm_mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC);')
     w('\tnxm_mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC);')
+    w('\tnxm_mkdir("/dev/pts", 0755);')
+    w('\tnxm_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC);')
+    w('\tnxm_mkdir("/dev/shm", 01777);')
+    w('\tnxm_mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV);')
     w("\treturn 0;")
     w("}")
     w("late_initcall_sync(nixamura_setup);")
@@ -343,21 +464,39 @@ def emit_closure_c(facts, services):
         w(f"\t{svc.ident} = nxm_spawn({c_string(svc.name)}, {svc.ident}_start, 0);")
     w("")
     w("\tfor (;;) {")
-    w("\t\tpid_t dead = nxm_reap();")
+    w("\t\tint status;")
+    w("\t\tpid_t dead = nxm_reap(&status);")
     w("")
     first = True
     for svc in services:
         w(f"\t\t{'' if first else '} else '}if (dead == {svc.ident}) {{")
         first = False
+        codes = " || ".join(["nxm_exited(status, 0)"] + svc.success)
+        clean = f"{codes} || nxm_clean_signal(status)"
+        prevent = " || ".join(svc.no_restart)
         if svc.restart == "always":
-            w(f"\t\t\tpr_warn(\"nixamura: {svc.name} exited, restarting in {svc.restart_ms} ms\\n\");")
-            w(
-                f"\t\t\t{svc.ident} = nxm_spawn({c_string(svc.name)}, "
-                f"{svc.ident}_start, {svc.restart_ms});"
-            )
+            cond = "true"
+        elif svc.restart == "on-failure":
+            cond = f"!({clean})"
         else:
-            w(f"\t\t\tpr_warn(\"nixamura: {svc.name} exited\\n\");")
+            cond = "false"
+        if prevent and cond != "false":
+            cond = f"({cond}) && !({prevent})"
+        spawn = f"{svc.ident} = nxm_spawn({c_string(svc.name)}, {svc.ident}_start, {svc.restart_ms});"
+        if cond == "false":
+            w(f"\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x)\\n\", status);")
             w(f"\t\t\t{svc.ident} = -1;")
+        elif cond == "true":
+            w(f"\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), restarting in {svc.restart_ms} ms\\n\", status);")
+            w(f"\t\t\t{spawn}")
+        else:
+            w(f"\t\t\tif ({cond}) {{")
+            w(f"\t\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), restarting in {svc.restart_ms} ms\\n\", status);")
+            w(f"\t\t\t\t{spawn}")
+            w("\t\t\t} else {")
+            w(f"\t\t\t\tpr_warn(\"nixamura: {svc.name} exited (status 0x%x), not restarting\\n\", status);")
+            w(f"\t\t\t\t{svc.ident} = -1;")
+            w("\t\t\t}")
     if services:
         w("\t\t}")
     w("\t}")
@@ -382,7 +521,7 @@ def kernel_config(facts, services, outdir):
         argv[0] for svc in services for argv in [svc.argv] + svc.pre if is_script(argv[0])
     ]
     cmdline = (
-        "console=ttyS0 "
+        " ".join(["console=ttyS0"] + facts.get("kernelParams", [])) + " "
         f"ip={iface['address']}::{net['defaultGateway']}:"
         f"{netmask(iface['prefixLength'])}::{iface['name']}:off"
     )
@@ -422,7 +561,7 @@ def kernel_config(facts, services, outdir):
     need("NIXAMURA", "y", "the residual init replaces a userspace init")
     need("DEFAULT_HOSTNAME", f'"{facts["hostName"]}"', "networking.hostName")
     need("CMDLINE_BOOL", "y", "boot parameters are static facts")
-    need("CMDLINE", f'"{cmdline}"', "networking.interfaces, networking.defaultGateway")
+    need("CMDLINE", f'"{cmdline}"', "boot.kernelParams, networking.interfaces, networking.defaultGateway")
 
     need("BINFMT_ELF", "y", "service executables are ELF")
     if script_execs:
@@ -441,21 +580,9 @@ def kernel_config(facts, services, outdir):
     if net.get("ipv6"):
         need("IPV6", "y", "networking.enableIPv6")
 
-    # Socket families and system call groups the binaries use. Curated for
-    # now; the call-site extractor will derive this list from the closure.
-    curated = "curated; to be derived by the call-site extractor"
-    need("UNIX", "y", curated)
-    need("FUTEX", "y", curated)
-    need("EPOLL", "y", curated)
-    need("EVENTFD", "y", curated)
-    need("SIGNALFD", "y", curated)
-    need("TIMERFD", "y", curated)
-    need("AIO", "y", curated)
-    need("POSIX_TIMERS", "y", curated)
-    need("FILE_LOCKING", "y", curated)
-    need("ADVISE_SYSCALLS", "y", curated)
-    need("MEMBARRIER", "y", curated)
-    need("RSEQ", "y", curated)
+    surface = "general-purpose system call surface; not yet pruned per closure"
+    for option in SYSCALL_SURFACE:
+        need(option, "y", surface)
     return opts
 
 
@@ -586,10 +713,9 @@ def emit_manifest(facts, services, config_opts, store_paths, stats):
     """Every assumption the image relies on, and how each is secured.
 
     class "static":   derived from the closure; folded in unconditionally.
-    class "asserted": true of this appliance by declaration, neither derived
-                      nor guarded. These break the project's soundness rule
-                      and are listed so each can be derived, guarded or
-                      carried in a later version.
+    class "acknowledged": neither derived nor guarded; the author listed its
+                          id in nixamura.assume. These are the debts against
+                          the project's soundness rule.
     """
     assumptions = []
 
@@ -634,97 +760,20 @@ def emit_manifest(facts, services, config_opts, store_paths, stats):
         "a missing feature fails loudly: ENOSYS or a boot failure",
     )
     add(
-        "kernel/syscall-groups",
-        "asserted",
-        "The optional system call groups enabled in kernel.config cover what "
-        "the closure's binaries call.",
-        "curated list in the generator",
-        "none yet; the call-site extractor will derive this",
-    )
-
-    not_carried = facts["notCarried"]
-    for svc in services:
-        dropped = not_carried["services"].get(svc.name, {})
-        if dropped.get("sandboxing"):
-            add(
-                f"service/{svc.name}/sandboxing",
-                "asserted",
-                f"{svc.name} behaves the same without its systemd sandboxing: "
-                + ", ".join(sorted(dropped["sandboxing"]))
-                + ".",
-                f"systemd.services.{svc.name}.serviceConfig",
-                "none: the settings are not enforced",
-            )
-        if dropped.get("environment"):
-            add(
-                f"service/{svc.name}/default-environment",
-                "asserted",
-                f"{svc.name} does not use the environment NixOS adds to every unit: "
-                + ", ".join(sorted(dropped["environment"]))
-                + ".",
-                "NixOS systemd module defaults",
-                "exec of a missing program fails with ENOENT",
-            )
-        if dropped.get("lifecycle"):
-            add(
-                f"service/{svc.name}/lifecycle",
-                "asserted",
-                f"{svc.name} is never reloaded: " + ", ".join(sorted(dropped["lifecycle"])) + " dropped.",
-                f"systemd.services.{svc.name}.serviceConfig",
-                "none needed: configuration cannot change after the build",
-            )
-        if dropped.get("startLimit"):
-            add(
-                f"service/{svc.name}/start-limit",
-                "asserted",
-                f"{svc.name} is restarted without a start rate limit.",
-                f"systemd.services.{svc.name}.unitConfig",
-                "none",
-            )
-    add(
-        "units-not-carried",
-        "asserted",
-        "The appliance services do not depend on any other unit of the NixOS "
-        "system: " + ", ".join(not_carried["units"]) + ".",
-        "evaluated systemd.services",
-        "none",
-    )
-    firewall = not_carried["firewall"]
-    if firewall["enable"]:
-        add(
-            "firewall",
-            "asserted",
-            "The NixOS firewall is not carried. Only the appliance's own sockets "
-            "listen, so open ports are the same, but a closed port answers with a "
-            "reset instead of dropping the packet.",
-            "networking.firewall",
-            "none yet; planned: compile the ruleset into the image",
-        )
-    add(
-        "name-service",
-        "asserted",
-        "Users, groups and host names resolve from the generated /etc files only; "
-        "there is no DNS resolver and no name service daemon.",
+        "kernel/syscall-surface",
+        "static",
+        "The kernel offers the general-purpose system call surface; no call is "
+        "removed on the strength of the closure yet.",
         "generator",
-        "none",
+        "a missing feature fails loudly with ENOSYS",
     )
-    add(
-        "locale-and-time-zone",
-        "asserted",
-        "Services run in the C locale and UTC; no locale archive or tzdata is in the image.",
-        "generator",
-        "none",
-    )
-    add(
-        "logging",
-        "asserted",
-        "Service stdout and stderr go to the kernel console, not to journald.",
-        "generator",
-        "none",
-    )
+    # Vouched for by the author in nixamura.assume; the extractor refuses to
+    # build while any of these is unacknowledged.
+    for item in facts["assumptions"]:
+        add(item["id"], "acknowledged", item["statement"], item["source"], item["guard"])
 
     return {
-        "schema": "nixamura.manifest/v1",
+        "schema": "nixamura.manifest/v2",
         "closure": {
             "hostName": facts["hostName"],
             "platform": facts["platform"],

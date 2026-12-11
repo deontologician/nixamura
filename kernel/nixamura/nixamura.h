@@ -21,6 +21,8 @@
 #include <linux/init_syscalls.h>
 #include <linux/initrd.h>
 #include <linux/kernel.h>
+#include <linux/namei.h>
+#include <linux/resource.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
@@ -30,6 +32,8 @@
 #include <linux/uidgid.h>
 #include <uapi/linux/mount.h>
 #include <uapi/linux/wait.h>
+
+#include "../exit.h"
 
 #define NXM_CAP(c) (1ULL << (c))
 
@@ -47,16 +51,50 @@ static inline void __init nxm_mount(const char *source, const char *target,
 		      err);
 }
 
+static inline void __init nxm_mkdir(const char *path, umode_t mode)
+{
+	int err = init_mkdir(path, mode);
+
+	if (err)
+		panic("nixamura: mkdir %s failed (%d)", path, err);
+	init_chmod(path, mode);
+}
+
+/* Limit<NAME>=: inherited by everything the service execs or forks. */
+static inline void nxm_rlimit(unsigned int resource, unsigned long soft,
+			      unsigned long hard)
+{
+	task_lock(current->group_leader);
+	current->signal->rlim[resource].rlim_cur = soft;
+	current->signal->rlim[resource].rlim_max = hard;
+	task_unlock(current->group_leader);
+}
+
+/* WorkingDirectory= */
+static inline int nxm_chdir(const char *dir)
+{
+	struct path path;
+	int err = kern_path(dir, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
+
+	if (err)
+		return err;
+	set_fs_pwd(current->fs, &path);
+	path_put(&path);
+	return 0;
+}
+
 /*
  * Become the service's user. Called in the service's own thread before exec,
  * so the credentials apply to the new program only.
  *
- * @ambient is the unit's AmbientCapabilities; @bounding its
+ * @extra holds the user's supplementary groups. @ambient is the unit's AmbientCapabilities; @bounding its
  * CapabilityBoundingSet. A non-root service keeps exactly its ambient set
  * across exec, as it would under systemd.
  */
-static inline int nxm_become(uid_t uid, gid_t gid, u64 ambient, u64 bounding)
+static inline int nxm_become(uid_t uid, gid_t gid, const gid_t *extra,
+			     unsigned int nextra, u64 ambient, u64 bounding)
 {
+	unsigned int i;
 	struct group_info *groups;
 	struct cred *new;
 	kuid_t kuid = make_kuid(&init_user_ns, uid);
@@ -68,10 +106,13 @@ static inline int nxm_become(uid_t uid, gid_t gid, u64 ambient, u64 bounding)
 	if (!new)
 		return -ENOMEM;
 
-	groups = groups_alloc(1);
+	groups = groups_alloc(1 + nextra);
 	if (!groups)
 		goto nomem;
 	groups->gid[0] = kgid;
+	for (i = 0; i < nextra; i++)
+		groups->gid[1 + i] = make_kgid(&init_user_ns, extra[i]);
+	groups_sort(groups);
 	set_groups(new, groups);
 	put_group_info(groups);
 
@@ -188,22 +229,63 @@ static inline pid_t nxm_spawn(const char *name, int (*fn)(void *),
 	return pid;
 }
 
-/* Block until any child exits and return its pid. */
-static inline pid_t nxm_reap(void)
+/*
+ * Block until any child exits; return its pid and wait status. PID 1 is not
+ * a kernel thread proper, so this is do_wait() spelled out with the default
+ * wake function.
+ */
+static inline pid_t nxm_reap(int *status)
 {
 	for (;;) {
-		long pid = kernel_wait4(-1, NULL, __WALL, NULL);
+		struct wait_opts wo = {
+			.wo_type = PIDTYPE_MAX,
+			.wo_flags = WEXITED | __WALL,
+		};
+		long pid;
 
-		if (pid > 0)
+		init_waitqueue_entry(&wo.child_wait, current);
+		add_wait_queue(&current->signal->wait_chldexit, &wo.child_wait);
+		for (;;) {
+			set_current_state(TASK_INTERRUPTIBLE);
+			pid = __do_wait(&wo);
+			if (pid != -ERESTARTSYS)
+				break;
+			if (signal_pending(current))
+				flush_signals(current);
+			schedule();
+		}
+		__set_current_state(TASK_RUNNING);
+		remove_wait_queue(&current->signal->wait_chldexit, &wo.child_wait);
+
+		if (pid > 0) {
+			*status = wo.wo_stat;
 			return pid;
+		}
 		if (pid == -ECHILD) {
 			/* Nothing left to supervise. */
 			pr_emerg("nixamura: no services left running\n");
 			schedule_timeout_uninterruptible(MAX_SCHEDULE_TIMEOUT);
-		} else {
-			flush_signals(current);
 		}
 	}
+}
+
+/* Wait-status tests for the restart policy. */
+static inline bool nxm_exited(int status, int code)
+{
+	return (status & 0x7f) == 0 && ((status >> 8) & 0xff) == code;
+}
+
+static inline bool nxm_signaled(int status, int sig)
+{
+	return (status & 0x7f) == sig;
+}
+
+/* Killed by a signal systemd counts as a clean stop. */
+static inline bool nxm_clean_signal(int status)
+{
+	int sig = status & 0x7f;
+
+	return sig == SIGHUP || sig == SIGINT || sig == SIGTERM || sig == SIGPIPE;
 }
 
 #endif /* _NIXAMURA_H */

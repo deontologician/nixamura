@@ -114,7 +114,7 @@ rec {
   # 127.0.0.1:$NIXAMURA_PORT (default 8080).
   run = pkgs.writeShellScriptBin "nixamura-run" ''
     exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 \
-      -machine pc,accel=kvm:tcg -cpu max -m ''${NIXAMURA_MEM:-512} \
+      -machine pc,accel=kvm:tcg -cpu max -m ''${NIXAMURA_MEM:-1024} \
       -nodefaults -no-reboot -display none -serial stdio \
       -kernel ${image}/bzImage \
       -netdev user,id=n0,hostfwd=tcp:127.0.0.1:''${NIXAMURA_PORT:-8080}-:80 \

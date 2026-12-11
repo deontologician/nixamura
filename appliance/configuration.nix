@@ -11,6 +11,19 @@
     "nginx"
   ];
 
+  # What this image takes on trust; see the manifest for each statement.
+  nixamura.assume = [
+    "services"
+    "system-options"
+    "name-service"
+    "locale-and-time-zone"
+    "logging"
+    "firewall"
+    "service/nginx/sandboxing"
+    "service/nginx/reload"
+    "service/nginx/start-limit"
+  ];
+
   systemd.services.hello = {
     description = "Python hello world";
     wantedBy = [ "multi-user.target" ];

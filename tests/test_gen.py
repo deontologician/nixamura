@@ -23,6 +23,7 @@ def service(**service_config):
         "name": "svc",
         "uid": 7,
         "gid": 7,
+        "explicitUser": True,
         "user": {"name": "svc", "group": "svc", "home": "/var/empty", "shell": "/bin/nologin"},
         "serviceConfig": {"ExecStart": "/bin/svc", "User": "svc", **service_config},
     }
@@ -57,7 +58,12 @@ assert (svc.umask, svc.restart, svc.restart_ms) == (0o027, "always", 2000)
 assert gen.Service(service()).restart_ms == gen.DEFAULT_RESTART_MS
 assert refuses(gen.Service, service(DynamicUser=True))
 assert refuses(gen.Service, service(Type="forking"))
-assert refuses(gen.Service, service(Restart="on-failure"))
+assert refuses(gen.Service, service(Restart="on-abort"))
+lim = gen.Service(service(Restart="on-failure", LimitNOFILE=4096, SuccessExitStatus="2 SIGUSR1",
+                          WorkingDirectory="/srv"))
+assert lim.restart == "on-failure" and lim.cwd == "/srv"
+assert lim.success == ["nxm_exited(status, 2)", "nxm_signaled(status, SIGUSR1)"]
+assert refuses(gen.Service, service(SuccessExitStatus="TEMPFAIL"))
 assert refuses(gen.Service, service(RuntimeDirectory="a/b"))
 assert refuses(gen.Service, service(ExecStart=["/bin/a", "/bin/b"]))
 

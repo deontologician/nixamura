@@ -23,6 +23,21 @@
       '';
     };
 
+    assume = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "services"
+        "service/nginx/sandboxing"
+      ];
+      description = ''
+        Assumptions the author vouches for. The image may rely on a fact only
+        if it is derived from the configuration, protected by a guard, or
+        listed here by id. The build fails and prints every unacknowledged
+        assumption, and also fails for ids that no longer apply.
+      '';
+    };
+
     platform = lib.mkOption {
       type = lib.types.enum [ "qemu-x86_64" ];
       default = "qemu-x86_64";
@@ -31,6 +46,22 @@
         qemu-x86_64, one virtio-net PCI device and a 16550 serial console.
       '';
     };
+  };
+
+  # Source only. Nothing in the image may be a prebuilt binary, so the package
+  # set refuses packages that are not built from source. The exception is
+  # compilers that bootstrap themselves from an earlier binary of their own:
+  # those are build tools and never part of an image.
+  config.nixpkgs.config = {
+    allowNonSource = false;
+    allowNonSourcePredicate =
+      pkg:
+      lib.hasSuffix "-bootstrap" (pkg.name or "")
+      || builtins.elem (lib.getName pkg) [
+        "cargo-bootstrap"
+        "rustc-bootstrap"
+        "rustc-bootstrap-wrapper"
+      ];
   };
 
   # Like system.build.vm or system.build.toplevel: another way to realise

@@ -18,7 +18,7 @@ work=$(mktemp -d)
 console=$work/console.log
 
 "$qemu" \
-  -machine pc,accel=kvm:tcg -cpu max -m 512 \
+  -machine pc,accel=kvm:tcg -cpu max -m 1024 \
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
   -kernel "$image" \
@@ -48,7 +48,7 @@ done
 
 [ "$(printf '%s\n' "${pids[@]}" | sort -u | wc -l)" -eq 3 ] ||
   fail "expected three different pids, got: ${pids[*]}"
-restarts=$(grep -c 'nixamura: once exited, restarting in 500 ms' "$console" || true)
+restarts=$(grep -c 'nixamura: once exited (status 0x[0-9a-f]*), restarting in 500 ms' "$console" || true)
 [ "$restarts" -ge 2 ] || fail "console shows $restarts restarts, expected at least 2"
 
 echo "PASS: service restarted after each exit (pids ${pids[*]})"
