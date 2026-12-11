@@ -172,7 +172,11 @@ pub fn kernel_config(
 
     let surface = "reached through arguments of calls the closure makes; not yet decided per closure";
     for option in py::split(SYSCALL_SURFACE) {
-        need(option, "y", surface);
+        // An IPC namespace has nothing in it unless one of the two IPC
+        // families is built, and Kconfig will not select it without them.
+        if option != "IPC_NS" {
+            need(option, "y", surface);
+        }
     }
     // Without an analysis, or with one that could not bound the calls, every
     // system call stays and so does every feature behind one.
@@ -182,16 +186,22 @@ pub fn kernel_config(
         }
         _ => None,
     };
+    let mut ipc = false;
     for (option, calls) in SYSCALL_GATES {
         let Some(reachable) = &reachable else {
             need(option, "y", "every system call is kept");
+            ipc = true;
             continue;
         };
         let gated: BTreeSet<&str> = py::split(calls).collect();
         let used: Vec<&str> = reachable.intersection(&gated).copied().collect();
         if !used.is_empty() {
             need(option, "y", &format!("the closure's programs can call {}", used.join(", ")));
+            ipc |= option == "SYSVIPC" || option == "POSIX_MQUEUE";
         }
+    }
+    if ipc {
+        need("IPC_NS", "y", surface);
     }
     Ok(opts)
 }

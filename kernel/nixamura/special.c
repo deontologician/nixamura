@@ -12,6 +12,8 @@ const unsigned int nxm_sc_count = 0;
 const unsigned short nxm_sc_generic[] = {0};
 unsigned long nxm_sc_hits[1];
 unsigned long nxm_sc_misses[1];
+unsigned long nxm_kind_hits[1];
+unsigned long nxm_kind_misses[1];
 const char *const nxm_sc_names[] = {
 	""
 };

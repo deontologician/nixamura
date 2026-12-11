@@ -9,7 +9,10 @@
 # answers exactly as the unspecialized system does.
 #
 # Environment: QEMU (binary), PORT (host port), TIMEOUT (seconds),
-# REQUESTS (how many times to repeat the request).
+# REQUESTS (how many times to repeat the request), APPEND (extra kernel
+# parameters), REPORTS (wait for this many of the image's own reports after
+# the requests; needs nixamura.report= in APPEND), CONSOLE_OUT (keep the
+# console here).
 set -euo pipefail
 
 image=$1
@@ -27,6 +30,7 @@ console=$work/console.log
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
   -kernel "$image" \
+  ${APPEND:+-append "$APPEND"} \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" \
   -device virtio-net-pci,netdev=n0 &
 qemu_pid=$!
@@ -58,6 +62,17 @@ for i in $(seq "$requests"); do
   diff -u "$expected" "$work/response" >&2 || fail "request $i: response differs from the baseline"
 done
 
+if [ -n "${REPORTS:-}" ]; then
+  seen=$(grep -c 'nixamura: fixed paths:' "$console" || true)
+  until [ "$(grep -c 'nixamura: fixed paths:' "$console" || true)" -ge "$((seen + REPORTS))" ]; do
+    kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited before reporting"
+    [ "$(date +%s)" -lt "$deadline" ] || fail "no report on the console"
+    sleep 1
+  done
+fi
+if grep -q 'nixamura: unlisted system call' "$console"; then
+  fail "a program made a system call the build removed"
+fi
 awk -v s="$start" -v r="$ready" 'BEGIN { printf "PASS: first 200 after %.1fs; ", r - s }'
 echo "$requests responses identical to the baseline"
 if [ -n "${CONSOLE_OUT:-}" ]; then cp "$console" "$CONSOLE_OUT"; fi

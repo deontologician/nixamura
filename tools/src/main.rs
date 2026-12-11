@@ -7,7 +7,8 @@
 //!   nixamura lto-keep       names the kernel's LTO link must keep visible
 //!   nixamura callsites      system call sites of one ELF object
 //!   nixamura analyze        system calls a whole closure can make
-//!   nixamura specialize     level 1: per-call-site kernel entries and rewritten programs
+//!   nixamura specialize     levels 1 and 2: per-call-site kernel entries and rewritten programs
+//!   nixamura snapshot       level 2: read what a snapshot boot recorded
 //!   nixamura probe          ask a running service one question (tests)
 //!
 //! Nothing here ends up in an image; the image holds the C these tools
@@ -20,6 +21,7 @@ mod elf;
 mod gen;
 mod lto_keep;
 mod probe;
+mod snapshot;
 mod specialize;
 mod syscall_table;
 
@@ -28,7 +30,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|probe> ...");
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|probe> ...");
         return ExitCode::from(2);
     };
     let result = match command.as_str() {
@@ -39,6 +41,7 @@ fn main() -> ExitCode {
         "callsites" => callsites::main(rest),
         "analyze" => analyze::main(rest),
         "specialize" => specialize::main(rest),
+        "snapshot" => snapshot::main(rest),
         "probe" => probe::main(rest),
         other => Err(format!("unknown command '{other}'")),
     };

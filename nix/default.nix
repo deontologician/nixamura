@@ -30,7 +30,8 @@ rec {
 
   # The residual source: everything about the image that depends on the
   # closure, generated once at build time.
-  residual = generate "nixamura-residual" facts "${closure}/store-paths" syscalls special;
+  residualFor = generate "nixamura-residual" facts "${closure}/store-paths" syscalls;
+  residual = image.residual;
 
   # The build-time tools: generator, call-site analysis, ELF rewriting, cpio
   # packing. One Rust program; its unit tests run as part of its build.
@@ -73,14 +74,79 @@ rec {
   # Level 1: a kernel entry for every kind of call the closure makes with
   # constant arguments, and copies of the closure's programs whose call
   # sites use those entries.
-  special =
-    if config.nixamura.level < 1 then
-      null
-    else
-      pkgs.runCommand "nixamura-special" { nativeBuildInputs = [ tools ]; } ''
-        nixamura specialize --syscalls ${syscalls} --table ${syscallTable} \
-          --store-paths ${closure}/store-paths --out $out
+  specialize =
+    extra:
+    pkgs.runCommand "nixamura-special" { nativeBuildInputs = [ tools ]; } ''
+      nixamura specialize --syscalls ${syscalls} --table ${syscallTable} \
+        --store-paths ${closure}/store-paths ${extra} --out $out
+    '';
+  special1 = specialize "";
+  image1 = imageFor special1;
+
+  # Level 2 needs facts that exist only once the system runs: what kind of
+  # object each call's descriptor names. So the level-1 image is booted
+  # here, in an emulator, with recording switched on; it is given time to
+  # start its units, then whatever nixamura.snapshot.exercise does to it,
+  # and what it recorded is read off its console.
+  snap = config.nixamura.snapshot;
+  forwards = lib.imap0 (i: port: {
+    guest = port;
+    host = 21000 + i;
+  }) snap.forwardPorts;
+  snapshot =
+    pkgs.runCommand "nixamura-snapshot.json"
+      {
+        nativeBuildInputs = [
+          tools
+          pkgs.qemu_kvm
+          pkgs.curl
+        ];
+      }
+      ''
+        console=$PWD/console.log
+        qemu-system-x86_64 \
+          -machine pc,accel=kvm:tcg -cpu max -m 1024 \
+          -nodefaults -no-reboot -display none -serial "file:$console" \
+          -kernel ${image1}/bzImage \
+          -append "loglevel=7 nixamura.snapshot=${toString snap.period}" \
+          -netdev "user,id=n0${
+            lib.concatMapStrings (f: ",hostfwd=tcp:127.0.0.1:${toString f.host}-:${toString f.guest}") forwards
+          }" \
+          -device virtio-net-pci,netdev=n0 &
+        qemu=$!
+        trap 'kill $qemu 2>/dev/null || true' EXIT
+        blocks() { grep -c 'nixamura-snapshot: end' "$console" || true; }
+        wait_blocks() {
+          for _ in $(seq 1 600); do
+            [ "$(blocks)" -ge "$1" ] && return 0
+            kill -0 $qemu 2>/dev/null || { cat "$console"; echo "the snapshot boot ended early" >&2; exit 1; }
+            sleep 1
+          done
+          cat "$console"; echo "the snapshot boot wrote no snapshot" >&2; exit 1
+        }
+        # The first block means the kernel is up and recording.
+        wait_blocks 1
+        sleep ${toString snap.settle}
+        ${lib.concatMapStrings (f: "export port_${toString f.guest}=${toString f.host}\n") forwards}
+        (
+          set -e
+          ${snap.exercise}
+        ) || { cat "$console"; echo "nixamura.snapshot.exercise failed" >&2; exit 1; }
+        # A block that began after the exercise ended holds all of it.
+        wait_blocks $(( $(blocks) + 2 ))
+        kill $qemu; wait $qemu 2>/dev/null || true
+        nixamura snapshot --console "$console" --system-map ${image1}/System.map --out $out
       '';
+  special2 = specialize "--snapshot ${snapshot} --level1 ${special1}/special.json";
+
+  special =
+    {
+      "0" = null;
+      "1" = special1;
+      "2" = special2;
+    }
+    .${toString config.nixamura.level};
+  image = imageFor special;
 
   kernelBuildInputs = [
     pkgs.bc
@@ -271,7 +337,7 @@ rec {
 
   # One link-time-optimized kernel image holding the residual init and the
   # closure's files.
-  image = llvm.stdenv.mkDerivation {
+  imageFor = special: let residual = residualFor special; in llvm.stdenv.mkDerivation {
     pname = "nixamura-image";
     inherit (kernel) version;
     inherit nativeBuildInputs makeFlags;
@@ -339,10 +405,11 @@ rec {
       cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' ${residual}/kernel.config)
       grep -qaF -- "$cmdline" vmlinux || { echo "stale object: command line not in vmlinux" >&2; exit 1; }
       # And this closure's root filesystem, whole.
-      size=$(llvm-nm vmlinux | awk '$3 == "__irf_start" { s = $1 } $3 == "__irf_end" { e = $1 } END { print strtonum("0x" e) - strtonum("0x" s) }')
+      # (Shell arithmetic: the addresses are too large for awk's numbers.)
+      irf() { llvm-nm vmlinux | awk -v want="$1" '$3 == want { print $1 }'; }
+      size=$(( 0x$(irf __irf_end) - 0x$(irf __irf_start) ))
       want=$(stat -c %s nixamura.cpio.zst)
-      # The linker pads the archive to a page.
-      [ "$size" -ge "$want" ] && [ "$size" -lt "$((want + 4096))" ] \
+      [ "$size" -eq "$want" ] \
         || { echo "root filesystem in vmlinux is $size bytes, expected $want" >&2; exit 1; }
       cp arch/x86/boot/bzImage $out/bzImage
       cp vmlinux System.map $out/
@@ -361,7 +428,9 @@ rec {
       runHook postInstall
     '';
 
-    passthru = { inherit residual kernel kernelTree syscallTable syscalls special tools; };
+    passthru = {
+      inherit residual kernel kernelTree syscallTable syscalls special tools;
+    } // lib.optionalAttrs (config.nixamura.level >= 2) { inherit snapshot image1; };
   };
 
   # Boot the image in QEMU. The guest's port 80 is forwarded to

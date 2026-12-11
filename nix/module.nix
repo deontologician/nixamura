@@ -56,6 +56,7 @@
       type = lib.types.enum [
         0
         1
+        2
       ];
       default = 1;
       description = ''
@@ -68,7 +69,48 @@
         gets its own kernel entry with the constants folded in, and the
         programs' call sites are rewritten to use it. Each entry checks its
         constants and falls back to the ordinary handler.
+
+        2: also, the level-1 image is booted once in an emulator during the
+        build and records what kind of object each call's descriptor names
+        (see nixamura.snapshot). Calls seen on a kind the kernel has a
+        recipe for try that recipe first: the same work with the lookups
+        through operation tables replaced by direct calls. Each recipe
+        checks the descriptor it is given and falls back to the ordinary
+        handler.
       '';
+    };
+
+    snapshot = {
+      settle = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 20;
+        description = "Seconds the snapshot boot is left alone before the exercise runs.";
+      };
+      period = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 10;
+        description = "Seconds between the records the snapshot boot writes to its console.";
+      };
+      forwardPorts = lib.mkOption {
+        type = lib.types.listOf lib.types.port;
+        default = [ ];
+        description = ''
+          Guest TCP ports the exercise can reach. Port N is forwarded from a
+          port on 127.0.0.1 whose number the exercise finds in $port_N.
+        '';
+      };
+      exercise = lib.mkOption {
+        type = lib.types.lines;
+        default = "";
+        example = "curl -fsS --retry 60 --retry-delay 1 --retry-all-errors http://127.0.0.1:$port_80/";
+        description = ''
+          Shell commands run on the build machine against the snapshot boot,
+          with curl on PATH. A call site is specialized at level 2 only if
+          the snapshot saw it run, so this should make the services do their
+          ordinary work. It decides what is specialized, never whether the
+          image is correct: every recipe checks what it is given.
+        '';
+      };
     };
 
     platform = lib.mkOption {

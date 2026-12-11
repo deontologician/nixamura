@@ -226,6 +226,42 @@ pub fn emit_manifest(
                  file's bytes (kernel/nixamura/fixed.c). Any mismatch takes the ordinary path",
             );
         }
+        let folds = special.get("folded_reads").map(len).unwrap_or(0);
+        if folds > 0 {
+            fixed(
+                "specialized-calls/folded-reads",
+                &format!(
+                    "{folds} places where a program opens a constant store path, reads it once and \
+                     closes it make no system call: the file's bytes are carried in the program and \
+                     the read is a copy. Proven per function from its instructions: the descriptor \
+                     reaches only that read and close. Not checked at run time, and different from \
+                     an ordinary kernel in these ways: the open cannot fail for lack of descriptors; \
+                     a read into an unwritable buffer faults where it would have returned EFAULT; the \
+                     file's access time does not change; the descriptor is not in /proc/<pid>/fd.",
+                ),
+                "tools/src/callsites/fold.rs; store/sealed; no program in the closure can call \
+                 mount, chroot or pivot_root, so the path names the same file in every process",
+                "none at run time: the build refuses the rewrite unless its conditions hold",
+            );
+        }
+        let recipes = special.get("entries_with_recipes").map(py::to_str).unwrap_or_else(|| "0".into());
+        if recipes != "0" {
+            fixed(
+                "specialized-calls/descriptor-kinds",
+                &format!(
+                    "{recipes} kinds of call first try a recipe written for the kind of object a \
+                     snapshot boot of the level-1 image saw their descriptor name (for example a TCP \
+                     socket): the ordinary handler's work with its lookups through operation tables \
+                     replaced by direct calls. The snapshot decides only where a recipe is tried.",
+                ),
+                "snapshot boot (kernel/nixamura/trace.c, tools/src/snapshot.rs); recipes in \
+                 kernel/nixamura/recipes.c",
+                "each recipe looks up the descriptor it is given and compares its file, socket and \
+                 protocol operations with the ones it was written for; on a mismatch it has done \
+                 nothing and the ordinary handler runs. Booting with nixamura.inject=1 makes every \
+                 such guard miss",
+            );
+        }
         let n = |key: &str| special.get(key).map(py::to_str).unwrap_or_else(|| "0".into());
         fixed(
             "specialized-calls/arguments",

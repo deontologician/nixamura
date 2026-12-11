@@ -146,7 +146,7 @@ bool nxm_open_fixed(struct nxm_fixed *f, const char __user *upath, int flags, lo
 	struct file *file;
 	int fd;
 
-	if (!nxm_sealed || READ_ONCE(f->state) == NXM_DEAD || f->given_len >= NXM_PATH_MAX)
+	if (nxm_injecting() || !nxm_sealed || READ_ONCE(f->state) == NXM_DEAD || f->given_len >= NXM_PATH_MAX)
 		return false;
 	/* The caller sees the image's root, in the image's mount namespace. */
 	if (READ_ONCE(fs->root.dentry) != nxm_root.dentry || READ_ONCE(fs->root.mnt) != nxm_root.mnt ||

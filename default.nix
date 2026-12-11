@@ -122,6 +122,11 @@ in
     boot =
       qemuTest "boot" ./tests/boot-test.sh
         "${nixamura.image}/bzImage ${./tests/expected-response.txt}";
+    # The same image again: its descriptor-kind recipes are taken, and with
+    # every guard forced to miss it still answers as the baseline does.
+    level2 =
+      qemuTest "level2" ./tests/level2-test.sh
+        "${nixamura.image}/bzImage ${./tests/expected-response.txt} ${nixamura.image}/special.json ${./tests/boot-test.sh}";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
     # A program that opens a path fixed at compile time: the sealed store,

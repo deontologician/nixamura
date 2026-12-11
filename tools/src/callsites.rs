@@ -22,6 +22,8 @@
 //!   - C objects keep the callee-saved registers across calls. Go objects
 //!     are assumed to keep nothing.
 
+pub mod fold;
+
 use crate::elf::{self, Elf};
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -1529,6 +1531,11 @@ pub enum Step {
     /// to the copy of that function `distance` bytes after it instead,
     /// through a stub that reads the function's address from this object's GOT.
     Redirect { id: usize, vaddr: u64, len: u8, kind: u8, symbol: String, distance: i64 },
+    /// An open, the one read of what it opened, and the closes, proven by
+    /// fold.rs to be the only uses of the descriptor: the open returns a
+    /// marker, the read copies from `bytes` (the file, carried in the new
+    /// segment), the closes do nothing. All of it or none.
+    Fold { open: fold::CallAt, read: fold::CallAt, closes: Vec<fold::CallAt>, bytes: Vec<u8> },
 }
 
 /// Which function to copy.
@@ -1541,6 +1548,7 @@ pub enum Callee {
 
 pub enum Done {
     Patched,
+    Folded,
     /// A copy was made, this many bytes after the original.
     Cloned(usize, i64),
     #[allow(dead_code)]
@@ -1613,6 +1621,7 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
 
     for step in plan {
         match step {
+            Step::Fold { .. } => {} // below; they come last in a plan
             Step::Imm { vaddr, value } => match elf.offset_of(*vaddr, 4) {
                 Some(off) => {
                     put32(&mut buf[off..], *value);
@@ -1757,6 +1766,87 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
                 done.push(Done::Redirected(*id));
             }
         }
+    }
+
+    // Folds last: they patch call instructions no other step may touch.
+    for step in plan {
+        let Step::Fold { open, read, closes, bytes } = step else { continue };
+        let sites: Vec<&fold::CallAt> = [open, read].into_iter().chain(closes.iter()).collect();
+        let encoded = |c: &fold::CallAt| {
+            elf.offset_of(c.vaddr, c.len as u64).is_some_and(|o| match c.kind {
+                K_CALL => c.len == 5 && buf[o] == 0xe8,
+                K_CALL_MEM => c.len == 6 && buf[o] == 0xff && buf[o + 1] == 0x15,
+                _ => false,
+            })
+        };
+        if note.is_none() {
+            done.push(Done::Skipped("no spare program header".into()));
+            continue;
+        }
+        if !sites.iter().all(|c| encoded(c)) || i32::try_from(bytes.len()).is_err() {
+            done.push(Done::Skipped("unexpected call encoding".into()));
+            continue;
+        }
+        let data = reserve(&mut seg, bytes.len().max(1));
+        seg[data..data + bytes.len()].copy_from_slice(bytes);
+        let data = seg_va + data as u64;
+        // To the function the call went to before, for any other descriptor.
+        let onward = |seg: &mut Vec<u8>, c: &fold::CallAt| {
+            let at = seg.len();
+            let va = seg_va + at as u64;
+            if c.kind == K_CALL {
+                seg.push(0xe9); // jmp rel32
+                seg.extend_from_slice(&(c.target.wrapping_sub(va + 5) as u32).to_le_bytes());
+            } else {
+                seg.extend_from_slice(&[0xff, 0x25]); // jmp *slot(%rip)
+                seg.extend_from_slice(&(c.target.wrapping_sub(va + 6) as u32).to_le_bytes());
+            }
+        };
+        let mut stubs: Vec<(&fold::CallAt, u64)> = Vec::new();
+        // open: mov $MARKER, %eax; ret
+        let at = reserve(&mut seg, 0);
+        seg.push(0xb8);
+        seg.extend_from_slice(&fold::MARKER.to_le_bytes());
+        seg.push(0xc3);
+        stubs.push((open, seg_va + at as u64));
+        // read(fd, buf, n): min(n, size) bytes from the start of the file.
+        let at = reserve(&mut seg, 0);
+        seg.extend_from_slice(&[0x81, 0xff]); // cmp $MARKER, %edi
+        seg.extend_from_slice(&fold::MARKER.to_le_bytes());
+        seg.extend_from_slice(&[0x75, 30]); // jne onward
+        seg.extend_from_slice(&[0x48, 0xc7, 0xc0]); // mov $size, %rax
+        seg.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        seg.extend_from_slice(&[0x48, 0x39, 0xc2]); // cmp %rax, %rdx
+        seg.extend_from_slice(&[0x48, 0x0f, 0x42, 0xc2]); // cmovb %rdx, %rax
+        seg.extend_from_slice(&[0x48, 0x89, 0xf7]); // mov %rsi, %rdi
+        seg.extend_from_slice(&[0x48, 0x8d, 0x35]); // lea data(%rip), %rsi
+        let after = seg_va + seg.len() as u64 + 4;
+        seg.extend_from_slice(&(data.wrapping_sub(after) as u32).to_le_bytes());
+        seg.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov %rax, %rcx
+        seg.extend_from_slice(&[0xf3, 0xa4]); // rep movsb
+        seg.push(0xc3); // ret
+        debug_assert_eq!(seg.len() - at, 8 + 30);
+        onward(&mut seg, read);
+        stubs.push((read, seg_va + at as u64));
+        // close(fd): nothing to close.
+        for c in closes {
+            let at = reserve(&mut seg, 0);
+            seg.extend_from_slice(&[0x81, 0xff]);
+            seg.extend_from_slice(&fold::MARKER.to_le_bytes());
+            seg.extend_from_slice(&[0x75, 3]); // jne onward
+            seg.extend_from_slice(&[0x31, 0xc0, 0xc3]); // xor %eax, %eax; ret
+            onward(&mut seg, c);
+            stubs.push((c, seg_va + at as u64));
+        }
+        for (c, stub) in stubs {
+            let o = elf.offset_of(c.vaddr, c.len as u64).unwrap();
+            buf[o] = 0xe8;
+            put32(&mut buf[o + 1..], stub.wrapping_sub(c.vaddr + 5) as u32);
+            if c.len == 6 {
+                buf[o + 5] = 0x90;
+            }
+        }
+        done.push(Done::Folded);
     }
 
     if !seg.is_empty() {
