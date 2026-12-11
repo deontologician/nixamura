@@ -220,7 +220,152 @@ let
   ];
 
   list = v: if builtins.isList v then v else [ v ];
-  svcs = filterAttrs (_: u: u.enable) config.systemd.services;
+  # A unit can come in two halves: a unit file shipped by a package listed in
+  # systemd.packages, and the NixOS module's settings, which systemd reads as
+  # a drop-in on top of it. Both are read here. The package's half is a file
+  # in the store, so reading it builds the package during evaluation.
+  #
+  # Merging follows systemd: a setting that takes a list accumulates across
+  # the two, and an empty assignment clears what came before; any other
+  # setting takes the later value, which is the module's.
+  accumulates =
+    key:
+    lib.hasPrefix "Exec" key
+    || lib.hasSuffix "Directory" key
+    || lib.hasSuffix "Paths" key
+    || elem key [
+      "Environment"
+      "EnvironmentFile"
+      "PassEnvironment"
+      "UnsetEnvironment"
+      "AmbientCapabilities"
+      "CapabilityBoundingSet"
+      "SupplementaryGroups"
+      "SystemCallFilter"
+      "SystemCallArchitectures"
+      "RestrictAddressFamilies"
+      "RestrictNamespaces"
+      "LoadCredential"
+      "SetCredential"
+      "DeviceAllow"
+      "IPAddressAllow"
+      "IPAddressDeny"
+      "SuccessExitStatus"
+      "RestartPreventExitStatus"
+      "RestartForceExitStatus"
+      "After"
+      "Before"
+      "Wants"
+      "Requires"
+      "Requisite"
+      "BindsTo"
+      "PartOf"
+      "Conflicts"
+      "Documentation"
+    ];
+  # A unit file as { Section = { Key = [ values in order ]; }; }.
+  parseUnitFile =
+    text:
+    let
+      joined = builtins.replaceStrings [ "\\\n" ] [ " " ] text;
+      lines = builtins.filter builtins.isString (builtins.split "\n" joined);
+      step =
+        acc: raw:
+        let
+          line = lib.trim raw;
+          header = builtins.match "\\[([A-Za-z0-9-]+)]" line;
+          kv = builtins.match "([A-Za-z0-9]+)[ \t]*=[ \t]*(.*)" line;
+        in
+        if line == "" || lib.hasPrefix "#" line || lib.hasPrefix ";" line then
+          acc
+        else if header != null then
+          acc // { section = builtins.head header; }
+        else if kv != null && acc.section != null then
+          acc
+          // {
+            out = lib.recursiveUpdate acc.out {
+              ${acc.section}.${builtins.elemAt kv 0} =
+                (acc.out.${acc.section}.${builtins.elemAt kv 0} or [ ]) ++ [ (builtins.elemAt kv 1) ];
+            };
+          }
+        else
+          throw "nixamura: a packaged unit file has a line that is not understood: ${line}";
+    in
+    (builtins.foldl' step {
+      section = null;
+      out = { };
+    } lines).out;
+  packagedUnit =
+    name:
+    let
+      files = builtins.filter builtins.pathExists (
+        concatMap (pkg: [
+          "${pkg}/etc/systemd/system/${name}.service"
+          "${pkg}/lib/systemd/system/${name}.service"
+        ]) config.systemd.packages
+      );
+    in
+    if files == [ ] then
+      { }
+    else
+      parseUnitFile (builtins.unsafeDiscardStringContext (builtins.readFile (builtins.head files)));
+  # Values as the module system holds them: one value, or a list where
+  # there are several.
+  afterReset =
+    values:
+    lib.foldl' (acc: v: if v == "" then [ ] else acc ++ [ v ]) [ ] values;
+  mergeSection =
+    packaged: module:
+    let
+      keys = unique (attrNames packaged ++ attrNames module);
+      one =
+        key:
+        let
+          below = packaged.${key} or [ ];
+          above = if module ? ${key} then list module.${key} else [ ];
+          all =
+            if accumulates key then
+              afterReset (below ++ map (v: if builtins.isString v then v else v) above)
+            else if module ? ${key} then
+              above
+            else
+              [ (lib.last below) ];
+        in
+        if module ? ${key} && !(accumulates key) then
+          module.${key}
+        else if builtins.length all == 1 then
+          builtins.head all
+        else
+          all;
+    in
+    lib.genAttrs keys one;
+  words = values: concatMap (v: builtins.filter (w: w != "") (lib.splitString " " v)) values;
+  withPackaged =
+    name: u:
+    let
+      p = packagedUnit name;
+      unit = p.Unit or { };
+    in
+    if p == { } then
+      u
+    else
+      u
+      // {
+        serviceConfig = mergeSection (p.Service or { }) u.serviceConfig;
+        unitConfig = mergeSection (removeAttrs unit [
+          "Description"
+          "Documentation"
+          "After"
+          "Before"
+          "Wants"
+          "Requires"
+        ]) u.unitConfig;
+        after = unique (words (unit.After or [ ]) ++ u.after);
+        before = unique (words (unit.Before or [ ]) ++ u.before);
+        wants = unique (words (unit.Wants or [ ]) ++ u.wants);
+        requires = unique (words (unit.Requires or [ ]) ++ u.requires);
+      };
+  svcs = lib.mapAttrs withPackaged (filterAttrs (_: u: u.enable) config.systemd.services);
   tgts = filterAttrs (_: u: u.enable) config.systemd.targets;
   isService = lib.hasSuffix ".service";
   isTarget = lib.hasSuffix ".target";
@@ -555,7 +700,22 @@ let
   # What the carried services say, as text without string context: used to
   # find the /etc files and directories they name.
   mentionText = builtins.unsafeDiscardStringContext (
-    builtins.toJSON (map (s: s.carried.serviceConfig) services)
+    builtins.toJSON (
+      map (s: s.carried.serviceConfig) services
+      # and the scripts NixOS wraps for them, which are files by the time the
+      # unit names them
+      ++ map (
+        n:
+        let
+          u = svcs.${n} or { };
+        in
+        [
+          (u.preStart or "")
+          (u.script or "")
+          (u.postStart or "")
+        ]
+      ) applianceNames
+    )
   );
   mentionedPaths = builtins.filter (t: builtins.isString t && lib.hasPrefix "/etc/" t) (
     builtins.split "[^A-Za-z0-9_./+-]+" mentionText
@@ -631,7 +791,10 @@ let
         && uids ? ${user}
       )
       {
-        path = builtins.unsafeDiscardStringContext (at 1);
+        # tmpfiles.d allows the path to be quoted.
+        path = builtins.unsafeDiscardStringContext (
+          lib.removeSuffix "\"" (lib.removePrefix "\"" (lib.removeSuffix "'" (lib.removePrefix "'" (at 1))))
+        );
         mode = if at 2 == "-" then "0755" else lib.removePrefix "~" (at 2);
         uid = uids.${user};
         gid = if group == "-" then 0 else gids.${group} or 0;
