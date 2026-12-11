@@ -50,6 +50,8 @@
   vsftpd = {
     module = {
       services.vsftpd.enable = true;
+      # With neither local nor anonymous logins it greets with an error.
+      services.vsftpd.localUsers = true;
     };
     port = 21;
     probe = "banner:220";
@@ -63,11 +65,11 @@
       services.tor.settings.SOCKSPort = [
         {
           addr = "0.0.0.0";
-          port = 9050;
+          port = 9060;
         }
       ];
     };
-    port = 9050;
+    port = 9060;
     probe = "http:/";
   };
   # Type=dbus, without a bus.
