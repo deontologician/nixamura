@@ -14,10 +14,10 @@
 #  * Source only. The package set must be evaluated with
 #    `allowNonSource = false`, so nothing in the closure is a prebuilt binary.
 #
-#  * String context is the closure. Values under `services` keep their Nix
-#    string context, so the store paths they mention become the image's
-#    contents. Values under `notCarried` have their context discarded: they are
-#    recorded, but pull nothing into the image.
+#  * String context is the closure. Values under `services` and `links` keep
+#    their Nix string context, so the store paths they mention become the
+#    image's contents. Assumptions have their context discarded: they are
+#    recorded in the manifest, but pull nothing into the image.
 {
   lib,
   config,
@@ -78,19 +78,21 @@ let
     "LoadCredential"
     "SetCredential"
     "PIDFile"
+    "PermissionsStartOnly"
   ]
-  ++ concatMap
-    (d: [
-      "${d}Directory"
-      "${d}DirectoryMode"
-    ])
-    [
-      "Runtime"
-      "State"
-      "Cache"
-      "Logs"
-      "Configuration"
-    ];
+  ++
+    concatMap
+      (d: [
+        "${d}Directory"
+        "${d}DirectoryMode"
+      ])
+      [
+        "Runtime"
+        "State"
+        "Cache"
+        "Logs"
+        "Configuration"
+      ];
   isCarriedKey = k: elem k carriedKeys || hasPrefix "Limit" k;
 
   # Sandboxing settings. They only restrict what a service may do; a service
@@ -243,10 +245,7 @@ let
     builtins.genericClosure {
       startSet = map (key: { inherit key; }) roots;
       operator =
-        i:
-        map (key: { inherit key; }) (
-          builtins.filter (u: !(elem u satisfiedUnits)) (pulledBy i.key)
-        );
+        i: map (key: { inherit key; }) (builtins.filter (u: !(elem u satisfiedUnits)) (pulledBy i.key));
     }
   );
   applianceUnits = builtins.filter (u: isService u && allUnits ? ${u}) closureUnits;
@@ -263,30 +262,34 @@ let
       builtins.filter (u: !(isService u || isTarget u) || requiredSomewhere u || elem u roots) missing
     )
     ++ map (u: "'${u}' is wanted but not defined in this configuration; define it or drop the Wants=") (
-      builtins.filter (u: (isService u || isTarget u) && !(requiredSomewhere u) && !(elem u roots)) missing
+      builtins.filter (
+        u: (isService u || isTarget u) && !(requiredSomewhere u) && !(elem u roots)
+      ) missing
     );
 
   # Services that must have started before a target counts as reached.
   targetMembers =
     t:
     builtins.filter isService (
-      concatMap (
-        x:
-        if isTarget x.key then
-          builtins.filter (u: elem u applianceUnits) (pulledBy x.key)
-          ++ builtins.filter (u: elem x.key allUnits.${u}.before) applianceUnits
-        else
-          [ ]
-      ) (
-        builtins.genericClosure {
-          startSet = [ { key = t; } ];
-          operator =
-            i:
-            map (key: { inherit key; }) (
-              builtins.filter (u: isTarget u && elem u applianceTargets) (pulledBy i.key)
-            );
-        }
-      )
+      concatMap
+        (
+          x:
+          if isTarget x.key then
+            builtins.filter (u: elem u applianceUnits) (pulledBy x.key)
+            ++ builtins.filter (u: elem x.key allUnits.${u}.before) applianceUnits
+          else
+            [ ]
+        )
+        (
+          builtins.genericClosure {
+            startSet = [ { key = t; } ];
+            operator =
+              i:
+              map (key: { inherit key; }) (
+                builtins.filter (u: isTarget u && elem u applianceTargets) (pulledBy i.key)
+              );
+          }
+        )
     );
 
   # Users and groups without a static id get one here, deterministically:
@@ -380,8 +383,7 @@ let
       unknownUnitKeys = builtins.filter (
         k: !(elem k unitConfigKeys || hasPrefix "StartLimit" k || hasPrefix "X-" k)
       ) (attrNames unit.unitConfig);
-      empty =
-        what: v: optional (v != [ ]) (p "${what} = [ ${concatStringsSep " " v} ] is not supported");
+      empty = what: v: optional (v != [ ]) (p "${what} = [ ${concatStringsSep " " v} ] is not supported");
 
       # Start order among appliance services: After=, others' Before=, and
       # targets in between.
@@ -397,27 +399,36 @@ let
       );
 
       problems =
-        optional (unknownKeys != [ ]) (p "unsupported serviceConfig keys: ${concatStringsSep ", " unknownKeys}")
+        optional (unknownKeys != [ ]) (
+          p "unsupported serviceConfig keys: ${concatStringsSep ", " unknownKeys}"
+        )
         ++ optional (unknownUnitKeys != [ ]) (
           p "unsupported unitConfig keys: ${concatStringsSep ", " unknownUnitKeys}"
         )
-        ++ optional (!(elem type [
-          "simple"
-          "exec"
-          "idle"
-          "notify"
-          "notify-reload"
-          "oneshot"
-          "forking"
-        ])) (p "Type=${type} is not supported")
+        ++ optional (
+          !(elem type [
+            "simple"
+            "exec"
+            "idle"
+            "notify"
+            "notify-reload"
+            "oneshot"
+            "forking"
+          ])
+        ) (p "Type=${type} is not supported")
         ++ optional (type == "forking" && (sc.Restart or "no") != "no") (
           p "Type=forking with Restart=${sc.Restart} is not supported"
         )
-        ++ optional (!(elem (sc.Restart or "no") [
-          "no"
-          "always"
-          "on-failure"
-        ])) (p "Restart=${sc.Restart} is not supported")
+        ++ optional (
+          !(elem (sc.Restart or "no") [
+            "no"
+            "always"
+            "on-failure"
+            "on-success"
+            "on-abnormal"
+            "on-abort"
+          ])
+        ) (p "Restart=${sc.Restart} is not supported")
         ++ optional (type == "oneshot" && (sc.Restart or "no") != "no") (
           p "Restart= on a oneshot service is not supported"
         )
@@ -469,13 +480,21 @@ let
     {
       inherit problems;
       assumptions =
-        optional (sandboxing != { }) (a "sandboxing" "behaves the same without its systemd sandboxing" sandboxing)
+        optional (sandboxing != { }) (
+          a "sandboxing" "behaves the same without its systemd sandboxing" sandboxing
+        )
         ++ optional (reload != { }) (a "reload" "is never reloaded" reload)
         ++ optional (stop != { }) (
-          a "stop" "is never stopped, start and stop timeouts are not enforced, and processes it leaves behind when it exits are not killed" stop
+          a "stop"
+            "is never stopped, start and stop timeouts are not enforced, and processes it leaves behind when it exits are not killed"
+            stop
         )
-        ++ optional (resources != { }) (a "resource-control" "runs without its cgroup resource controls" resources)
-        ++ optional (startLimit != { }) (a "start-limit" "is restarted without a start rate limit" startLimit)
+        ++ optional (resources != { }) (
+          a "resource-control" "runs without its cgroup resource controls" resources
+        )
+        ++ optional (startLimit != { }) (
+          a "start-limit" "is restarted without a start rate limit" startLimit
+        )
         ++ optional dynamic (
           a "dynamic-user"
             "runs as uid ${toString dynamicIds.${name}}, fixed at build time, and behaves the same without the sandboxing DynamicUser= implies"
@@ -515,8 +534,7 @@ let
         explicitUser = sc ? User;
         environment = filterAttrs (k: v: !(elem k profileEnv) && v != null) unit.environment;
         serviceConfig =
-          filterAttrs (k: _: isCarriedKey k) sc
-          // lib.optionalAttrs dynamic { NoNewPrivileges = true; };
+          filterAttrs (k: _: isCarriedKey k) sc // lib.optionalAttrs dynamic { NoNewPrivileges = true; };
       };
     };
 
@@ -637,16 +655,15 @@ else
     services = map (s: s.carried) services;
     roots = cfg.services;
     # Paths every NixOS program may assume, as symlinks into the store.
-    links =
-      {
-        "/bin/sh" = "${config.environment.binsh}";
-      }
-      // lib.optionalAttrs (config.environment.usrbinenv != null) {
-        "/usr/bin/env" = "${config.environment.usrbinenv}";
-      }
-      // lib.listToAttrs (
-        map (n: lib.nameValuePair "/etc/${n}" "${config.environment.etc.${n}.source}") cfg.etc
-      );
+    links = {
+      "/bin/sh" = "${config.environment.binsh}";
+    }
+    // lib.optionalAttrs (config.environment.usrbinenv != null) {
+      "/usr/bin/env" = "${config.environment.usrbinenv}";
+    }
+    // lib.listToAttrs (
+      map (n: lib.nameValuePair "/etc/${n}" "${config.environment.etc.${n}.source}") cfg.etc
+    );
     targets = applianceTargets;
     # Ids NixOS would assign at activation time, assigned here instead.
     allocatedIds =

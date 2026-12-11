@@ -65,7 +65,7 @@
   # Source only. Nothing in the image may be a prebuilt binary, so the package
   # set refuses packages that are not built from source. The exception is
   # compilers that bootstrap themselves from an earlier binary of their own:
-  # those are build tools and never part of an image.
+  # those are build tools, and the generator refuses to put one in an image.
   config.nixpkgs.config = {
     allowNonSource = false;
     allowNonSourcePredicate =
@@ -75,6 +75,7 @@
         "cargo-bootstrap"
         "rustc-bootstrap"
         "rustc-bootstrap-wrapper"
+        "ghc-binary"
       ];
   };
 

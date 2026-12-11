@@ -65,6 +65,7 @@ rec {
       cp -r ${../kernel/nixamura} kernel/nixamura
       chmod -R u+w kernel/nixamura
       cp ${residual}/closure.c kernel/nixamura/closure.c
+      python3 ${../gen/mkcpio.py} ${residual}/initramfs.list nixamura.cpio
     '';
 
     # Target code is compiled by the unwrapped clang: the kernel is

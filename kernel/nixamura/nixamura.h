@@ -485,6 +485,11 @@ static inline bool nxm_signaled(int status, int sig)
 	return (status & 0x7f) == sig;
 }
 
+static inline bool nxm_killed(int status)
+{
+	return (status & 0x7f) != 0;
+}
+
 /* Killed by a signal systemd counts as a clean stop. */
 static inline bool nxm_clean_signal(int status)
 {

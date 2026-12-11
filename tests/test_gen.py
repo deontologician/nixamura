@@ -66,7 +66,7 @@ assert gen.Service(service()).restart_ms == gen.DEFAULT_RESTART_MS
 assert refuses(gen.Service, service(DynamicUser=True))
 assert refuses(gen.Service, service(Type="dbus"))
 assert gen.Service(service(Type="forking")).waited
-assert refuses(gen.Service, service(Restart="on-abort"))
+assert refuses(gen.Service, service(Restart="on-watchdog"))
 lim = gen.Service(service(Restart="on-failure", LimitNOFILE=4096, SuccessExitStatus="2 SIGUSR1",
                           WorkingDirectory="/srv"))
 assert lim.restart == "on-failure" and lim.cwd == "/srv"
