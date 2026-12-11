@@ -28,7 +28,7 @@
 //! A call whose number cannot be resolved makes the result "open": the
 //! caller must keep every system call.
 
-use crate::callsites::{self, Output, Target, Tpl};
+use crate::callsites::{self, Output, Table, Target, Tpl};
 use crate::elf::{self, Elf};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -168,7 +168,7 @@ fn link(objs: &mut [Obj]) {
 
 // --------------------------------------------------------------- extraction
 
-fn run_all(objs: &[Obj], todo: &[usize], arity: &[i32], imports: &[Vec<(Arc<str>, Tpl)>], jobs: usize) -> Vec<Output> {
+fn run_all(objs: &[Obj], todo: &[usize], table: &Table, imports: &[Vec<(Arc<str>, Tpl)>], jobs: usize) -> Vec<Output> {
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Output>>> = Mutex::new((0..todo.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
@@ -182,7 +182,7 @@ fn run_all(objs: &[Obj], todo: &[usize], arity: &[i32], imports: &[Vec<(Arc<str>
                 let out = std::fs::read(&o.path)
                     .ok()
                     .and_then(Elf::parse)
-                    .map(|e| callsites::extract(&o.path, &e, arity, &imports[k]))
+                    .map(|e| callsites::extract(&o.path, &e, &table.arity, &table.path_args, &imports[k]))
                     .unwrap_or_default();
                 results.lock().unwrap()[k] = Some(out);
             });
@@ -203,13 +203,13 @@ fn adopt(o: &mut Obj, out: Output) {
     o.out = out;
 }
 
-fn extract_all(objs: &mut [Obj], arity: &[i32], jobs: usize) -> Result<(), String> {
+fn extract_all(objs: &mut [Obj], table: &Table, jobs: usize) -> Result<(), String> {
     // First pass without knowing what each object imports: give it nothing,
     // learn its imports and its own summaries. Objects whose imports turn
     // out to have summaries are run again with them, until nothing changes.
     let all: Vec<usize> = (0..objs.len()).collect();
     let none: Vec<Vec<(Arc<str>, Tpl)>> = vec![Vec::new(); objs.len()];
-    for (i, out) in run_all(objs, &all, arity, &none, jobs).into_iter().enumerate() {
+    for (i, out) in run_all(objs, &all, table, &none, jobs).into_iter().enumerate() {
         adopt(&mut objs[i], out);
     }
     for pass in 0..12 {
@@ -246,7 +246,7 @@ fn extract_all(objs: &mut [Obj], arity: &[i32], jobs: usize) -> Result<(), Strin
             return Ok(());
         }
         eprintln!("analyze: pass {}: {} objects import wrappers", pass + 2, todo.len());
-        let outs = run_all(objs, &todo, arity, &imports, jobs);
+        let outs = run_all(objs, &todo, table, &imports, jobs);
         for ((i, out), sig) in todo.into_iter().zip(outs).zip(sigs) {
             adopt(&mut objs[i], out);
             objs[i].imports_sig = sig;
@@ -565,6 +565,7 @@ fn hex(v: u64) -> String {
 struct Call {
     nr: i64,
     args: [Option<i64>; 6],
+    paths: [Option<Arc<str>>; 6],
     via: Vec<Value>,
 }
 
@@ -576,7 +577,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         opt.insert(a.as_str(), v.as_str());
     }
     let need = |k: &str| opt.get(k).copied().ok_or_else(|| format!("missing {k}"));
-    let (arity, table) = callsites::read_arity(need("--syscalls")?)?;
+    let full_table = callsites::read_table(need("--syscalls")?)?;
+    let table = &full_table.rows;
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
     let store_paths: Vec<String> =
         read(need("--store-paths")?)?.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
@@ -589,7 +591,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
 
     let mut objs = find_elfs(&store_paths);
     link(&mut objs);
-    extract_all(&mut objs, &arity, jobs)?;
+    extract_all(&mut objs, &full_table, jobs)?;
     let (allowed, why) = narrow(&objs, &store_paths, &facts);
     let r = reach(&objs, &allowed);
 
@@ -638,12 +640,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 let calls = sites.entry((rec.origin.to_string(), rec.site)).or_default();
                 let via = json!({
                     "object": o.path, "at": hex(rec.via), "len": rec.via_len, "kind": rec.via_kind,
-                    "callee": rec.callee.as_deref().unwrap_or("-"), "nr_imm": hex(rec.nr_imm), "depth": rec.depth,
+                    "callee": rec.callee.as_deref().unwrap_or("-"), "target": hex(rec.via_target), "nr_imm": hex(rec.nr_imm), "depth": rec.depth,
                 });
-                let k = match calls.iter().position(|c| c.nr == n && c.args == rec.args) {
+                let k = match calls.iter().position(|c| c.nr == n && c.args == rec.args && c.paths == rec.paths) {
                     Some(k) => k,
                     None => {
-                        calls.push(Call { nr: n, args: rec.args, via: Vec::new() });
+                        calls.push(Call { nr: n, args: rec.args, paths: rec.paths.clone(), via: Vec::new() });
                         calls.len() - 1
                     }
                 };
@@ -658,19 +660,20 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let mut local: Map<String, Value> = Map::new();
     for (origin, site) in sites.keys() {
         let Some(j) = by_path.get(origin.as_str()) else { continue };
-        let mut views: Vec<(Option<i64>, [Option<i64>; 6], u64)> = Vec::new();
+        let mut views: Vec<(Option<i64>, [Option<i64>; 6], [Option<Arc<str>>; 6], u64)> = Vec::new();
         for rec in &objs[*j].out.records {
             if rec.via == 0 && rec.site == *site && *rec.origin == **origin {
-                let v = (rec.nr, rec.args, rec.nr_imm);
+                let v = (rec.nr, rec.args, rec.paths.clone(), rec.nr_imm);
                 if !views.contains(&v) {
                     views.push(v);
                 }
             }
         }
-        if let [(Some(nr), view_args, imm)] = views[..] {
-            if imm != 0 {
+        if let [(Some(nr), view_args, view_paths, imm)] = &views[..] {
+            if *imm != 0 {
+                let view_paths: Vec<Option<&str>> = view_paths.iter().map(|p| p.as_deref()).collect();
                 local.entry(origin.clone()).or_insert_with(|| json!({}))[hex(*site)] =
-                    json!({"nr": nr, "args": view_args, "nr_imm": hex(imm)});
+                    json!({"nr": nr, "args": view_args, "paths": view_paths, "nr_imm": hex(*imm)});
             }
         }
     }
@@ -742,10 +745,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let site_list: Vec<Value> = sites
         .iter_mut()
         .map(|((object, site), calls)| {
-            calls.sort_by(|a, b| (a.nr, format!("{:?}", a.args)).cmp(&(b.nr, format!("{:?}", b.args))));
+            calls.sort_by_key(|c| (c.nr, format!("{:?}{:?}", c.args, c.paths)));
             let calls: Vec<Value> = calls
                 .iter()
-                .map(|c| json!({"nr": c.nr, "name": name_of(c.nr), "args": c.args, "via": c.via}))
+                .map(|c| json!({"nr": c.nr, "name": name_of(c.nr), "args": c.args, "paths": c.paths.iter().map(|p| p.as_deref()).collect::<Vec<_>>(), "via": c.via}))
                 .collect();
             json!({"object": object, "site": hex(*site), "calls": calls})
         })

@@ -6,6 +6,7 @@ pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
 pub const PT_NOTE: u32 = 4;
 pub const PF_X: u32 = 1;
+pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 
 pub const SHT_PROGBITS: u32 = 1;

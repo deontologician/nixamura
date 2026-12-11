@@ -41,6 +41,10 @@ pub enum Kind {
     Slot,
     /// The address `v` bytes above the entry stack pointer.
     StackAddr,
+    /// The address `v` in this object's own image (position-relative).
+    Image,
+    /// A pointer to the text `strings[v]`, which another object supplied.
+    Str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,6 +99,10 @@ impl Val {
     pub fn as_const(&self) -> Option<i64> {
         (self.k == Kind::Const).then_some(self.v)
     }
+    /// Known at build time, though not as a number: a pointer into an image.
+    fn is_pointer(&self) -> bool {
+        matches!(self.k, Kind::Image | Kind::Str)
+    }
 }
 
 const NSLOT: usize = 48;
@@ -119,10 +127,6 @@ const R8: usize = 8;
 const R9: usize = 9;
 const R10: usize = 10;
 const R11: usize = 11;
-
-pub const REG_NAMES: [&str; 16] = [
-    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
-];
 
 impl St {
     fn entry() -> St {
@@ -191,8 +195,14 @@ pub struct Tpl {
     pub via_kind: u8,
     /// Imported function called at `via`, if any.
     pub callee: Option<Arc<str>>,
+    /// Function of this object that `via` calls directly (0: none, or it
+    /// goes through the GOT and could be bound elsewhere).
+    pub via_target: u64,
     /// How many calls lie between `via` and the site.
     pub depth: u8,
+    /// The texts that `Kind::Str` values in this summary point to. Only set
+    /// on summaries handed from one object to another.
+    pub strings: Vec<Arc<str>>,
     round: i16,
 }
 
@@ -200,7 +210,7 @@ impl Tpl {
     /// Everything that matters to an importer, as text: two summaries with
     /// the same text instantiate the same way.
     pub fn signature(&self) -> String {
-        format!("{} {:x} {:?} {:?} {}", self.origin, self.site, self.nr, self.a, self.depth)
+        format!("{} {:x} {:?} {:?} {} {:?}", self.origin, self.site, self.nr, self.a, self.depth, self.strings)
     }
 }
 
@@ -239,10 +249,14 @@ pub struct Record {
     pub site: u64,
     pub nr: Option<i64>,
     pub args: [Option<i64>; 6],
+    /// For an argument that is a path: the text, when the pointer is to a
+    /// constant in a read-only part of an image.
+    pub paths: [Option<Arc<str>>; 6],
     pub via: u64,
     pub via_len: u8,
     pub via_kind: u8,
     pub callee: Option<Arc<str>>,
+    pub via_target: u64,
     /// Address of the immediate that loads the number, when it can be patched.
     pub nr_imm: u64,
     pub depth: u8,
@@ -318,6 +332,8 @@ pub struct Object<'a> {
     taken_imports: Vec<Arc<str>>,
     regions: Vec<Region>,
     imports: HashMap<Arc<str>, Vec<Tpl>>,
+    strings: Vec<Arc<str>>,
+    path_args: &'a [u8],
     import_callers: HashMap<Arc<str>, Vec<u32>>,
     arity: &'a [i32],
     names: HashMap<String, Arc<str>>,
@@ -344,6 +360,36 @@ impl<'a> Object<'a> {
         let a: Arc<str> = Arc::from(s);
         self.names.insert(s.to_string(), a.clone());
         a
+    }
+
+    fn string_id(&mut self, text: Arc<str>) -> i64 {
+        match self.strings.iter().position(|s| *s == text) {
+            Some(i) => i as i64,
+            None => {
+                self.strings.push(text);
+                self.strings.len() as i64 - 1
+            }
+        }
+    }
+
+    /// The path a pointer value names, if it points at constant text.
+    fn path_of(&self, v: &Val) -> Option<Arc<str>> {
+        let addr = match v.k {
+            Kind::Str => return self.strings.get(v.v as usize).cloned(),
+            Kind::Image => v.v as u64,
+            // A fixed-address object's pointers are plain numbers.
+            Kind::Const if !self.elf.is_pie() => v.v as u64,
+            _ => return None,
+        };
+        let seg = self.elf.phdrs.iter().find(|p| {
+            p.kind == elf::PT_LOAD && p.flags & elf::PF_W == 0 && addr >= p.vaddr && addr < p.vaddr + p.filesz
+        })?;
+        let start = (seg.offset + (addr - seg.vaddr)) as usize;
+        let end = ((seg.offset + seg.filesz) as usize).min(start + 4096).min(self.elf.data.len());
+        let bytes = self.elf.data.get(start..end)?;
+        let len = bytes.iter().position(|b| *b == 0)?;
+        let text = std::str::from_utf8(&bytes[..len]).ok()?;
+        (!text.is_empty() && text.chars().all(|c| c == ' ' || c.is_ascii_graphic())).then(|| Arc::from(text))
     }
 
     fn text_of(&self, a: u64) -> Option<usize> {
@@ -405,7 +451,7 @@ impl<'a> Object<'a> {
         }
     }
 
-    pub fn load(path: &str, elf: &'a Elf, arity: &'a [i32]) -> Object<'a> {
+    pub fn load(path: &str, elf: &'a Elf, arity: &'a [i32], path_args: &'a [u8]) -> Object<'a> {
         let mut o = Object {
             path: Arc::from(path),
             elf,
@@ -417,6 +463,8 @@ impl<'a> Object<'a> {
             taken_imports: Vec::new(),
             regions: Vec::new(),
             imports: HashMap::new(),
+            strings: Vec::new(),
+            path_args,
             import_callers: HashMap::new(),
             arity,
             names: HashMap::new(),
@@ -521,6 +569,14 @@ impl<'a> Object<'a> {
             let name = self.intern(name);
             let mut t = tpl.clone();
             t.round = 0;
+            // The summary's texts join this object's table.
+            for v in std::iter::once(&mut t.nr).chain(t.a.iter_mut()) {
+                if v.k == Kind::Str {
+                    let text = t.strings[v.v as usize].clone();
+                    v.v = self.string_id(text);
+                }
+            }
+            t.strings.clear();
             self.imports.entry(name).or_default().push(t);
         }
     }
@@ -658,6 +714,7 @@ impl<'a> Object<'a> {
             }
             t.site = 0;
             t.via = 0;
+            t.via_target = 0;
             t.callee = None;
             t.a = [UNK; 6];
         }
@@ -752,6 +809,10 @@ impl<'a> Object<'a> {
                     t.via_len = len;
                     t.via_kind = kind;
                     t.callee = name.clone();
+                    t.via_target = match (&slot, callee) {
+                        (None, Some(c)) if kind == K_CALL || kind == K_JMP => self.regions[c].addr,
+                        _ => 0,
+                    };
                     t.depth += 1;
                     t.round = self.cur_round;
                     self.tpl_add(r, t);
@@ -938,7 +999,9 @@ impl<'a> Object<'a> {
                         via_len: 0,
                         via_kind: K_SYSCALL,
                         callee: None,
+                        via_target: 0,
                         depth: 0,
+                        strings: Vec::new(),
                         round: 0,
                     };
                     self.mark(ip, F_SEEN);
@@ -1127,6 +1190,7 @@ impl<'a> Object<'a> {
                     let mut v = UNK;
                     if i.is_ip_rel_memory_operand() {
                         self.mark(i.ip_rel_memory_address(), F_TAKEN);
+                        v = Val { k: Kind::Image, v: i.ip_rel_memory_address() as i64, ..UNK };
                     } else if let Some((idx, 8)) = gpr(i.memory_base()) {
                         if s.r[idx].k == Kind::StackAddr && i.memory_index() == Register::None {
                             v = s.r[idx];
@@ -1325,10 +1389,12 @@ impl<'a> Object<'a> {
                             site: t.lo + i as u64,
                             nr: None,
                             args: [None; 6],
+                            paths: Default::default(),
                             via: 0,
                             via_len: 0,
                             via_kind: K_SYSCALL,
                             callee: None,
+                            via_target: 0,
                             nr_imm: 0,
                             depth: 0,
                         });
@@ -1342,7 +1408,27 @@ impl<'a> Object<'a> {
             out.exports.push((name.clone(), *addr));
             for t in &self.regions[r].tpl {
                 if self.tpl_open(t) {
-                    out.summaries.push((name.clone(), t.clone()));
+                    // Pointers into this object mean nothing to an importer:
+                    // hand over the text they point at, or nothing.
+                    let mut t = t.clone();
+                    for k in 0..7 {
+                        let v = if k == 6 { t.nr } else { t.a[k] };
+                        if v.is_pointer() {
+                            let new = match self.path_of(&v) {
+                                Some(text) => {
+                                    t.strings.push(text);
+                                    Val { k: Kind::Str, v: t.strings.len() as i64 - 1, ..UNK }
+                                }
+                                None => UNK,
+                            };
+                            if k == 6 {
+                                t.nr = new
+                            } else {
+                                t.a[k] = new
+                            }
+                        }
+                    }
+                    out.summaries.push((name.clone(), t));
                 }
             }
         }
@@ -1376,12 +1462,21 @@ impl<'a> Object<'a> {
             for t in &r.tpl {
                 let n = self.nargs_of(&t.nr);
                 let mut args = [None; 6];
+                let mut paths: [Option<Arc<str>>; 6] = Default::default();
+                let nr = t.nr.as_const();
+                let mask = nr.and_then(|n| self.path_args.get(n as usize).copied()).unwrap_or(0);
                 for (k, a) in t.a.iter().enumerate() {
                     if k < n {
                         args[k] = a.as_const();
+                        if mask & (1 << k) != 0 {
+                            paths[k] = self.path_of(a);
+                            if paths[k].is_some() {
+                                // The pointer's value is the loader's business.
+                                args[k] = None;
+                            }
+                        }
                     }
                 }
-                let nr = t.nr.as_const();
                 if nr.is_none() && *t.origin == *self.path {
                     if let Some(sym) = self.sym_at(t.site) {
                         out.symbols.insert(t.site, sym);
@@ -1394,10 +1489,12 @@ impl<'a> Object<'a> {
                     site: t.site,
                     nr,
                     args,
+                    paths,
                     via: t.via,
                     via_len: t.via_len,
                     via_kind: t.via_kind,
                     callee: t.callee.clone(),
+                    via_target: t.via_target,
                     nr_imm: if nr.is_some() { t.nr.def } else { 0 },
                     depth: t.depth,
                 });
@@ -1409,8 +1506,8 @@ impl<'a> Object<'a> {
 
 /// Analyse one object. `imports`: summaries of functions other objects
 /// export, by name; only the ones this object calls matter.
-pub fn extract(path: &str, elf: &Elf, arity: &[i32], imports: &[(Arc<str>, Tpl)]) -> Output {
-    let mut o = Object::load(path, elf, arity);
+pub fn extract(path: &str, elf: &Elf, arity: &[i32], path_args: &[u8], imports: &[(Arc<str>, Tpl)]) -> Output {
+    let mut o = Object::load(path, elf, arity, path_args);
     o.set_imports(imports);
     o.run()
 }
@@ -1422,19 +1519,31 @@ pub enum Step {
     /// Overwrite the 32-bit immediate at `vaddr`: the instruction that loads
     /// a system call number now loads a specialized one.
     Imm { vaddr: u64, value: u32 },
-    /// Copy the function `symbol` into a new segment and apply the
-    /// immediates to the copy: a wrapper monomorphized for one kind of call.
-    Clone { id: usize, symbol: String, imms: Vec<(u64, u32)> },
+    /// Copy a function into a new segment and apply the immediates to the
+    /// copy: a wrapper monomorphized for one kind of call.
+    Clone { id: usize, what: Callee, imms: Vec<(u64, u32)> },
+    /// The direct call at `vaddr` goes to a function of this object. Make
+    /// it go to copy `id` of that function.
+    Retarget { id: usize, vaddr: u64, len: u8, kind: u8 },
     /// The call at `vaddr` goes to the imported function `symbol`. Make it go
     /// to the copy of that function `distance` bytes after it instead,
     /// through a stub that reads the function's address from this object's GOT.
     Redirect { id: usize, vaddr: u64, len: u8, kind: u8, symbol: String, distance: i64 },
 }
 
+/// Which function to copy.
+pub enum Callee {
+    /// An exported function, by name: what importers' GOT slots resolve to.
+    Symbol(String),
+    /// The function of this object that starts at this address.
+    Local(u64),
+}
+
 pub enum Done {
     Patched,
     /// A copy was made, this many bytes after the original.
     Cloned(usize, i64),
+    #[allow(dead_code)]
     Redirected(usize),
     Skipped(String),
 }
@@ -1444,8 +1553,11 @@ pub enum Done {
 /// only ever moved: position-relative operands are adjusted for the distance
 /// moved, nothing else changes.
 pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
-    let arity: [i32; 0] = [];
-    let obj = Object::load(path, elf, &arity);
+    let mut obj = Object::load(path, elf, &[], &[]);
+    if plan.iter().any(|s| matches!(s, Step::Clone { what: Callee::Local(_), .. })) {
+        obj.sweep(); // function boundaries, for copies made by address
+    }
+    let mut copies: HashMap<usize, u64> = HashMap::new();
     let mut src = elf.data.clone(); // what copies are made from: imm patches included
     let mut buf = elf.data.clone();
     let mut seg: Vec<u8> = Vec::new();
@@ -1509,12 +1621,23 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
                 }
                 None => done.push(Done::Skipped("immediate not in the file".into())),
             },
-            Step::Clone { id, symbol, imms } => {
+            Step::Clone { id, what, imms } => {
                 let result = (|| -> Result<i64, String> {
                     if note.is_none() {
                         return Err("no spare program header".into());
                     }
-                    let (addr, size) = find_dynsym(symbol)?;
+                    let local;
+                    let (symbol, (addr, size)) = match what {
+                        Callee::Symbol(name) => (name.as_str(), find_dynsym(name)?),
+                        Callee::Local(addr) => {
+                            // From its entry to the next function's.
+                            let r = obj.region_at(*addr).ok_or("not a function entry")?;
+                            let t = &obj.texts[obj.text_of(*addr).ok_or("not code")?];
+                            let end = obj.regions.get(r + 1).map(|n| n.addr).filter(|a| *a <= t.hi).unwrap_or(t.hi);
+                            local = format!("the function at {addr:#x}");
+                            (local.as_str(), (*addr, end - addr))
+                        }
+                    };
                     let t = obj.text_of(addr).map(|i| &obj.texts[i]).filter(|t| addr + size <= t.hi);
                     let t = t.ok_or_else(|| format!("{symbol}: not in a code section"))?;
                     let start = t.offset + (addr - t.lo) as usize;
@@ -1568,12 +1691,25 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
                     }
                     let at = reserve(&mut seg, copy.len());
                     seg[at..at + copy.len()].copy_from_slice(&copy);
+                    copies.insert(*id, seg_va + at as u64);
                     Ok(delta)
                 })();
                 done.push(match result {
                     Ok(delta) => Done::Cloned(*id, delta),
                     Err(why) => Done::Skipped(why),
                 });
+            }
+            Step::Retarget { id, vaddr, len, kind } => {
+                let site = elf.offset_of(*vaddr, *len as u64);
+                let opcode = if *kind == K_CALL { 0xe8 } else { 0xe9 };
+                match (copies.get(id), site) {
+                    (None, _) => done.push(Done::Skipped("the function could not be copied".into())),
+                    (Some(copy), Some(site)) if *len == 5 && buf[site] == opcode => {
+                        put32(&mut buf[site + 1..], copy.wrapping_sub(vaddr + 5) as u32);
+                        done.push(Done::Redirected(*id));
+                    }
+                    _ => done.push(Done::Skipped("unexpected call encoding".into())),
+                }
             }
             Step::Redirect { id, vaddr, len, kind, symbol, distance } => {
                 let slot = obj.slots.iter().find(|s| s.name.as_deref() == Some(symbol.as_str()));
@@ -1643,6 +1779,40 @@ pub fn rewrite(path: &str, elf: &Elf, plan: &[Step]) -> (Vec<u8>, Vec<Done>) {
 
 // --------------------------------------------------------------------- CLI
 
+/// Which arguments of a system call are paths, as a bit mask.
+fn path_mask(name: &str) -> u8 {
+    match name {
+        "open" | "creat" | "stat" | "lstat" | "access" | "readlink" | "execve" | "chdir" | "unlink" | "rmdir"
+        | "mkdir" | "chmod" | "chown" | "lchown" | "truncate" | "statfs" | "chroot" | "mknod" | "utime"
+        | "utimes" | "swapon" | "acct" | "uselib" => 1,
+        "openat" | "openat2" | "newfstatat" | "statx" | "faccessat" | "faccessat2" | "readlinkat" | "execveat"
+        | "unlinkat" | "mkdirat" | "fchmodat" | "fchmodat2" | "fchownat" | "utimensat" | "mknodat"
+        | "inotify_add_watch" | "name_to_handle_at" | "futimesat" => 2,
+        "rename" | "link" | "symlink" | "mount" | "pivot_root" => 3,
+        "renameat" | "renameat2" | "linkat" => 0b1010,
+        "symlinkat" => 0b101,
+        _ => 0,
+    }
+}
+
+pub struct Table {
+    pub arity: Vec<i32>,
+    pub path_args: Vec<u8>,
+    /// number, argument count, name, entry point
+    pub rows: Vec<(i64, usize, String, String)>,
+}
+
+pub fn read_table(path: &str) -> Result<Table, String> {
+    let (arity, rows) = read_arity(path)?;
+    let mut path_args = vec![0u8; arity.len()];
+    for (nr, _, name, _) in &rows {
+        if (0..path_args.len() as i64).contains(nr) {
+            path_args[*nr as usize] = path_mask(name);
+        }
+    }
+    Ok(Table { arity, path_args, rows })
+}
+
 pub fn read_arity(path: &str) -> Result<(Vec<i32>, Vec<(i64, usize, String, String)>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut arity = vec![-1; 1024];
@@ -1671,10 +1841,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let [path, table] = args else {
         return Err("usage: nixamura callsites <elf> <syscalls.tsv>".into());
     };
-    let (arity, _) = read_arity(table)?;
+    let table = read_table(table)?;
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let elf = Elf::parse(data).ok_or_else(|| format!("{path}: not an x86-64 ELF executable or shared object"))?;
-    let out = extract(path, &elf, &arity, &[]);
+    let out = extract(path, &elf, &table.arity, &table.path_args, &[]);
     println!(
         "# go={} syscall instructions={} functions={} exports={} summaries={}",
         out.is_go,
@@ -1687,7 +1857,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     for r in &out.records {
         let args: Vec<String> = r.args.iter().map(|a| show(*a)).collect();
         println!(
-            "I\t{:#x}\t{}\t{}\t{:#x}\t{}\t{}\t{:#x}\t{}\t{}\t{}\t{:#x}\t{}",
+            "I\t{:#x}\t{}\t{}\t{:#x}\t{}\t{}\t{:#x}\t{}\t{}\t{}\t{:#x}\t{}\t{}",
             r.region,
             r.open as u8,
             r.origin,
@@ -1699,7 +1869,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
             r.via_kind,
             r.callee.as_deref().unwrap_or("-"),
             r.nr_imm,
-            r.depth
+            r.depth,
+            r.paths.iter().flatten().map(|p| &**p).collect::<Vec<_>>().join(" ")
         );
     }
     for (from, to) in &out.edges {

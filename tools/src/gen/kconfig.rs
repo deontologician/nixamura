@@ -58,10 +58,6 @@ const SYSCALL_GATES: [(&str, &str); 28] = [
     ("X86_IOPL_IOPERM", "iopl ioperm"),
 ];
 
-// Above this much file data the embedded root filesystem is compressed, so
-// the kernel image stays inside the 512 MiB the x86-64 kernel mapping allows.
-const INITRAMFS_COMPRESS_ABOVE: u64 = 200 * 1024 * 1024;
-
 /// One Kconfig setting and the fact that requires it.
 pub struct ConfigOption {
     pub option: String,
@@ -80,7 +76,6 @@ pub fn kernel_config(
     facts: &Json,
     services: &[Service],
     syscalls: Option<&Json>,
-    closure_bytes: u64,
 ) -> Result<Vec<ConfigOption>, String> {
     let net = facts.at("network")?;
     let iface = net.at("interface")?;
@@ -132,17 +127,15 @@ pub fn kernel_config(
     need("HIGH_RES_TIMERS", "y", platform);
 
     need("BLK_DEV_INITRD", "y", "the closure is linked into the image");
-    need("INITRAMFS_SOURCE", "\"nixamura.cpio\"", "the closure's files, packed from initramfs.list");
-    if closure_bytes > INITRAMFS_COMPRESS_ABOVE {
-        let why = format!(
-            "the closure's files are {} MiB: compressed to fit the kernel mapping",
-            closure_bytes >> 20
-        );
-        need("RD_ZSTD", "y", &why);
-        need("INITRAMFS_COMPRESSION_ZSTD", "y", &why);
-    } else {
-        need("INITRAMFS_COMPRESSION_NONE", "y", "the image is compressed once, as a whole");
-    }
+    // The image build compresses the archive itself and hands kbuild the
+    // result, which kbuild then embeds as it is.
+    need(
+        "INITRAMFS_SOURCE",
+        "\"nixamura.cpio.zst\"",
+        "the closure's files, packed from initramfs.list and compressed",
+    );
+    need("RD_ZSTD", "y", "the embedded root filesystem is zstd-compressed");
+    need("INITRAMFS_COMPRESSION_NONE", "y", "the archive arrives compressed; it is not compressed twice");
     need(
         "SECTION_MISMATCH_WARN_ONLY",
         "y",

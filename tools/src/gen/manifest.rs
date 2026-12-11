@@ -201,7 +201,31 @@ pub fn emit_manifest(
             }
         }
     }
+    fixed(
+        "store/sealed",
+        "Nothing under /nix/store is created, removed, renamed or written after boot.",
+        "the closure is the image's whole store",
+        "enforced: PID 1 marks every inode under /nix immutable before the first unit starts \
+         (kernel/nixamura/seal.c)",
+    );
     if let Some(special) = special {
+        let fixed_paths = special.get("fixed_paths").map(len).unwrap_or(0);
+        if fixed_paths > 0 {
+            fixed(
+                "specialized-calls/fixed-paths",
+                &format!(
+                    "{fixed_paths} constant store paths that programs open read-only are resolved at \
+                     build time: the open skips the path walk, or fails at once for a path that does \
+                     not exist. {} bytes of those files are carried in the kernel and read from there. \
+                     Every directory on such a path is searchable and the file readable by everyone.",
+                    special.get("fixed_bytes_in_kernel").map(py::to_str).unwrap_or_else(|| "0".into()),
+                ),
+                "level-1 planner (tools/src/specialize.rs); store/sealed",
+                "each open compares the path text, the caller's root and mount namespace, and the \
+                 mount generation; the first use resolves the path the ordinary way and compares the \
+                 file's bytes (kernel/nixamura/fixed.c). Any mismatch takes the ordinary path",
+            );
+        }
         let n = |key: &str| special.get(key).map(py::to_str).unwrap_or_else(|| "0".into());
         fixed(
             "specialized-calls/arguments",

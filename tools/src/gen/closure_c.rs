@@ -29,6 +29,7 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, " * is left is the sequence of kernel calls that starts the services.");
     w!(out, " */");
     w!(out, "#include \"nixamura.h\"");
+    w!(out, "#include \"fixed.h\"");
     w!(out, "");
 
     for svc in services {
@@ -71,6 +72,7 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, "int nixamura_main(void)");
     w!(out, "{{");
     w!(out, "\tnxm_init_task = current;");
+    w!(out, "\tnxm_seal();");
     w!(out, "\tpr_info(\"nixamura: starting {} units\\n\");", services.len());
     for svc in &notify {
         w!(out, "\tnxm_notify_open(&{}_unit, {});", svc.ident, c_string(&svc.notify_path));

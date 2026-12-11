@@ -21,7 +21,7 @@ specialized handler; otherwise fall through to the ordinary path.
  #include <asm/syscall.h>
  
  #define __SYSCALL(nr, sym) extern long __x64_##sym(const struct pt_regs *);
-@@ -86,12 +87,26 @@
+@@ -86,12 +87,30 @@
  /* Returns true to return using SYSRET, or false to use IRET */
  __visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
  {
@@ -43,6 +43,10 @@ specialized handler; otherwise fall through to the ordinary path.
  	instrumentation_begin();
  
 -	if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
++	/* nixamura: the snapshot boot records what each call site operates on. */
++	if (nxm_tracing())
++		nxm_trace(regs, nr, special);
++
 +	if (special >= 0 && nr == nxm_sc_generic[special]) {
 +		regs->ax = nxm_sc_call(regs, special);
 +	} else if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
@@ -51,11 +55,12 @@ specialized handler; otherwise fall through to the ordinary path.
  	}
 --- /dev/null
 +++ b/include/linux/nixamura.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,41 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_NIXAMURA_H
 +#define _LINUX_NIXAMURA_H
 +
++#include <linux/jump_label.h>
 +#include <linux/types.h>
 +
 +struct pt_regs;
@@ -74,6 +79,11 @@ specialized handler; otherwise fall through to the ordinary path.
 +extern const unsigned short nxm_sc_generic[];
 +long nxm_sc_call(const struct pt_regs *regs, unsigned int which);
 +
++/* Off except in a snapshot boot (nixamura.snapshot= on the command line). */
++DECLARE_STATIC_KEY_FALSE(nxm_trace_key);
++void nxm_trace(const struct pt_regs *regs, int nr, int special);
++#define nxm_tracing() static_branch_unlikely(&nxm_trace_key)
++
 +static __always_inline bool nxm_sc_is_special(int nr)
 +{
 +	return (unsigned int)nr - NXM_SC_BASE < nxm_sc_count;
@@ -82,6 +92,8 @@ specialized handler; otherwise fall through to the ordinary path.
 +#define nxm_sc_generic ((const unsigned short *)0)
 +static __always_inline bool nxm_sc_is_special(int nr) { return false; }
 +static inline long nxm_sc_call(const struct pt_regs *regs, unsigned int which) { return -ENOSYS; }
++#define nxm_tracing() false
++static inline void nxm_trace(const struct pt_regs *regs, int nr, int special) { }
 +#endif
 +
 +#endif

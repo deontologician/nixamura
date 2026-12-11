@@ -37,6 +37,7 @@ let
   ];
   nixamura = appliance.config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
+  fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
 
@@ -112,6 +113,7 @@ in
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
   inherit smoke;
+  fixed-test = fixedTest;
   redis-test = redisTest;
   postgresql-test = postgresqlTest;
 
@@ -122,6 +124,11 @@ in
         "${nixamura.image}/bzImage ${./tests/expected-response.txt}";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
+    # A program that opens a path fixed at compile time: the sealed store,
+    # opens without a path walk, reads from bytes carried in the kernel.
+    fixed =
+      qemuTest "fixed" ./tests/fixed-test.sh
+        "${fixedTest.image}/bzImage ${fixedTest.image}/special.json";
     # A stock NixOS module, unmodified: notify readiness, privileged
     # ExecStartPre, resource limits, build-time uid allocation.
     redis = pkgs.runCommand "nixamura-redis-test" {

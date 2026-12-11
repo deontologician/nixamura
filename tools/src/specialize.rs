@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Level 1: one kernel entry per kind of call site, and programs that use it.
 //!
-//!   nixamura specialize --syscalls syscalls.json --table syscalls.tsv --out DIR
+//!   nixamura specialize --syscalls syscalls.json --table syscalls.tsv \
+//!       --store-paths paths.txt --out DIR
 //!
 //! Reads the call-site analysis and gives every distinct (system call,
 //! constant arguments) combination a specialized system call number. Writes:
@@ -29,7 +30,7 @@
 //! Sites whose number or arguments come from run-time input keep the
 //! ordinary call.
 
-use crate::callsites::{self, Done, Step};
+use crate::callsites::{self, Callee, Done, Step};
 use crate::elf::Elf;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,14 +40,103 @@ pub const BASE: usize = 1024;
 pub const LIMIT: usize = 4096;
 const REGS: [&str; 6] = ["di", "si", "dx", "r10", "r8", "r9"];
 
-type Key = (i64, [Option<i64>; 6]);
+/// A kind of call: the number, the arguments that are constant numbers, and
+/// for an open of a path fixed at build time, which argument and what path.
+type Key = (i64, [Option<i64>; 6], Option<(usize, String)>);
+
+// open(2) flags (x86-64) under which a fixed path may be answered here:
+// read-only, and nothing that changes what the open means.
+const O_ACCMODE: i64 = 3;
+const O_PLAIN: i64 = 0o2000000 /* O_CLOEXEC */ | 0o100000 /* O_LARGEFILE */ | 0o400 /* O_NOCTTY */ | 0o4000 /* O_NONBLOCK */;
+const ENOENT: i32 = 2;
+const ENOTDIR: i32 = 20;
+/// Files up to this size have their bytes carried in the kernel, up to
+/// CARRY_TOTAL for the image.
+const CARRY_FILE: u64 = 256 * 1024;
+const CARRY_TOTAL: u64 = 4 * 1024 * 1024;
+
+/// What a path in the sealed store resolves to.
+#[derive(Clone, PartialEq, Debug)]
+enum Fixed {
+    File(String),
+    Absent(i32),
+}
+
+/// Resolve `given` the way the image's kernel will, using only facts the
+/// seal makes permanent. None: not decidable at build time.
+fn resolve_fixed(given: &str, closure: &BTreeSet<String>) -> Option<Fixed> {
+    const STORE: &str = "/nix/store";
+    if !given.starts_with("/nix/store/") || given.ends_with('/') || given.len() >= 256 {
+        return None;
+    }
+    let mut todo: Vec<String> = given.split('/').rev().map(str::to_string).collect();
+    let mut cur = String::new();
+    let mut hops = 0;
+    while let Some(part) = todo.pop() {
+        match part.as_str() {
+            "" | "." => continue,
+            ".." => return None,
+            _ => {}
+        }
+        let next = format!("{cur}/{part}");
+        if cur.is_empty() || cur == "/nix" {
+            // Above the store: only the way down to it is fixed.
+            if next != "/nix" && next != STORE {
+                return None;
+            }
+            cur = next;
+            continue;
+        }
+        if cur == STORE && !closure.contains(&next) {
+            return Some(Fixed::Absent(ENOENT));
+        }
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Fixed::Absent(ENOENT)),
+            Err(_) => return None,
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            hops += 1;
+            if hops > 16 {
+                return None;
+            }
+            let target = std::fs::read_link(&next).ok()?.into_os_string().into_string().ok()?;
+            if target.starts_with('/') {
+                cur.clear();
+            }
+            todo.extend(target.split('/').rev().map(str::to_string));
+        } else if kind.is_dir() {
+            if meta.permissions().mode() & 0o001 == 0 {
+                return None;
+            }
+            cur = next;
+        } else if kind.is_file() {
+            if todo.iter().any(|p| !p.is_empty() && p != ".") {
+                return Some(Fixed::Absent(ENOTDIR));
+            }
+            return (meta.permissions().mode() & 0o004 != 0).then_some(Fixed::File(next));
+        } else {
+            return None;
+        }
+    }
+    None // a directory
+}
 
 #[derive(Default)]
 struct Plan {
     imm: BTreeMap<u64, u32>,
     /// identity -> (function, immediates to set in the copy)
-    clone: BTreeMap<String, (String, BTreeMap<u64, u32>)>,
+    clone: BTreeMap<String, (Wrapper, BTreeMap<u64, u32>)>,
     redirect: Vec<Redirect>,
+    /// direct calls to a function of the same object: (at, len, kind, identity)
+    retarget: Vec<(u64, u8, u8, String)>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Wrapper {
+    Symbol(String),
+    Local(u64),
 }
 
 struct Redirect {
@@ -62,6 +152,14 @@ fn parse_hex(v: &Value) -> u64 {
     v.as_str().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0)
 }
 
+fn paths_of(v: &Value) -> [Option<String>; 6] {
+    let mut out: [Option<String>; 6] = Default::default();
+    for (i, a) in v.as_array().into_iter().flatten().take(6).enumerate() {
+        out[i] = a.as_str().map(str::to_string);
+    }
+    out
+}
+
 fn args_of(v: &Value) -> [Option<i64>; 6] {
     let mut out = [None; 6];
     for (i, a) in v.as_array().into_iter().flatten().take(6).enumerate() {
@@ -72,21 +170,47 @@ fn args_of(v: &Value) -> [Option<i64>; 6] {
 
 struct Keys<'a> {
     table: &'a HashMap<i64, (usize, String, String)>,
+    closure: &'a BTreeSet<String>,
     numbers: HashMap<Key, usize>,
     order: Vec<Key>,
+    /// given path -> what it resolves to (None: not fixed)
+    fixed: HashMap<String, Option<Fixed>>,
+    unfixed_paths: BTreeSet<String>,
 }
 
 impl Keys<'_> {
     /// The specialization a call belongs to: its number and the arguments
     /// that are constant. None when nothing is constant.
-    fn key_of(&self, nr: i64, args: [Option<i64>; 6]) -> Option<Key> {
-        let (arity, _, entry) = self.table.get(&nr)?;
+    fn key_of(&mut self, nr: i64, args: [Option<i64>; 6], paths: &[Option<String>; 6]) -> Option<Key> {
+        let (arity, name, entry) = self.table.get(&nr)?;
         if entry == "-" || entry.is_empty() {
             return None;
         }
         let mut consts = [None; 6];
         consts[..*arity].copy_from_slice(&args[..*arity]);
-        consts.iter().any(|c| c.is_some()).then_some((nr, consts))
+        // An open of a constant path with constant read-only flags.
+        let open = match name.as_str() {
+            "open" => Some((0, 1)),
+            "openat" => Some((1, 2)),
+            _ => None,
+        };
+        let mut path = None;
+        if let Some((path_arg, flags_arg)) = open {
+            if let (Some(given), Some(flags)) = (&paths[path_arg], consts[flags_arg]) {
+                if flags & O_ACCMODE == 0 && flags & !O_PLAIN == 0 {
+                    let closure = self.closure;
+                    let fixed = self.fixed.entry(given.clone()).or_insert_with(|| resolve_fixed(given, closure));
+                    if fixed.is_some() {
+                        path = Some((path_arg, given.clone()));
+                    } else {
+                        self.unfixed_paths.insert(given.clone());
+                    }
+                } else {
+                    self.unfixed_paths.insert(given.clone());
+                }
+            }
+        }
+        (path.is_some() || consts.iter().any(|c| c.is_some())).then_some((nr, consts, path))
     }
 
     fn number(&mut self, key: Key) -> Option<u32> {
@@ -96,7 +220,7 @@ impl Keys<'_> {
         if self.order.len() >= LIMIT {
             return None;
         }
-        self.numbers.insert(key, self.order.len());
+        self.numbers.insert(key.clone(), self.order.len());
         self.order.push(key);
         Some((BASE + self.order.len() - 1) as u32)
     }
@@ -117,7 +241,16 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let out_dir = need("--out")?;
     std::fs::create_dir_all(format!("{out_dir}/elf")).map_err(|e| format!("{out_dir}: {e}"))?;
 
-    let mut keys = Keys { table: &table, numbers: HashMap::new(), order: Vec::new() };
+    let closure: BTreeSet<String> =
+        read(need("--store-paths")?)?.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let mut keys = Keys {
+        table: &table,
+        closure: &closure,
+        numbers: HashMap::new(),
+        order: Vec::new(),
+        fixed: HashMap::new(),
+        unfixed_paths: BTreeSet::new(),
+    };
     let mut plans: BTreeMap<String, Plan> = BTreeMap::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
     let mut skip = |why: &str| *skipped.entry(why.to_string()).or_default() += 1;
@@ -126,22 +259,22 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let empty = Vec::new();
     let sites = sc["sites"].as_array().unwrap_or(&empty);
     let local = &sc["local"];
-    let view_of = |object: &str, site: &str| -> Option<(i64, [Option<i64>; 6], u64)> {
+    let view_of = |object: &str, site: &str| -> Option<(i64, [Option<i64>; 6], [Option<String>; 6], u64)> {
         let v = local.get(object)?.get(site)?;
-        Some((v["nr"].as_i64()?, args_of(&v["args"]), parse_hex(&v["nr_imm"])))
+        Some((v["nr"].as_i64()?, args_of(&v["args"]), paths_of(&v["paths"]), parse_hex(&v["nr_imm"])))
     };
 
     // In place: the site's own function supplies the constants.
     let mut by_imm: BTreeMap<(String, u64), BTreeSet<Option<Key>>> = BTreeMap::new();
     for s in sites {
         let (object, site) = (s["object"].as_str().unwrap_or(""), s["site"].as_str().unwrap_or(""));
-        if let Some((nr, view_args, imm)) = view_of(object, site) {
-            by_imm.entry((object.to_string(), imm)).or_default().insert(keys.key_of(nr, view_args));
+        if let Some((nr, view_args, view_paths, imm)) = view_of(object, site) {
+            by_imm.entry((object.to_string(), imm)).or_default().insert(keys.key_of(nr, view_args, &view_paths));
         }
     }
     for ((object, imm), ks) in by_imm {
         if let (1, Some(Some(key))) = (ks.len(), ks.iter().next()) {
-            if let Some(n) = keys.number(*key) {
+            if let Some(n) = keys.number(key.clone()) {
                 plans.entry(object).or_default().imm.insert(imm, n);
                 in_place += 1;
             }
@@ -161,6 +294,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         len: u8,
         kind: u8,
         callee: &'a str,
+        /// for a call within one object: the function called
+        target: u64,
         provider: &'a str,
         /// site -> the specializations this call instruction reaches it with
         per_site: BTreeMap<&'a str, BTreeSet<Option<Key>>>,
@@ -172,12 +307,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
         let view = view_of(object, site);
         for c in s["calls"].as_array().into_iter().flatten() {
             let nr = c["nr"].as_i64().unwrap_or(-1);
-            let key = keys.key_of(nr, args_of(&c["args"]));
+            let key = keys.key_of(nr, args_of(&c["args"]), &paths_of(&c["paths"]));
             for v in c["via"].as_array().into_iter().flatten() {
                 let (callee, importer) = (v["callee"].as_str().unwrap_or("-"), v["object"].as_str().unwrap_or(""));
                 let kind = v["kind"].as_u64().unwrap_or(0) as u8;
-                if callee == "-" || importer == object || !(callsites::K_CALL..=callsites::K_JMP_MEM).contains(&kind)
-                {
+                let target = parse_hex(&v["target"]);
+                let within = importer == object && callee == "-" && target != 0;
+                let across = importer != object && callee != "-";
+                if !(within || across) || !(callsites::K_CALL..=callsites::K_JMP_MEM).contains(&kind) {
                     continue;
                 }
                 if v["depth"].as_u64() != Some(1) {
@@ -188,12 +325,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     len: v["len"].as_u64().unwrap_or(0) as u8,
                     kind,
                     callee,
+                    target: if within { target } else { 0 },
                     provider: object,
                     per_site: BTreeMap::new(),
                 });
                 // Without a number the copy could be patched with, the site stays generic.
-                let usable = view.is_some_and(|(view_nr, _, _)| view_nr == nr);
-                via.per_site.entry(site).or_default().insert(if usable { key } else { None });
+                let usable = view.as_ref().is_some_and(|(view_nr, _, _, _)| *view_nr == nr);
+                via.per_site.entry(site).or_default().insert(if usable { key.clone() } else { None });
             }
         }
     }
@@ -202,7 +340,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             skip(why);
             continue;
         }
-        if sc["wrappers"][via.callee].as_str() != Some(via.provider) {
+        if via.target == 0 && sc["wrappers"][via.callee].as_str() != Some(via.provider) {
             skip("the wrapper's name has more than one provider");
             continue;
         }
@@ -214,8 +352,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 break;
             }
             let Some(key) = ks.iter().next().unwrap() else { continue };
-            let Some((_, _, imm)) = view_of(via.provider, site) else { continue };
-            match keys.number(*key) {
+            let Some((_, _, _, imm)) = view_of(via.provider, site) else { continue };
+            match keys.number(key.clone()) {
                 Some(n) if *imms.entry(imm).or_insert(n) == n => {}
                 _ => {
                     ok = false;
@@ -230,16 +368,18 @@ pub fn main(args: &[String]) -> Result<(), String> {
         if imms.is_empty() {
             continue;
         }
+        let wrapper =
+            if via.target != 0 { Wrapper::Local(via.target) } else { Wrapper::Symbol(via.callee.to_string()) };
         let ident = format!(
             "{}:{}",
-            via.callee,
+            if via.target != 0 { format!("@{:#x}", via.target) } else { via.callee.to_string() },
             imms.iter().map(|(a, n)| format!("{a:#x}={n}")).collect::<Vec<_>>().join(",")
         );
-        plans
-            .entry(via.provider.to_string())
-            .or_default()
-            .clone
-            .insert(ident.clone(), (via.callee.to_string(), imms));
+        plans.entry(via.provider.to_string()).or_default().clone.insert(ident.clone(), (wrapper, imms));
+        if via.target != 0 {
+            plans.entry(importer.to_string()).or_default().retarget.push((*at, via.len, via.kind, ident));
+            continue;
+        }
         plans.entry(importer.to_string()).or_default().redirect.push(Redirect {
             at: *at,
             len: via.len,
@@ -259,12 +399,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
     };
     let steps_for = |plan: &Plan, distances: Option<&HashMap<(String, String), i64>>| -> (Vec<Step>, usize) {
         let mut steps: Vec<Step> = plan.imm.iter().map(|(a, n)| Step::Imm { vaddr: *a, value: *n }).collect();
-        for (id, (_, (callee, imms))) in plan.clone.iter().enumerate() {
+        for (id, (_, (wrapper, imms))) in plan.clone.iter().enumerate() {
             steps.push(Step::Clone {
                 id,
-                symbol: callee.clone(),
+                what: match wrapper {
+                    Wrapper::Symbol(name) => Callee::Symbol(name.clone()),
+                    Wrapper::Local(addr) => Callee::Local(*addr),
+                },
                 imms: imms.iter().map(|(a, n)| (*a, *n)).collect(),
             });
+        }
+        for (at, len, kind, ident) in &plan.retarget {
+            let id = plan.clone.keys().position(|k| k == ident).unwrap();
+            steps.push(Step::Retarget { id, vaddr: *at, len: *len, kind: *kind });
         }
         let mut uncopied = 0;
         if let Some(distances) = distances {
@@ -342,23 +489,75 @@ pub fn main(args: &[String]) -> Result<(), String> {
     std::fs::write(format!("{out_dir}/replace.tsv"), tsv).map_err(|e| e.to_string())?;
 
     // The kernel entries.
-    let ordered = &keys.order;
+    let ordered = keys.order.clone();
+    let rewritten: BTreeSet<&str> = replace.iter().map(|(from, _)| from.as_str()).collect();
     let mut c: Vec<String> = [
         "// SPDX-License-Identifier: GPL-2.0",
         "/* GENERATED by `nixamura specialize` from the closure's call sites. Do not edit. */",
         "#include <linux/kernel.h>",
         "#include <linux/nixamura.h>",
         "#include <linux/ptrace.h>",
+        "#include \"fixed.h\"",
         "",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let entries: BTreeSet<&str> = ordered.iter().map(|(nr, _)| table[nr].2.as_str()).collect();
+    let entries: BTreeSet<&str> = ordered.iter().map(|(nr, _, _)| table[nr].2.as_str()).collect();
     for entry in &entries {
         c.push(format!("long __x64_{entry}(const struct pt_regs *regs);"));
     }
-    let generic: String = ordered.iter().map(|(nr, _)| format!("{nr}, ")).collect();
+    c.push(String::new());
+
+    // Paths fixed at build time: one record each, with the file's bytes
+    // when it is small and is not one of the rewritten programs.
+    let mut fixed_ids: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut fixed_report = Vec::new();
+    let mut carried = 0u64;
+    for (_, _, path) in &ordered {
+        let Some((_, given)) = path else { continue };
+        if fixed_ids.contains_key(given.as_str()) {
+            continue;
+        }
+        let id = fixed_ids.len();
+        fixed_ids.insert(given, id);
+        let quoted = serde_json::to_string(given).unwrap();
+        let (err, data) = match keys.fixed[given].as_ref().unwrap() {
+            Fixed::Absent(errno) => (*errno, None),
+            Fixed::File(real) => {
+                let size = std::fs::metadata(real).map(|m| m.len()).unwrap_or(u64::MAX);
+                let carry = size <= CARRY_FILE && carried + size <= CARRY_TOTAL && !rewritten.contains(real.as_str());
+                (0, if carry { std::fs::read(real).ok() } else { None })
+            }
+        };
+        let mut data_name = "NULL".to_string();
+        let mut size = 0;
+        if let Some(bytes) = &data {
+            carried += bytes.len() as u64;
+            size = bytes.len();
+            data_name = format!("nxm_fixed_data_{id}");
+            c.push(format!("static const unsigned char {data_name}[] = {{"));
+            for row in bytes.chunks(32) {
+                c.push(format!("\t{},", row.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")));
+            }
+            c.push("\t0\n};".into());
+        }
+        c.push(format!(
+            "static struct nxm_fixed nxm_fixed_{id} = {{ .given = {quoted}, .given_len = {}, .err = {}, .data = {data_name}, .size = {size} }};",
+            given.len(),
+            -err
+        ));
+        fixed_report.push(json!({
+            "path": given,
+            "resolves_to": match keys.fixed[given].as_ref().unwrap() {
+                Fixed::File(real) => json!(real),
+                Fixed::Absent(_) => Value::Null,
+            },
+            "error": if err != 0 { json!(if err == ENOENT { "ENOENT" } else { "ENOTDIR" }) } else { Value::Null },
+            "bytes_in_kernel": data.as_ref().map(|d| d.len()),
+        }));
+    }
+    let generic: String = ordered.iter().map(|(nr, _, _)| format!("{nr}, ")).collect();
     c.push(String::new());
     c.push(format!("const unsigned int nxm_sc_count = {};", ordered.len()));
     c.push(format!("const unsigned short nxm_sc_generic[] = {{{generic}0}};"));
@@ -366,33 +565,56 @@ pub fn main(args: &[String]) -> Result<(), String> {
     c.push(format!("unsigned long nxm_sc_misses[{}];", ordered.len() + 1));
     c.push("const char *const nxm_sc_names[] = {".into());
     let mut report_entries = Vec::new();
-    for (k, (nr, consts)) in ordered.iter().enumerate() {
+    for (k, (nr, consts, path)) in ordered.iter().enumerate() {
         let (arity, name, _) = &table[nr];
-        let shown: Vec<String> =
-            consts[..*arity].iter().map(|v| v.map(|v| format!("{:#x}", v as u64)).unwrap_or_else(|| "_".into())).collect();
+        let shown: Vec<String> = (0..*arity)
+            .map(|i| match (path, consts[i]) {
+                (Some((arg, given)), _) if *arg == i => given.clone(),
+                (_, Some(v)) => format!("{:#x}", v as u64),
+                _ => "_".into(),
+            })
+            .collect();
         let what = format!("{name}({})", shown.join(", "));
-        c.push(format!("\t\"{what}\","));
+        c.push(format!("\t{},", serde_json::to_string(&what).unwrap()));
         report_entries.push(json!({"number": BASE + k, "call": what}));
     }
     c.extend(["\t\"\"".to_string(), "};".into(), String::new()]);
-    for (k, (nr, consts)) in ordered.iter().enumerate() {
+    for (k, (nr, consts, path)) in ordered.iter().enumerate() {
         let entry = &table[nr].2;
         let fixed: Vec<(usize, u64)> = consts.iter().enumerate().filter_map(|(i, v)| v.map(|v| (i, v as u64))).collect();
-        let checks: Vec<String> = fixed.iter().map(|(i, v)| format!("regs->{} != {v:#x}UL", REGS[*i])).collect();
+        let mut checks: Vec<String> = fixed.iter().map(|(i, v)| format!("regs->{} != {v:#x}UL", REGS[*i])).collect();
         c.push(format!("static long nxm_sc_{k}(const struct pt_regs *regs)"));
         c.push("{".into());
-        c.push("\tstruct pt_regs r;".into());
-        c.push(String::new());
-        c.push(format!("\tif (unlikely({})) {{", checks.join(" || ")));
-        c.push(format!("\t\tnxm_sc_misses[{k}]++;"));
-        c.push(format!("\t\treturn __x64_{entry}(regs);"));
-        c.push("\t}".into());
-        c.push(format!("\tnxm_sc_hits[{k}]++;"));
-        c.push("\tr = *regs;".into());
-        for (i, v) in &fixed {
-            c.push(format!("\tr.{} = {v:#x}UL;", REGS[*i]));
+        if let Some((arg, given)) = path {
+            // The flags are the constant argument after the path.
+            let flags = consts[arg + 1].unwrap_or(0);
+            checks.push(format!(
+                "!nxm_open_fixed(&nxm_fixed_{}, (const char __user *)regs->{}, {flags:#x}, &ret)",
+                fixed_ids[given.as_str()],
+                REGS[*arg]
+            ));
+            c.push("\tlong ret;".into());
+            c.push(String::new());
+            c.push(format!("\tif (unlikely({})) {{", checks.join(" || ")));
+            c.push(format!("\t\tnxm_sc_misses[{k}]++;"));
+            c.push(format!("\t\treturn __x64_{entry}(regs);"));
+            c.push("\t}".into());
+            c.push(format!("\tnxm_sc_hits[{k}]++;"));
+            c.push("\treturn ret;".into());
+        } else {
+            c.push("\tstruct pt_regs r;".into());
+            c.push(String::new());
+            c.push(format!("\tif (unlikely({})) {{", checks.join(" || ")));
+            c.push(format!("\t\tnxm_sc_misses[{k}]++;"));
+            c.push(format!("\t\treturn __x64_{entry}(regs);"));
+            c.push("\t}".into());
+            c.push(format!("\tnxm_sc_hits[{k}]++;"));
+            c.push("\tr = *regs;".into());
+            for (i, v) in &fixed {
+                c.push(format!("\tr.{} = {v:#x}UL;", REGS[*i]));
+            }
+            c.push(format!("\t__attribute__((always_inline)) return __x64_{entry}(&r);"));
         }
-        c.push(format!("\t__attribute__((always_inline)) return __x64_{entry}(&r);"));
         c.push("}".into());
         c.push(String::new());
     }
@@ -412,12 +634,17 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .all(|c| keys.key_of(c["nr"].as_i64().unwrap_or(-1), args_of(&c["args"])).is_none())
+                .all(|c| {
+                    keys.key_of(c["nr"].as_i64().unwrap_or(-1), args_of(&c["args"]), &paths_of(&c["paths"])).is_none()
+                })
         })
         .count();
     let report = json!({
         "schema": "nixamura.special/v1",
         "entries": report_entries,
+        "fixed_paths": fixed_report,
+        "fixed_bytes_in_kernel": carried,
+        "constant_paths_not_fixed": keys.unfixed_paths,
         "in_place": in_place,
         "unwrapped": unwrapped,
         "wrapper_copies": distances.len(),

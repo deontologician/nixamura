@@ -63,7 +63,7 @@ rec {
   # that are constant at each call site.
   syscalls = pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
     nixamura analyze \
-      --syscalls ${kernelTree}/syscalls.tsv \
+      --syscalls ${syscallTable} \
       --facts ${facts} \
       --store-paths ${closure}/store-paths \
       --jobs "$NIX_BUILD_CORES" \
@@ -78,21 +78,22 @@ rec {
       null
     else
       pkgs.runCommand "nixamura-special" { nativeBuildInputs = [ tools ]; } ''
-        nixamura specialize --syscalls ${syscalls} --table ${kernelTree}/syscalls.tsv --out $out
+        nixamura specialize --syscalls ${syscalls} --table ${syscallTable} \
+          --store-paths ${closure}/store-paths --out $out
       '';
 
-  nativeBuildInputs = [
+  kernelBuildInputs = [
     pkgs.bc
     pkgs.bison
     pkgs.flex
     pkgs.perl
     pkgs.python3Minimal
     pkgs.elfutils
-    tools
     pkgs.zstd
     llvm.lld
     llvm.llvm
   ];
+  nativeBuildInputs = kernelBuildInputs ++ [ tools ];
 
   # Target code is compiled by the unwrapped clang: the kernel is
   # freestanding and must not see the wrapper's libc flags. Host tools
@@ -142,21 +143,17 @@ rec {
   # Put a closure's residual source into a kernel tree and configure it.
   # Every option the generator asked for must survive Kconfig's dependency
   # resolution; a silently dropped option is a build error.
-  enterClosure = from: specialFrom: ''
-    cp ${from}/closure.c kernel/nixamura/closure.c
-    # The system call table for this closure: calls its programs cannot make
-    # point at the trap in kernel/nixamura/strict.c.
-    tbl=arch/x86/entry/syscalls/syscall_64.tbl
-    [ -e $tbl.orig ] || cp -p $tbl $tbl.orig
-    rm -f $tbl.new && cp $tbl.orig $tbl.new
-    nixamura syscall-table --prune ${from}/syscalls.keep $tbl.new
-    cmp -s $tbl.new $tbl || cp $tbl.new $tbl
-    nixamura mkcpio ${from}/initramfs.list nixamura.cpio ${
-      lib.optionalString (specialFrom != null) "${specialFrom}/replace.tsv"
-    }
-    ${lib.optionalString (specialFrom != null) "cp ${specialFrom}/special.c kernel/nixamura/special.c"}
-    make $makeFlags KCONFIG_ALLCONFIG=${from}/kernel.config allnoconfig
-    grep '^CONFIG_' ${from}/kernel.config | while read -r want; do
+  enterClosure =
+    {
+      closureC,
+      kernelConfig,
+      prepare,
+    }:
+    ''
+    ${prepare}
+    ${lib.optionalString (closureC != null) "cp ${closureC} kernel/nixamura/closure.c"}
+    make $makeFlags KCONFIG_ALLCONFIG=${kernelConfig} allnoconfig
+    grep '^CONFIG_' ${kernelConfig} | while read -r want; do
       grep -qxF -- "$want" .config || { echo "kernel config lost: $want" >&2; exit 1; }
     done
     # Kconfig marks an option as changed by touching include/config/<OPTION>,
@@ -185,10 +182,46 @@ rec {
   # compiled once for a platform with an empty closure in place. The whole
   # build tree is kept, so a real closure only recompiles what its own
   # configuration touches and redoes the LTO link.
+  # The residual source of a closure with no services: what the shared tree
+  # is configured with. Its files are read back at evaluation time, so the
+  # tree depends on their content and not on the version of the tool that
+  # wrote them; changing the tool does not recompile the kernel.
+  emptyResidual =
+    generate "nixamura-residual-empty"
+      (pkgs.writeText "nixamura-facts-empty.json" (
+        builtins.toJSON {
+          schema = "nixamura.closure/v2";
+          inherit (factsAttrs) platform;
+          hostName = "nixamura";
+          kernelParams = [ ];
+          network = factsAttrs.network // {
+            interface = {
+              name = "eth0";
+              address = "0.0.0.0";
+              prefixLength = 0;
+            };
+            defaultGateway = "0.0.0.0";
+          };
+          services = [ ];
+          assumptions = [ ];
+        }
+      ))
+      (pkgs.writeText "no-store-paths" "")
+      null
+      null;
+  emptyFile =
+    name: pkgs.writeText "nixamura-empty-${name}" (builtins.readFile "${emptyResidual}/${name}");
+
+  # The kernel's system calls: number, argument count, name, entry point.
+  syscallTable = pkgs.runCommand "nixamura-syscalls.tsv" { nativeBuildInputs = [ tools ]; } ''
+    nixamura syscall-table ${kernelTree}/tree > $out
+  '';
+
   kernelTree = llvm.stdenv.mkDerivation {
     pname = "nixamura-kernel-tree";
     inherit (kernel) version src;
-    inherit nativeBuildInputs makeFlags;
+    inherit makeFlags;
+    nativeBuildInputs = kernelBuildInputs;
 
     patches = [
       ../kernel/patches/0001-init-hand-PID-1-to-closure-generated-init.patch
@@ -200,40 +233,30 @@ rec {
     dontStrip = true;
     dontFixup = true;
 
+    # The tree holds none of nixamura's own kernel code, only the place
+    # for it: each image compiles kernel/nixamura itself, so changing that
+    # code does not recompile the kernel.
     postPatch = ''
       patchShebangs scripts
-      cp -r ${../kernel/nixamura} kernel/nixamura
-      chmod -R u+w kernel/nixamura
+      mkdir kernel/nixamura
+      cp ${../kernel/nixamura/Kconfig} kernel/nixamura/Kconfig
+      echo '# nixamura: the image build supplies this directory.' > kernel/nixamura/Makefile
     '';
 
     configurePhase = ''
       runHook preConfigure
-      ${enterClosure (
-        generate "nixamura-residual-empty" (pkgs.writeText "nixamura-facts-empty.json" (
-          builtins.toJSON {
-            schema = "nixamura.closure/v2";
-            inherit (factsAttrs) platform;
-            hostName = "nixamura";
-            kernelParams = [ ];
-            network = factsAttrs.network // {
-              interface = {
-                name = "eth0";
-                address = "0.0.0.0";
-                prefixLength = 0;
-              };
-              defaultGateway = "0.0.0.0";
-            };
-            services = [ ];
-            assumptions = [ ];
-          }
-        )) (pkgs.writeText "no-store-paths" "") null null
-      ) null}
+      ${enterClosure {
+        closureC = null;
+        kernelConfig = emptyFile "kernel.config";
+        # Any archive will do: this tree's kernel is never booted.
+        prepare = "zstd -q -f -o nixamura.cpio.zst < /dev/null";
+      }}
       runHook postConfigure
     '';
 
     buildPhase = ''
       runHook preBuild
-      ${buildImage}
+      make $makeFlags -j$NIX_BUILD_CORES nixamura_objects
       runHook postBuild
     '';
 
@@ -241,7 +264,6 @@ rec {
       runHook preInstall
       mkdir -p $out
       pwd > $out/build-dir
-      nixamura syscall-table . > $out/syscalls.tsv
       cp -a . $out/tree
       runHook postInstall
     '';
@@ -274,7 +296,32 @@ rec {
 
     configurePhase = ''
       runHook preConfigure
-      ${enterClosure residual special}
+      ${enterClosure {
+        closureC = "${residual}/closure.c";
+        kernelConfig = "${residual}/kernel.config";
+        prepare = ''
+          cp ${../kernel/nixamura}/* kernel/nixamura/
+          chmod u+w kernel/nixamura/*
+          # The system call table for this closure: calls its programs cannot
+          # make point at the trap in kernel/nixamura/strict.c.
+          tbl=arch/x86/entry/syscalls/syscall_64.tbl
+          [ -e $tbl.orig ] || cp -p $tbl $tbl.orig
+          rm -f $tbl.new && cp $tbl.orig $tbl.new
+          nixamura syscall-table --prune ${residual}/syscalls.keep $tbl.new
+          cmp -s $tbl.new $tbl || cp $tbl.new $tbl
+          nixamura mkcpio ${residual}/initramfs.list nixamura.cpio ${
+            lib.optionalString (special != null) "${special}/replace.tsv"
+          }
+          zstd -q -f -19 -T"$NIX_BUILD_CORES" nixamura.cpio -o nixamura.cpio.zst
+          # An archive that did not make it into the image whole shows up
+          # only at boot, as a panic: check that it decompresses to what was
+          # packed.
+          [ "$(zstd -dc nixamura.cpio.zst | cksum)" = "$(cksum < nixamura.cpio)" ] \
+            || { echo "compressed root filesystem does not match" >&2; exit 1; }
+          rm nixamura.cpio
+          ${lib.optionalString (special != null) "cp ${special}/special.c kernel/nixamura/special.c"}
+        '';
+      }}
       runHook postConfigure
     '';
 
@@ -291,6 +338,12 @@ rec {
       # tree's: look for its command line in the image.
       cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' ${residual}/kernel.config)
       grep -qaF -- "$cmdline" vmlinux || { echo "stale object: command line not in vmlinux" >&2; exit 1; }
+      # And this closure's root filesystem, whole.
+      size=$(llvm-nm vmlinux | awk '$3 == "__irf_start" { s = $1 } $3 == "__irf_end" { e = $1 } END { print strtonum("0x" e) - strtonum("0x" s) }')
+      want=$(stat -c %s nixamura.cpio.zst)
+      # The linker pads the archive to a page.
+      [ "$size" -ge "$want" ] && [ "$size" -lt "$((want + 4096))" ] \
+        || { echo "root filesystem in vmlinux is $size bytes, expected $want" >&2; exit 1; }
       cp arch/x86/boot/bzImage $out/bzImage
       cp vmlinux System.map $out/
       cp .config $out/kernel.config
@@ -308,7 +361,7 @@ rec {
       runHook postInstall
     '';
 
-    passthru = { inherit residual kernel kernelTree syscalls special tools; };
+    passthru = { inherit residual kernel kernelTree syscallTable syscalls special tools; };
   };
 
   # Boot the image in QEMU. The guest's port 80 is forwarded to
