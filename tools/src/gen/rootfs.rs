@@ -263,6 +263,8 @@ pub fn emit_initramfs_list(
         list.dir(path, mode, 0, 0)?;
     }
 
+    list.comment("as on NixOS, where systemd-tmpfiles makes this link at boot");
+    list.slink("/var/run", "../run")?;
     list.comment("console for PID 1 before devtmpfs is mounted");
     list.entry(&["nod", "/dev/console", "600", "0", "0", "c", "5", "1"])?;
 
