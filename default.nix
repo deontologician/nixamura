@@ -36,9 +36,27 @@ let
     ./nix/baseline-vm.nix
   ];
   nixamura = appliance.config.system.build.nixamura;
+  # The same appliance with its services in ring 0.
+  ring0 =
+    (evalNixos [
+      ./appliance/configuration.nix
+      {
+        nixamura.ring0 = true;
+        nixamura.assume = [ "ring0" ];
+      }
+    ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   forkingTest = (evalNixos [ ./tests/forking.nix ]).config.system.build.nixamura;
   fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
+  benchTest = (evalNixos [ ./tests/bench.nix ]).config.system.build.nixamura;
+  benchRing0 =
+    (evalNixos [
+      ./tests/bench.nix
+      {
+        nixamura.ring0 = true;
+        nixamura.assume = [ "ring0" ];
+      }
+    ]).config.system.build.nixamura;
   deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
@@ -107,6 +125,9 @@ let
 in
 {
   inherit appliance;
+  ring0-image = ring0.image;
+  bench-image = benchTest.image;
+  bench-ring0-image = benchRing0.image;
   inherit (nixamura)
     facts
     residual
@@ -126,6 +147,10 @@ in
     boot =
       qemuTest "boot" ./tests/boot-test.sh
         "${nixamura.image}/bzImage ${./tests/expected-response.txt}";
+    # The appliance with its services in ring 0 answers the same.
+    ring0 =
+      qemuTest "ring0" ./tests/boot-test.sh
+        "${ring0.image}/bzImage ${./tests/expected-response.txt}";
     # The same image again: its descriptor-kind recipes are taken, and with
     # every guard forced to miss it still answers as the baseline does.
     level2 =

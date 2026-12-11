@@ -852,7 +852,16 @@ let
       filterAttrs (n: _: idOf accounts.${n} == null) ids
     );
 
-  systemAssumptions = [
+  systemAssumptions = lib.optional cfg.ring0 {
+    id = "ring0";
+    statement =
+      "The services run in ring 0. No hardware boundary separates them from the kernel or, through it, "
+      + "from each other: users, capabilities and file permissions hold only against a service that "
+      + "makes system calls and does not otherwise touch kernel memory. CPU vulnerability mitigations "
+      + "are off, the services do not use the GS segment or the legacy vsyscall page.";
+    source = "nixamura.ring0";
+    guard = "none";
+  } ++ [
     {
       id = "services";
       statement =
@@ -977,7 +986,7 @@ else
   {
     schema = "nixamura.closure/v2";
     system = pkgs.stdenv.hostPlatform.system;
-    inherit (cfg) platform;
+    inherit (cfg) platform ring0;
     hostName = config.networking.hostName;
     kernelParams = config.boot.kernelParams;
     network = {

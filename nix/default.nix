@@ -347,6 +347,7 @@ rec {
       ../kernel/patches/0001-init-hand-PID-1-to-closure-generated-init.patch
       ../kernel/patches/0002-lto-drop-what-the-closure-does-not-reach.patch
       ../kernel/patches/0003-x86-entry-dispatch-call-site-specialized-system-calls.patch
+      ../kernel/patches/0004-x86-run-the-closure-s-programs-in-ring-0.patch
     ];
     hardeningDisable = [ "all" ];
     enableParallelBuilding = true;

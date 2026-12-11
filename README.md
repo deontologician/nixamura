@@ -312,6 +312,55 @@ object ids, which Nix 2.34 cannot read through its git fetcher.
 
 Building the image takes about five minutes from scratch on four cores.
 
+## Ring 0
+
+`nixamura.ring0 = true` runs the services in ring 0, on the kernel's own
+segments (`kernel/patches/0004`). It is separate from `nixamura.level` and
+combines with any level. The build fails unless `nixamura.assume` lists
+`ring0`, because this gives up the hardware boundary between each service
+and the kernel: a service can read and write kernel memory, so users,
+capabilities and file permissions hold only against a service that makes
+system calls and does nothing else to the kernel. CPU vulnerability
+mitigations are off in such an image; they guard a boundary that is gone.
+
+What changes in the kernel:
+
+- The kernel tells its own code from a program's by address, where it used
+  to look at the privilege bits of the saved code segment.
+- Nothing swaps GS on the way in or out, and a system call returns with a
+  jump.
+- A ring-0 program gets no stack switch when an interrupt arrives, and its
+  stack may hold live data below the stack pointer, so every interrupt and
+  exception uses a dedicated stack and the entry code moves the frame off it
+  at once. This is what lets the closure's binaries run unchanged.
+- The checks that keep the kernel from executing or touching user pages
+  (SMEP, SMAP) are off.
+
+The binaries still execute the `syscall` instruction. `tests/bench.nix`
+times loops of three cheap calls with the timestamp counter under
+`-icount shift=0`, where a tick is one executed instruction
+(`nix-build -A bench-image -A bench-ring0-image`, then boot each):
+
+| Call | Ring 3 | Ring 3, `mitigations=off` | Ring 0 |
+| --- | --- | --- | --- |
+| `getppid` | 186 | 186 | 165 |
+| `read`, 1 byte from `/dev/zero` | 362 | 359 | 338 |
+| `write`, 1 byte to `/dev/null` | 324 | 321 | 298 |
+
+Instructions per call, round trip from the program. Two cautions. The
+emulated CPU is not affected by the bugs the mitigations address, and an
+instruction count gives `swapgs`, `sysret` and a page-table switch the
+weight of one instruction each, so the table understates what real hardware
+would show. And most of a call's cost is untouched: a `getppid` whose work
+is about ten instructions still takes 165, spent saving and restoring
+registers, in the generic entry and exit work, and in dispatch. Removing
+that needs the program and the kernel compiled as one program, which is not
+built.
+
+Not handled: a service that loads the GS segment register or calls through
+the legacy vsyscall page (the assumption says so), and more than one CPU has
+not been tried.
+
 ## Results
 
 Measured in QEMU 10.1 with software emulation (TCG, no KVM), one vCPU and
@@ -367,18 +416,19 @@ Some cautions about these numbers.
 
 ## Stock modules
 
-`tests/smoke.nix` is a corpus of 18 service modules as nixpkgs ships them,
+`tests/smoke.nix` is a corpus of 21 service modules as nixpkgs ships them,
 each with a minimal `enable = true` configuration. For each one the corpus
 builds an image at level 1, boots it, and requires a protocol-level answer
 from the service: an HTTP response, an SSH banner, a DNS reply, an MQTT
 CONNACK, an NTP reply.
 
-- **Boot and answer (18):** openssh, caddy, haproxy, lighttpd, memcached,
+- **Boot and answer (21):** openssh, caddy, haproxy, lighttpd, memcached,
   unbound, coredns, knot, chrony, mosquitto, nats, etcd, minio, mariadb,
-  prometheus, grafana, gitea, ntfy-sh. Together with nginx, redis and
-  PostgreSQL, which have their own checks.
-- **Refused at build time:** dnsmasq (`Type=dbus`), vsftpd (`Type=forking`
-  with `Restart=always`), tor (`RootDirectory=` and bind mounts).
+  prometheus, grafana, gitea, ntfy-sh, dnsmasq, vsftpd, tor. Together with
+  nginx, redis and PostgreSQL, which have their own checks.
+- **Refused at build time:** none of the corpus. dnsmasq (`Type=dbus`),
+  vsftpd (a forking service with a restart policy) and tor (`RootDirectory=`
+  with bind mounts) were refused until those settings were carried.
 
 One answer is a shallow test. It shows the service started with the files,
 directories, accounts and privileges it needs; it does not show that every
@@ -553,5 +603,16 @@ tests/               QEMU boot tests and their closures
   units; the test queries a database that only exists if the setup oneshot ran
   after the server announced readiness.
 
-`nix-build -A smoke` boots the stock-module corpus in `tests/smoke.nix`; it
-is not part of `checks` because it takes a few hours.
+- `checks.forking`: a service that daemonizes and then exits after every
+  request. Requires the supervisor to follow the daemon, not the process it
+  started, and to restart it.
+- `checks.firewall`: the example appliance again. A port the firewall allows
+  answers; a port it does not allow is silent, and the image's own counters
+  show packets dropped.
+- `checks.ring0`: the example appliance with `nixamura.ring0`. Requires the
+  same answer as the stock baseline.
+
+`nix-build -A smoke.<module>` boots one module of the stock-module corpus in
+`tests/smoke.nix`. The corpus is not part of `checks` because it takes a few
+hours, and it is run one module per invocation: evaluating all 21
+configurations in one `nix-build` needs more than 5 GB of memory.

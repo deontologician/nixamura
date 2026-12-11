@@ -53,6 +53,20 @@
       '';
     };
 
+    ring0 = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Run the services in ring 0, on the kernel's own segments. A system
+        call is then a transfer inside one privilege level: no GS swap, no
+        speculation barriers, and the return is a jump. The hardware no
+        longer keeps a service from reading or writing kernel memory, so
+        what the kernel enforces holds only against a service that goes
+        through its entry points. The `ring0` assumption states this and
+        must be acknowledged.
+      '';
+    };
+
     level = lib.mkOption {
       type = lib.types.enum [
         0

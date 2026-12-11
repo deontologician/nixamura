@@ -11,3 +11,14 @@ config NIXAMURA
 	  The generated code lives in kernel/nixamura/closure.c and is linked
 	  into the image like any other built-in object, so it takes part in
 	  link-time optimization with the rest of the kernel.
+
+config NIXAMURA_RING0
+	bool "Run the closure's programs in ring 0"
+	depends on NIXAMURA && X86_64
+	depends on !MITIGATION_PAGE_TABLE_ISOLATION && !X86_KERNEL_IBT && !X86_FRED
+	depends on !X86_ESPFIX64 && !IA32_EMULATION && !X86_VSYSCALL_EMULATION
+	help
+	  Programs run on the kernel's own segments, and a system call returns
+	  with a jump. The kernel tells its own code from a program's by
+	  address. This gives up the hardware boundary between each program
+	  and the kernel.

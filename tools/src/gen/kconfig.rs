@@ -108,9 +108,15 @@ pub fn kernel_config(
     // allnoconfig turns every CPU vulnerability mitigation off; a specialized
     // image must not be weaker than a distribution kernel, so turn the
     // kernel's default-on set back on.
-    need("CPU_MITIGATIONS", "y", "CPU vulnerability mitigations, as in a distribution kernel");
-    for name in py::split(X86_MITIGATIONS) {
-        need(&format!("MITIGATION_{name}"), "y", "CPU vulnerability mitigations, as in a distribution kernel");
+    let ring0 = facts.get("ring0").map(py::truthy).unwrap_or(false);
+    if ring0 {
+        // One trust domain: the mitigations guard a boundary that is gone.
+        need("NIXAMURA_RING0", "y", "nixamura.ring0: services run in ring 0");
+    } else {
+        need("CPU_MITIGATIONS", "y", "CPU vulnerability mitigations, as in a distribution kernel");
+        for name in py::split(X86_MITIGATIONS) {
+            need(&format!("MITIGATION_{name}"), "y", "CPU vulnerability mitigations, as in a distribution kernel");
+        }
     }
     need("PRINTK", "y", "service output goes to the console");
     need("BUG", "y", "diagnosable failures");
@@ -181,7 +187,7 @@ pub fn kernel_config(
     for option in py::split(SYSCALL_SURFACE) {
         // An IPC namespace has nothing in it unless one of the two IPC
         // families is built, and Kconfig will not select it without them.
-        if option != "IPC_NS" {
+        if option != "IPC_NS" && !(ring0 && option == "X86_VSYSCALL_EMULATION") {
             need(option, "y", surface);
         }
     }
