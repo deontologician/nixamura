@@ -225,6 +225,31 @@ pub fn from_ir(ir: &str) -> Reach {
     if functions.is_empty() || !ir.contains("@nxm_sys(") && ir.contains("asm sideeffect \"syscall\"") {
         reach.open.push("the module still has inline syscall instructions".to_string());
     }
+    // Assembly that was not the plain instruction and so stayed: the number
+    // is read where the text itself loads it, as in a native object.
+    for line in ir.lines() {
+        let Some(at) = line.find(" asm ") else { continue };
+        let Some(text) = line[at..].split('"').nth(1) else { continue };
+        let statements: Vec<&str> =
+            text.split("\\0A").flat_map(|l| l.split(';')).map(|l| l.trim_start_matches("\\09").trim()).collect();
+        for (i, statement) in statements.iter().enumerate() {
+            if *statement != "syscall" {
+                continue;
+            }
+            let number = statements[..i].iter().rev().find_map(|earlier| {
+                let rest = earlier.strip_prefix("mov")?.trim_start_matches(['l', 'q']).trim_start();
+                let (value, register) = rest.split_once(',')?;
+                matches!(register.trim(), "%rax" | "%eax").then_some(())?;
+                value.trim().strip_prefix("$$")?.parse::<u64>().ok()
+            });
+            match number {
+                Some(number) => {
+                    reach.numbers.insert(number);
+                }
+                None => reach.open.push("inline assembly makes a system call with a number it does not load itself".to_string()),
+            }
+        }
+    }
     reach.open.sort();
     reach.open.dedup();
     reach
@@ -381,6 +406,16 @@ pub fn main(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assembly_left_in_the_module_is_read() {
+        let ir = "define void @f() {\n  tail call void asm sideeffect \"\\0Arestorer:\\0A\\09mov $$15,%rax\\0A\\09syscall\\0A\", \"~{dirflag}\"()\n  %r = call i64 @nxm_sys(i64 1)\n}\n";
+        let reach = from_ir(ir);
+        assert!(reach.numbers.contains(&15), "{reach:?}");
+        assert!(reach.open.is_empty(), "{reach:?}");
+        let ir = "define void @f() {\n  %r = call i64 asm \"xchg %rax,%rdi\\0Asyscall\", \"={ax},{di}\"(i64 %n)\n  %s = call i64 @nxm_sys(i64 1)\n}\n";
+        assert_eq!(from_ir(ir).open, ["inline assembly makes a system call with a number it does not load itself"]);
+    }
 
     #[test]
     fn numbers_come_from_calls_and_through_forwarders() {

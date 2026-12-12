@@ -341,7 +341,7 @@ cat "$work/defined.module" "$work/defined.native" | grep -vx "$entry" | sort -u 
 # number and constant arguments, and those that have any get an entry of
 # their own (ir-sites).
 llvm-dis -o - "$work/internal.bc" \
-  | nixamura ir-program "$prefix" "$work/own" \
+  | nixamura ir-program "$prefix" "$work/own" "$work/asm-defined" \
   | opt -passes=always-inline -S \
   | nixamura ir-sites --table "$SYSCALLS" --list "$work/sites" > "$work/module.ll"
 llvm-as "$work/module.ll" -o "$work/module.bc"
@@ -387,6 +387,8 @@ llvm-objcopy "${renames[@]}" "$work/native.named.o" "$work/native.renamed.o"
   llvm-nm --defined-only --extern-only "$work/native.renamed.o" | awk '{ print $NF }'
   echo nxm_sys
   cat "$work/sites"
+  # Labels in the module's inline assembly, which no symbol table shows.
+  cat "$work/asm-defined"
 } | sort -u > "$work/provided"
 missing=$(comm -23 "$work/undefined" "$work/provided" | tr '\n' ' ')
 [ -z "$missing" ] || die "nothing defines: $missing(shared libraries without bitcode: ${unused[*]:-none})"

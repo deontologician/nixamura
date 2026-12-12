@@ -89,6 +89,86 @@ pub fn prefix(ir: &[u8], rename: &HashSet<Vec<u8>>, with: &[u8]) -> Result<Vec<u
     Ok(out)
 }
 
+/// The text of the assembly on a line: `module asm "TEXT"` or
+/// `... asm [flags] "TEXT", "constraints"`. (start, end) of TEXT.
+fn asm_text(line: &str) -> Option<(usize, usize)> {
+    let at = if line.starts_with("module asm \"") { 0 } else { line.find(" asm ")? + 1 };
+    let open = at + line[at..].find('"')?;
+    // Only flag words may stand between `asm` and its text.
+    if !line[at + 3..open].bytes().all(|b| b == b' ' || b.is_ascii_lowercase()) {
+        return None;
+    }
+    let close = open + 1 + line[open + 1..].find('"')?;
+    Some((open + 1, close))
+}
+
+fn asm_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')
+}
+
+/// Names a module refers to that only its assembly defines, as a label
+/// (libpsx's signal restorer is one). The compiler does not know such a
+/// name is defined, so nothing lists it as the module's own and nothing
+/// would make it unique to the program. Here the label and every mention
+/// of it in assembly get the prefix; the names are returned so that the
+/// references from code get it too.
+pub fn asm_labels(ir: &str, with: &str) -> (String, Vec<String>) {
+    let mut labels: BTreeSet<&str> = BTreeSet::new();
+    for line in ir.lines() {
+        let Some((start, end)) = asm_text(line) else { continue };
+        for statement in line[start..end].split("\\0A").flat_map(|l| l.split(';')) {
+            let statement = statement.trim_start_matches("\\09").trim_start();
+            let len = statement.bytes().take_while(|&b| asm_word_byte(b)).count();
+            let name = &statement[..len];
+            if len > 0 && statement[len..].starts_with(':') && !name.as_bytes()[0].is_ascii_digit() {
+                labels.insert(name);
+            }
+        }
+    }
+    // Only those the code refers to; any other label is the assembly's own
+    // business.
+    labels.retain(|name| {
+        let needle = format!("@{name}");
+        ir.match_indices(&needle).any(|(at, _)| !ir.as_bytes().get(at + needle.len()).copied().is_some_and(ident_byte))
+    });
+    if labels.is_empty() {
+        return (ir.to_string(), Vec::new());
+    }
+    let mut out = String::with_capacity(ir.len() + 64);
+    for line in ir.split_inclusive('\n') {
+        let Some((start, end)) = asm_text(line) else {
+            out.push_str(line);
+            continue;
+        };
+        out.push_str(&line[..start]);
+        let text = &line[start..end];
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // An escape (\0A, \09, \22) is two hex digits, never a name.
+            if bytes[i] == b'\\' {
+                let stop = (i + 3).min(bytes.len());
+                out.push_str(&text[i..stop]);
+                i = stop;
+            } else if asm_word_byte(bytes[i]) {
+                let len = bytes[i..].iter().take_while(|&&b| asm_word_byte(b)).count();
+                let word = &text[i..i + len];
+                if labels.contains(word) {
+                    out.push_str(with);
+                }
+                out.push_str(word);
+                i += len;
+            } else {
+                let len = text[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&text[i..i + len]);
+                i += len;
+            }
+        }
+        out.push_str(&line[end..]);
+    }
+    (out, labels.into_iter().map(str::to_string).collect())
+}
+
 /// Replace `@llvm.global_ctors` and `@llvm.global_dtors` by `@nxm_ctors`
 /// and `@nxm_dtors` with their lengths, which start.c declares.
 pub fn constructors(ir: &str) -> Result<String, String> {
@@ -803,8 +883,15 @@ pub fn fixed_address(ir: &str) -> String {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let [with, names] = args else {
-        return Err("usage: nixamura ir-program <prefix> <file of names to rename> < in.ll > out.ll".into());
+    let (with, names, labels_out) = match args {
+        [with, names] => (with, names, None),
+        [with, names, labels] => (with, names, Some(labels)),
+        _ => {
+            return Err(
+                "usage: nixamura ir-program <prefix> <file of names to rename> [<file to list assembly labels in>] < in.ll > out.ll"
+                    .into(),
+            )
+        }
     };
     if with.is_empty() || !with.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(format!("'{with}' is not a usable prefix"));
@@ -830,6 +917,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let ir = resumes(&ir);
     let ir = weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename);
     let ir = libcalls(&ir, &rename)?;
+    let (ir, labels) = asm_labels(&ir, with);
+    if let Some(list) = labels_out {
+        let listed: String = labels.iter().map(|l| format!("{with}{l}\n")).collect();
+        std::fs::write(list, listed).map_err(|e| format!("{list}: {e}"))?;
+    } else if !labels.is_empty() {
+        return Err(format!("assembly in the module defines {}, and no file was given to list them in", labels.join(" ")));
+    }
+    rename.extend(labels.into_iter().map(String::into_bytes));
     let out = prefix(ir.as_bytes(), &rename, with.as_bytes())?;
     std::io::stdout().write_all(&out).map_err(|e| e.to_string())
 }
@@ -837,6 +932,20 @@ pub fn main(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_defined_in_assembly_get_the_prefix() {
+        let ir = "define void @f() {\n\
+                  \x20 store ptr @restorer, ptr %p\n\
+                  \x20 tail call void asm sideeffect \"\\0Arestorer:\\0A\\09mov $$15,%rax\\0A\\09syscall\\0A1:\\09jmp 1b\\0Aother:\\0A\", \"~{dirflag}\"() #1\n\
+                  }\n\
+                  declare hidden void @restorer()\n";
+        let (out, labels) = asm_labels(ir, "p1_");
+        assert_eq!(labels, ["restorer"]);
+        assert!(out.contains("asm sideeffect \"\\0Ap1_restorer:\\0A\\09mov $$15,%rax\\0A\\09syscall\\0A1:\\09jmp 1b\\0Aother:\\0A\", \"~{dirflag}\"()"));
+        assert!(out.contains("store ptr @restorer, ptr %p"));
+        assert_eq!(asm_labels("define void @f() {\n  ret void\n}\n", "p1_").1, Vec::<String>::new());
+    }
 
     #[test]
     fn constant_arguments_name_a_site() {

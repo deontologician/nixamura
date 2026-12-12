@@ -28,7 +28,10 @@ for arg in "$@"; do
     *) args+=("$arg") ;;
   esac
 done
-"$lld" "${args[@]}" || exit $?
+# GNU ld accepts a version script that names a symbol the link does not
+# define; lld does not unless told to, and packages are written for the
+# former (nixpkgs adds the flag to them one at a time).
+"$lld" --undefined-version "${args[@]}" || exit $?
 
 out=a.out
 kind=exe
@@ -65,7 +68,7 @@ for arg in "${args[@]}"; do
   esac
 done
 [ -n "$shared" ] || second+=(-e main)
-"$lld" "${second[@]}" --fat-lto-objects --lto-emit-llvm --trace -o "$work/module.bc" \
+"$lld" --undefined-version "${second[@]}" --fat-lto-objects --lto-emit-llvm --trace -o "$work/module.bc" \
   > "$work/trace" 2> "$work/log" || exit 0
 [ -s "$work/module.bc" ] || exit 0
 opt --strip-debug "$work/module.bc" -o "$work/module.stripped.bc" 2>> "$work/log" || exit 0
