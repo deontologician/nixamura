@@ -24,7 +24,7 @@
 //! module: the code keeps its four-byte wchar_t, and no wide string crosses
 //! into the kernel.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 
 fn ident_byte(b: u8) -> bool {
@@ -167,6 +167,153 @@ pub fn asm_labels(ir: &str, with: &str) -> (String, Vec<String>) {
         out.push_str(&line[end..]);
     }
     (out, labels.into_iter().map(str::to_string).collect())
+}
+
+/// Where the type at the start of `s` ends.
+fn type_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if !matches!(bytes.first()?, b'[' | b'{' | b'<') {
+        return Some(s.find([' ', ',']).unwrap_or(s.len()));
+    }
+    let mut depth = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i += 1 + s[i + 1..].find('"')?,
+            b'[' | b'{' | b'<' => depth += 1,
+            b']' | b'}' | b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `__start_X` and `__stop_X` are symbols a linker defines around the
+/// output section X, for code that collects records from every object by
+/// putting them in that section (systemd's error maps and destructor
+/// lists). Here the module is all there is of the program and no linker
+/// lays the section out, so the pass does: the section's variables become
+/// the fields of one variable, in the module's order, each old name an
+/// alias of its field, and the two symbols aliases of its start and end.
+/// Fields are aligned as their types are, which is what the linker's
+/// placement comes to when the records have one alignment, as in an array
+/// they must. Returns the text and the names it defined.
+pub fn section_bounds(ir: &str) -> Result<(String, Vec<String>), String> {
+    let mut sections: BTreeSet<&str> = BTreeSet::new();
+    let mut weak: HashSet<&str> = HashSet::new();
+    fn bound(line: &str) -> Option<(&str, bool)> {
+        let rest = line.strip_prefix("@__start_").or_else(|| line.strip_prefix("@__stop_"))?;
+        let (section, value) = rest.split_once(" = ")?;
+        let weak = value.starts_with("extern_weak ");
+        (weak || value.starts_with("external ")).then_some((section, weak))
+    }
+    for line in ir.lines() {
+        if let Some((section, is_weak)) = bound(line) {
+            sections.insert(section);
+            if is_weak {
+                weak.insert(section);
+            }
+        }
+    }
+    if sections.is_empty() {
+        return Ok((ir.to_string(), Vec::new()));
+    }
+    struct Member<'a> {
+        name: &'a str,
+        attributes: &'a str,
+        ty: &'a str,
+        init: &'a str,
+        align: u64,
+        writable: bool,
+    }
+    let mut members: BTreeMap<&str, Vec<Member>> = BTreeMap::new();
+    /// Where a line's `section "X"` attribute starts (at its comma, on a
+    /// variable) and the name.
+    fn section_of(line: &str) -> Option<(usize, &str)> {
+        const ATTRIBUTE: &str = " section \"";
+        let at = line.rfind(ATTRIBUTE)?;
+        let name = line[at + ATTRIBUTE.len()..].split('"').next()?;
+        Some((if line[..at].ends_with(',') { at - 1 } else { at }, name))
+    }
+    for line in ir.lines() {
+        let Some((at, name)) = section_of(line) else { continue };
+        let Some(&section) = sections.get(name) else { continue };
+        if !line.starts_with('@') {
+            return Err(format!("code is placed in section {section}, whose bounds the program asks for"));
+        }
+        let parsed = (|| {
+            let (name, value) = line[1..].split_once(" = ")?;
+            let (kind_at, writable) = match (value.find("constant "), value.find("global ")) {
+                (Some(c), Some(g)) if g < c => (g, true),
+                (Some(c), _) => (c, false),
+                (None, Some(g)) => (g, true),
+                (None, None) => return None,
+            };
+            let attributes = &value[..kind_at];
+            let body_at = kind_at + if writable { "global ".len() } else { "constant ".len() };
+            let body = &value[body_at..value.len() - (line.len() - at)];
+            let end = type_end(body)?;
+            let init = body[end..].trim();
+            if init.is_empty() || attributes.contains("external") || attributes.contains("thread_local") {
+                return None;
+            }
+            let align = line[at..]
+                .split(", align ")
+                .nth(1)
+                .and_then(|a| a.split([',', ' ']).next())
+                .and_then(|a| a.parse().ok())
+                .unwrap_or(1);
+            Some(Member { name, attributes, ty: &body[..end], init, align, writable })
+        })()
+        .ok_or_else(|| format!("a variable in section {section} is in a form the projection does not read: {line}"))?;
+        members.entry(section).or_default().push(parsed);
+    }
+    // Weak bounds of a section nothing is in stay undefined, which reads
+    // as an empty section.
+    sections.retain(|s| members.contains_key(s) || !weak.contains(s));
+    let mut out = String::with_capacity(ir.len() + 4096);
+    let mut defined = Vec::new();
+    for line in ir.split_inclusive('\n') {
+        let text = line.trim_end_matches('\n');
+        if bound(text).is_some_and(|(s, _)| sections.contains(s)) {
+            continue;
+        }
+        let in_section = section_of(text).is_some_and(|(_, s)| sections.contains(s));
+        if !in_section {
+            out.push_str(line);
+        }
+    }
+    let empty = Vec::new();
+    for section in &sections {
+        let fields = members.get(section).unwrap_or(&empty);
+        let whole = format!("nxm_bounds_{section}");
+        let types: Vec<&str> = fields.iter().map(|m| m.ty).collect();
+        let ty = if types.is_empty() { "{}".to_string() } else { format!("{{ {} }}", types.join(", ")) };
+        let init = if fields.is_empty() {
+            "zeroinitializer".to_string()
+        } else {
+            format!("{{ {} }}", fields.iter().map(|m| format!("{} {}", m.ty, m.init)).collect::<Vec<_>>().join(", "))
+        };
+        let kind = if fields.iter().any(|m| m.writable) { "global" } else { "constant" };
+        let align = fields.iter().map(|m| m.align).max().unwrap_or(1);
+        out.push_str(&format!("@{whole} = internal {kind} {ty} {init}, align {align}\n"));
+        for (i, m) in fields.iter().enumerate() {
+            out.push_str(&format!(
+                "@{} = {}alias {}, getelementptr inbounds ({ty}, ptr @{whole}, i32 0, i32 {i})\n",
+                m.name, m.attributes, m.ty
+            ));
+        }
+        out.push_str(&format!("@__start_{section} = internal alias i8, ptr @{whole}\n"));
+        out.push_str(&format!("@__stop_{section} = internal alias i8, getelementptr ({ty}, ptr @{whole}, i32 1)\n"));
+        defined.extend([whole, format!("__start_{section}"), format!("__stop_{section}")]);
+    }
+    Ok((out, defined))
 }
 
 /// Replace `@llvm.global_ctors` and `@llvm.global_dtors` by `@nxm_ctors`
@@ -915,6 +1062,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let ir = forwarders(&ir);
     let ir = no_dependent_libraries(&ir);
     let ir = resumes(&ir);
+    let (ir, bounds) = section_bounds(&ir)?;
+    rename.extend(bounds.into_iter().map(String::into_bytes));
     let ir = weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename);
     let ir = libcalls(&ir, &rename)?;
     let (ir, labels) = asm_labels(&ir, with);
@@ -945,6 +1094,30 @@ mod tests {
         assert!(out.contains("asm sideeffect \"\\0Ap1_restorer:\\0A\\09mov $$15,%rax\\0A\\09syscall\\0A1:\\09jmp 1b\\0Aother:\\0A\", \"~{dirflag}\"()"));
         assert!(out.contains("store ptr @restorer, ptr %p"));
         assert_eq!(asm_labels("define void @f() {\n  ret void\n}\n", "p1_").1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn section_bounds_are_laid_out_in_the_module() {
+        let ir = "@__start_MAP = external constant [0 x %struct.I], align 8\n\
+                  @__stop_MAP = external constant [0 x %struct.I], align 8\n\
+                  @__start_NONE = extern_weak constant [0 x %struct.I], align 8\n\
+                  @a = dso_local constant [2 x { ptr, i32 }] [{ ptr, i32 } { ptr @.s, i32 2 }, { ptr, i32 } zeroinitializer], section \"MAP\", align 8\n\
+                  @b = internal global %struct.I { i32 1 }, section \"MAP\", align 16, !dbg !4\n\
+                  @c = global i32 0, section \"OTHER\"\n";
+        let (out, defined) = section_bounds(ir).unwrap();
+        assert_eq!(defined, ["nxm_bounds_MAP", "__start_MAP", "__stop_MAP"]);
+        let ty = "{ [2 x { ptr, i32 }], %struct.I }";
+        assert!(out.contains(&format!(
+            "@nxm_bounds_MAP = internal global {ty} {{ [2 x {{ ptr, i32 }}] [{{ ptr, i32 }} {{ ptr @.s, i32 2 }}, {{ ptr, i32 }} zeroinitializer], %struct.I {{ i32 1 }} }}, align 16\n"
+        )), "{out}");
+        assert!(out.contains(&format!("@a = dso_local alias [2 x {{ ptr, i32 }}], getelementptr inbounds ({ty}, ptr @nxm_bounds_MAP, i32 0, i32 0)\n")));
+        assert!(out.contains(&format!("@b = internal alias %struct.I, getelementptr inbounds ({ty}, ptr @nxm_bounds_MAP, i32 0, i32 1)\n")));
+        assert!(out.contains("@__start_MAP = internal alias i8, ptr @nxm_bounds_MAP\n"));
+        assert!(out.contains(&format!("@__stop_MAP = internal alias i8, getelementptr ({ty}, ptr @nxm_bounds_MAP, i32 1)\n")));
+        assert!(!out.contains("section \"MAP\""));
+        assert!(out.contains("@__start_NONE = extern_weak"));
+        assert!(out.contains("@c = global i32 0, section \"OTHER\"\n"));
+        assert!(section_bounds("@__start_X = external global i8\ndefine void @f() section \"X\" {\n").is_err());
     }
 
     #[test]

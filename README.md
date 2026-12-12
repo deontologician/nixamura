@@ -452,6 +452,12 @@ A name the module refers to but defines only as a label in a function's
 inline assembly (libpsx's signal restorer) is found in the assembly text
 and given the program's prefix there too.
 
+`__start_X` and `__stop_X`, which a linker defines around a section for
+code that gathers records from every object (systemd's error maps), have
+no linker to define them here. The section's variables become the fields
+of one variable, each old name an alias of its field, and the two symbols
+its start and end. Code placed in such a section stops the build.
+
 A library without bitcode can only be left out, which is accepted exactly
 when nothing it defines is needed. Anything else the projection cannot do
 (an `ifunc`, constructors in assembly) stops the
