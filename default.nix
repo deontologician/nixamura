@@ -45,6 +45,8 @@ let
         nixamura.assume = [ "ring0" ];
       }
     ]).config.system.build.nixamura;
+  # The appliance with nginx in source form, linked into the kernel image.
+  nginxSource = (evalNixos [ ./tests/nginx-source.nix ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   forkingTest = (evalNixos [ ./tests/forking.nix ]).config.system.build.nixamura;
   fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
@@ -128,6 +130,7 @@ in
 {
   inherit appliance;
   ring0-image = ring0.image;
+  nginx-source-image = nginxSource.image;
   bench-image = benchTest.image;
   bench-ring0-image = benchRing0.image;
   bench-builtin-image = benchBuiltin.image;
@@ -158,6 +161,10 @@ in
     # A program built from source into the kernel's link runs there and
     # calls the kernel directly.
     builtin = qemuTest "builtin" ./tests/builtin-test.sh "${benchBuiltin.image}";
+    # nginx and its libraries, compiled from source into the kernel image.
+    nginx-source =
+      qemuTest "nginx-source" ./tests/nginx-source-test.sh
+        "${nginxSource.image} ${./tests/expected-response.txt} ${./tests/boot-test.sh}";
     # Such a program forks and is restarted: each process has its own data.
     procs = qemuTest "procs" ./tests/procs-test.sh "${procsTest.image}";
     # The same image again: its descriptor-kind recipes are taken, and with

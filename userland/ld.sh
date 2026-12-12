@@ -84,7 +84,9 @@ if module "$@" 2> "$work/log"; then
         placed[$2] = 1
       next
     }
-    /^@[^ ]+ = / && / global / && $0 !~ /^@[^ ]+ = (external|extern_weak) / && $0 !~ /^@llvm\./ {
+    # Only the words before the type say whether it is writable; "global"
+    # also turns up inside string constants.
+    /^@[^ ]+ = ([a-z_()0-9]+ )*global / && $0 !~ /^@[^ ]+ = (external|extern_weak) / && $0 !~ /^@llvm\./ {
       if (match($0, / #[0-9]+(,|$)/)) {
         group = substr($0, RSTART + 1, RLENGTH - 1); sub(/,$/, "", group)
         wants[NR] = group

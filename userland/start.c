@@ -9,39 +9,54 @@ int main(int, char **, char **);
 int __libc_start_main(int (*)(int, char **, char **), int, char **,
 		      void (*)(void), void (*)(void), void (*)(void));
 
+int atexit(void (*)(void));
+
 /*
- * The module's constructors. `nixamura ir-program` turns the module's
- * llvm.global_ctors into this array; left as it was, the list would join
- * the kernel's own constructors and run once, at boot, for nobody.
+ * The module's constructors and destructors. `nixamura ir-program` turns
+ * the module's llvm.global_ctors and llvm.global_dtors into these arrays;
+ * left as they were, the lists would join the kernel's own constructors and
+ * run once, at boot, for nobody.
  */
 struct nxm_ctor {
 	int priority;
 	void (*fn)(void);
 	void *data;
 };
-extern const struct nxm_ctor nxm_ctors[];
-extern const unsigned long nxm_ctor_count;
+extern const struct nxm_ctor nxm_ctors[], nxm_dtors[];
+extern const unsigned long nxm_ctors_count, nxm_dtors_count;
 
-static int nxm_main(int argc, char **argv, char **envp)
+/* Lowest priority number first, in list order within one number. */
+static void nxm_run(const struct nxm_ctor *list, unsigned long count)
 {
 	long done = -1;
 
-	/* Lowest priority number first, in list order within one number. */
 	for (;;) {
 		long next = -1;
 		unsigned long i;
 
-		for (i = 0; i < nxm_ctor_count; i++)
-			if (nxm_ctors[i].priority > done &&
-			    (next < 0 || nxm_ctors[i].priority < next))
-				next = nxm_ctors[i].priority;
+		for (i = 0; i < count; i++)
+			if (list[i].priority > done &&
+			    (next < 0 || list[i].priority < next))
+				next = list[i].priority;
 		if (next < 0)
 			break;
-		for (i = 0; i < nxm_ctor_count; i++)
-			if (nxm_ctors[i].priority == next)
-				nxm_ctors[i].fn();
+		for (i = 0; i < count; i++)
+			if (list[i].priority == next)
+				list[i].fn();
 		done = next;
 	}
+}
+
+static void nxm_run_dtors(void)
+{
+	nxm_run(nxm_dtors, nxm_dtors_count);
+}
+
+static int nxm_main(int argc, char **argv, char **envp)
+{
+	if (nxm_dtors_count)
+		atexit(nxm_run_dtors);
+	nxm_run(nxm_ctors, nxm_ctors_count);
 	return main(argc, argv, envp);
 }
 

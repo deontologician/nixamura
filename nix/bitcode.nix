@@ -48,7 +48,7 @@ let
         # Assembly versions of what C can do, or of what must go through
         # nxm_sys(); the generic C sources take their place.
         rm src/string/x86_64/*.s src/math/x86_64/*.s src/process/x86_64/vfork.s
-        rm src/thread/x86_64/__set_thread_area.s
+        rm src/thread/x86_64/__set_thread_area.s src/ldso/x86_64/dlsym.s
         cp ${../userland/set_thread_area.c} src/thread/x86_64/__set_thread_area.c
         # No stack protector: its two symbols would be shared by every program.
         rm src/env/__stack_chk_fail.c
@@ -75,6 +75,9 @@ let
       '';
       installPhase = ''
         make install
+        # Programs for Linux include its headers; nixpkgs' own musl carries
+        # them the same way.
+        cp -rn ${pkgs.linuxHeaders}/include/* $out/include/
       ''
       + lib.optionalString direct ''
         # What stays assembly: stateless routines with no call back into C.
@@ -151,6 +154,9 @@ rec {
       ln -s "${llvm.compiler-rt.out}/lib" "$rsrc/lib"
       ln -s "${llvm.compiler-rt.out}/share" "$rsrc/share"
       echo "-resource-dir=$rsrc ${codeFlags}" >> $out/nix-support/cc-cflags
+      # Packages here are compiled by a compiler and against a C library
+      # other than the ones their warning flags were tuned for.
+      echo "-Wno-error" >> $out/nix-support/cc-cflags
       # For the link; the driver is told not to mind them when compiling.
       echo "-static -rtlib=compiler-rt -unwindlib=none -Wno-unused-command-line-argument" >> $out/nix-support/cc-cflags
     '';
@@ -158,7 +164,14 @@ rec {
 
   # dontStrip: stripping is harmless to the embedded sections only as long
   # as the strip in use leaves unknown sections alone; not relied on.
-  stdenv = pkgs.addAttrsToDerivation { dontStrip = true; } (pkgs.overrideCC pkgs.stdenv cc);
+  #
+  # Libraries are built static only: nothing here is position independent,
+  # and a shared library could not be part of a module anyway.
+  stdenv = pkgs.makeStaticLibraries stdenvPlain;
+
+  # The same without --enable-static --disable-shared, for packages whose
+  # configure script is not autoconf's and rejects them (nginx).
+  stdenvPlain = pkgs.addAttrsToDerivation { dontStrip = true; } (pkgs.overrideCC pkgs.stdenv cc);
 
   # One C source file as a program in source form at $out/bin/<name>.
   mkProgram =
@@ -178,4 +191,55 @@ rec {
         install -D -m 755 ${name} $out/bin/${name}
       '';
     };
+
+  # nixpkgs packages rebuilt in source form. Each override says what that
+  # package needed: mostly its tests, which want what the toolchain lacks (a
+  # C++ library, dlopen) or take very long to link through LTO.
+  packages = rec {
+    zlib-ng = (pkgs.zlib-ng.override {
+      inherit stdenv;
+      withZlibCompat = true;
+    }).overrideAttrs (old: {
+      # The tests use googletest, which is C++.
+      cmakeFlags = old.cmakeFlags ++ [
+        "-DZLIB_ENABLE_TESTS=OFF"
+        "-DZLIBNG_ENABLE_TESTS=OFF"
+        "-DWITH_GTEST=OFF"
+      ];
+      doCheck = false;
+      # The `bin` output held only test programs.
+      postFixup = (old.postFixup or "") + "\nmkdir -p $bin\n";
+    });
+    pcre2 = pkgs.pcre2.override { inherit stdenv; };
+    openssl = (pkgs.openssl.override {
+      inherit stdenv;
+      static = true;
+    }).overrideAttrs (old: {
+      # no-asm: its assembly would bypass the module (and the data rules).
+      configureFlags = old.configureFlags ++ [
+        "no-asm"
+        "no-tests"
+      ];
+      doCheck = false;
+    });
+    libxml2 = (pkgs.libxml2.override { inherit stdenv; }).overrideAttrs (old: {
+      # Loadable modules need dlopen.
+      configureFlags = (old.configureFlags or [ ]) ++ [ "--without-modules" ];
+      doCheck = false;
+    });
+    libxslt = (pkgs.libxslt.override { inherit stdenv libxml2; }).overrideAttrs (_: {
+      doCheck = false;
+    });
+    nginx = pkgs.nginx.override {
+      stdenv = stdenvPlain;
+      inherit
+        zlib-ng
+        pcre2
+        openssl
+        libxml2
+        libxslt
+        ;
+      withPerl = false;
+    };
+  };
 }
