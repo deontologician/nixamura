@@ -378,8 +378,10 @@ becomes nixpkgs' own musl-and-LLVM cross set with two changes made in one
 place, the standard environment. The compiler wrapper adds `-flto
 -ffat-lto-objects`, so every object holds machine code and LLVM bitcode
 side by side; the linker is a wrapper (`source/ld.sh`). Package checks are
-switched off set-wide, and `-Wno-error` is added after each package's own
-flags. The C library and the C++ runtime (libc++, libunwind) are built
+switched off set-wide, `-Wno-error` is added after each package's own
+flags, and the linker accepts a version script that names an undefined
+symbol as GNU ld does (linux-pam needs it; nixpkgs gives the flag to
+packages one at a time). The C library and the C++ runtime (libc++, libunwind) are built
 before that standard environment exists, so the same two changes are
 applied to the compilers nixpkgs builds them with; their definitions are
 otherwise untouched. The wrapper links as asked, so a build can run what
@@ -445,6 +447,10 @@ visible, and the `syscall` instructions left in its assembly. A number
 that is computed at run time makes the whole image keep every call. The
 union over the closure's programs prunes the kernel's table exactly as
 level 0 does for ordinary binaries.
+
+A name the module refers to but defines only as a label in a function's
+inline assembly (libpsx's signal restorer) is found in the assembly text
+and given the program's prefix there too.
 
 A library without bitcode can only be left out, which is accepted exactly
 when nothing it defines is needed. Anything else the projection cannot do
@@ -543,13 +549,13 @@ link; the image keeps 218 system calls), and `checks.appliance-source`:
 the example appliance itself (`appliance/configuration.nix`, unchanged)
 with nginx, CPython, bash and every other program of its closure linked
 into the kernel. It answers byte for byte as the stock NixOS baseline
-does; first response 8.6 s after QEMU starts under emulation, 221 system
-calls kept.
+does; first response 8.0 s after QEMU starts under emulation.
 
-The first three were last booted before the closure filter, the C++
-runtime rebuild and the system-call narrowing went in; only
-`source-python` and `appliance-source` have been booted on the tree as it
-is now.
+All of these, and `checks.procs` (three runs of one linked-in program,
+each with its own data across fork and restart), passed on the tree that
+introduced call-site entries. The set's linker was changed after that
+(`--undefined-version`), which rebuilds every package; they have not been
+booted again since.
 
 What it does not do yet:
 
