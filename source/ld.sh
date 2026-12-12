@@ -76,6 +76,7 @@ opt --strip-debug "$work/module.bc" -o "$work/module.stripped.bc" 2>> "$work/log
 # What had no bitcode: relocatable ELF objects without a .llvm.lto section.
 n=0
 natives=()
+incomplete=
 while IFS= read -r input; do
   # compiler-rt's helper routines are the toolchain's, like the start files:
   # the projection brings its own copy, with bitcode.
@@ -84,22 +85,40 @@ while IFS= read -r input; do
     *'('*')')
       archive=${input%%(*}
       member=${input##*(}; member=${member%)}
+      # libtool names its convenience archives relative to the build
+      # directory.
+      case "$archive" in /*) ;; *) archive=$PWD/$archive ;; esac
       n=$((n + 1))
       mkdir "$work/m$n"
-      (cd "$work/m$n" && llvm-ar x "$archive" "$member" 2> /dev/null) || continue
-      object=$work/m$n/$member
+      if (cd "$work/m$n" && llvm-ar x "$archive" "$member" 2> /dev/null) && [ -f "$work/m$n/$member" ]; then
+        object=$work/m$n/$member
+      elif [ -f "$(dirname "$archive")/$member" ]; then
+        # A thin archive holds only the path of its member.
+        object=$(dirname "$archive")/$member
+      elif [ -f "$member" ]; then
+        object=$member
+      else
+        echo "cannot read $input" >> "$work/log"
+        incomplete=1
+        continue
+      fi
       ;;
     *) object=$input ;;
   esac
-  [ -f "$object" ] || continue
+  [ -f "$object" ] || { incomplete=1; continue; }
   # ET_REL only: shared libraries are in the trace as well.
   [ "$(od -An -tu2 -j16 -N2 "$object" 2> /dev/null | tr -d ' ')" = 1 ] || continue
   if llvm-readelf -S "$object" 2> /dev/null | grep -q ' \.llvm\.lto '; then continue; fi
   natives+=("$object")
 done < "$work/trace"
 
+# Bitcode without the machine code that goes with it would be a library
+# with holes in it. If any input could not be read, the file gets neither
+# section and is one the projection reports as having no bitcode.
+[ -z "$incomplete" ] || exit 0
 sections=(--add-section ".nxm_bitcode=$work/module.stripped.bc")
-if [ "${#natives[@]}" -gt 0 ] && "$lld" -r --strip-debug -o "$work/native.o" "${natives[@]}" 2>> "$work/log"; then
+if [ "${#natives[@]}" -gt 0 ]; then
+  "$lld" -r --strip-debug -o "$work/native.o" "${natives[@]}" 2>> "$work/log" || exit 0
   sections+=(--add-section ".nxm_native=$work/native.o")
 fi
 llvm-objcopy "${sections[@]}" "$out" "$work/out" 2>> "$work/log" && cat "$work/out" > "$out"
