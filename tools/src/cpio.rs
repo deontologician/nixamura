@@ -79,14 +79,13 @@ fn number(text: &str, radix: u32, line: &str) -> Result<u64, String> {
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let (listing, target, replace) = match args {
-        [listing, target] => (listing, target, None),
-        [listing, target, replace] => (listing, target, Some(replace)),
-        _ => return Err("usage: nixamura mkcpio <initramfs.list> <out.cpio> [<replace.tsv>]".into()),
+        [listing, target, replace @ ..] => (listing, target, replace),
+        _ => return Err("usage: nixamura mkcpio <initramfs.list> <out.cpio> [<replace.tsv> ...]".into()),
     };
     // Original file -> the rewritten copy that goes into the image under
     // the original's name (`nixamura specialize` writes this).
     let mut replaced: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Some(replace) = replace {
+    for replace in replace {
         let text = fs::read_to_string(replace).map_err(|error| format!("{replace}: {error}"))?;
         let base = std::path::Path::new(replace).parent().unwrap_or(std::path::Path::new("."));
         for line in text.split('\n').filter(|line| !line.is_empty()) {

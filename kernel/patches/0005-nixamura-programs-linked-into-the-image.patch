@@ -1,0 +1,192 @@
+From: nixamura
+Subject: [PATCH] nixamura: programs linked into the image
+
+With CONFIG_NIXAMURA_BUILTIN, programs of the closure that were built to
+LLVM bitcode are linked with the kernel (kernel/nixamura/builtin.c) and make
+system calls as function calls (kernel/nixamura/direct.c).
+
+Such a program's data is part of the image, so the pointers it hands the
+kernel are kernel addresses: stop refusing them. With programs in ring 0
+the limit protected nothing.
+
+Its writable data is gathered into one range of the image (vmlinux.lds.S),
+and an address space that runs such a program maps private copies over that
+range (kernel/nixamura/pdata.c): the mm context carries the copy, fork
+duplicates it and the address space's teardown frees it. The thread pointer
+of such a program points into that range, so ARCH_SET_FS accepts it.
+
+A direct call saves no register frame. When signals, rescheduling or a
+restart are due after one, it comes in through the `syscall` instruction as
+NXM_SYS_WORK, carrying the call's number, arguments and result; present
+those to the ordinary exit path as the call that just finished, so that
+signal delivery and restarts behave as they do for any other call.
+---
+--- a/arch/x86/entry/syscall_64.c
++++ b/arch/x86/entry/syscall_64.c
+@@ -108,7 +108,17 @@
+ 	if (nxm_tracing())
+ 		nxm_trace(regs, nr, special);
+ 
+-	if (special >= 0 && nr == nxm_sc_generic[special]) {
++	if (IS_ENABLED(CONFIG_NIXAMURA_BUILTIN) && nr == NXM_SYS_WORK) {
++		/*
++		 * nixamura: a program linked into the image made a call as a
++		 * function call (kernel/nixamura/direct.c), and something must
++		 * happen before it runs again. Present that call to the exit
++		 * path as the one that just finished: its number, its result,
++		 * and its arguments where the entry code saved them.
++		 */
++		regs->orig_ax = regs->r12;
++		regs->ax = regs->r13;
++	} else if (special >= 0 && nr == nxm_sc_generic[special]) {
+ 		regs->ax = nxm_sc_call(regs, special);
+ 	} else if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
+ 		/* Invalid system call, but still a system call. */
+--- a/arch/x86/include/asm/mmu.h
++++ b/arch/x86/include/asm/mmu.h
+@@ -57,6 +57,11 @@
+ #endif
+ 
+ 	struct mutex lock;
++#ifdef CONFIG_NIXAMURA_BUILTIN
++	/* This address space's copy of linked-in programs' data, if any. */
++	void *nxm_pdata;
++#endif
++
+ 	void __user *vdso;			/* vdso base address */
+ 	const struct vdso_image *vdso_image;	/* vdso image in use */
+ 
+--- a/arch/x86/include/asm/mmu_context.h
++++ b/arch/x86/include/asm/mmu_context.h
+@@ -149,10 +149,22 @@
+  * and on mm's that are brand-new, like at execve().
+  */
+ #define init_new_context init_new_context
++#ifdef CONFIG_NIXAMURA_BUILTIN
++int nxm_pdata_dup(struct mm_struct *oldmm, struct mm_struct *mm);
++void nxm_pdata_free(struct mm_struct *mm);
++#else
++static inline int nxm_pdata_dup(struct mm_struct *oldmm, struct mm_struct *mm) { return 0; }
++static inline void nxm_pdata_free(struct mm_struct *mm) { }
++#endif
++
+ static inline int init_new_context(struct task_struct *tsk,
+ 				   struct mm_struct *mm)
+ {
+ 	mutex_init(&mm->context.lock);
++#ifdef CONFIG_NIXAMURA_BUILTIN
++	/* fork copied the parent's pointer with the rest of the mm */
++	mm->context.nxm_pdata = NULL;
++#endif
+ 
+ 	mm->context.ctx_id = atomic64_inc_return(&last_mm_ctx_id);
+ 	atomic64_set(&mm->context.tlb_gen, 0);
+@@ -178,6 +190,7 @@
+ {
+ 	destroy_context_ldt(mm);
+ 	mm_free_global_asid(mm);
++	nxm_pdata_free(mm);
+ }
+ 
+ extern void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+@@ -225,6 +238,8 @@
+ 	arch_dup_pkeys(oldmm, mm);
+ 	paravirt_enter_mmap(mm);
+ 	dup_lam(oldmm, mm);
++	if (nxm_pdata_dup(oldmm, mm))
++		return -ENOMEM;
+ 	return ldt_dup_context(oldmm, mm);
+ }
+ 
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -2636,6 +2636,12 @@
+ 		if (cpu_feature_enabled(X86_FEATURE_LAM))
+ 			USER_PTR_MAX = (1ul << 63) - PAGE_SIZE;
+ 		 */
++		/*
++		 * nixamura: a program linked into the image keeps its data in
++		 * the image, so the pointers it passes are kernel addresses.
++		 */
++		if (IS_ENABLED(CONFIG_NIXAMURA_BUILTIN))
++			USER_PTR_MAX = ULONG_MAX;
+ 		runtime_const_init(ptr, USER_PTR_MAX);
+ 
+ 		/*
+--- a/arch/x86/kernel/process_64.c
++++ b/arch/x86/kernel/process_64.c
+@@ -901,8 +901,14 @@
+ 		/*
+ 		 * Not strictly needed for %fs, but do it for symmetry
+ 		 * with %gs
++		 *
++		 * A program linked into the image keeps its thread pointer
++		 * in the image.
+ 		 */
+-		if (unlikely(arg2 >= TASK_SIZE_MAX))
++		if (!IS_ENABLED(CONFIG_NIXAMURA_BUILTIN) &&
++		    unlikely(arg2 >= TASK_SIZE_MAX))
++			return -EPERM;
++		if (unlikely(!__is_canonical_address(arg2, boot_cpu_data.x86_virt_bits)))
+ 			return -EPERM;
+ 
+ 		preempt_disable();
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -197,6 +197,21 @@
+ 		/* rarely changed data like cpu maps */
+ 		READ_MOSTLY_DATA(INTERNODE_CACHE_BYTES)
+ 
++#ifdef CONFIG_NIXAMURA_BUILTIN
++		/*
++		 * Writable data of programs linked into the image. What is
++		 * here is the initial contents; each address space that runs
++		 * such a program maps private copies over this range, so it
++		 * covers whole page-table pages.
++		 */
++		. = ALIGN(PMD_SIZE);
++		__nxm_pdata_start = .;
++		*(.nxm_pdata .nxm_pdata.*)
++		*(.nxm_pbss .nxm_pbss.*)
++		. = ALIGN(PMD_SIZE);
++		__nxm_pdata_end = .;
++#endif
++
+ 		/* End of data section */
+ 		_edata = .;
+ 	} :data
+--- a/include/linux/nixamura.h
++++ b/include/linux/nixamura.h
+@@ -14,6 +14,8 @@
+  * programs' call sites are rewritten to use these numbers.
+  */
+ #define NXM_SC_BASE	1024
++/* Not a call: the exit work after a direct call. See do_syscall_64(). */
++#define NXM_SYS_WORK	1023
+ #define NXM_SC_MAX	4096
+ 
+ #ifdef CONFIG_NIXAMURA
+--- a/lib/strncpy_from_user.c
++++ b/lib/strncpy_from_user.c
+@@ -132,7 +132,8 @@
+ 		return retval;
+ 	}
+ 
+-	max_addr = TASK_SIZE_MAX;
++	/* nixamura: see USER_PTR_MAX in arch/x86/kernel/cpu/common.c. */
++	max_addr = IS_ENABLED(CONFIG_NIXAMURA_BUILTIN) ? ULONG_MAX : TASK_SIZE_MAX;
+ 	src_addr = (unsigned long)untagged_addr(src);
+ 	if (likely(src_addr < max_addr)) {
+ 		unsigned long max = max_addr - src_addr;
+--- a/lib/strnlen_user.c
++++ b/lib/strnlen_user.c
+@@ -105,7 +105,8 @@
+ 		return retval;
+ 	}
+ 
+-	max_addr = TASK_SIZE_MAX;
++	/* nixamura: see USER_PTR_MAX in arch/x86/kernel/cpu/common.c. */
++	max_addr = IS_ENABLED(CONFIG_NIXAMURA_BUILTIN) ? ULONG_MAX : TASK_SIZE_MAX;
+ 	src_addr = (unsigned long)untagged_addr(str);
+ 	if (likely(src_addr < max_addr)) {
+ 		unsigned long max = max_addr - src_addr;

@@ -325,8 +325,13 @@ mitigations are off in such an image; they guard a boundary that is gone.
 
 What changes in the kernel:
 
-- The kernel tells its own code from a program's by address, where it used
-  to look at the privilege bits of the saved code segment.
+- The privilege bits of a saved code segment no longer say whose code was
+  interrupted, so a per-CPU flag does: it is set on every way into the
+  kernel and cleared on every way out. An interrupt or exception that
+  arrives while it is clear has its saved frame marked as a user frame, and
+  the kernel's own tests then work as written. The flag is used, where an
+  address test would be simpler, so that program code may live inside the
+  kernel image (see "Programs in source form").
 - Nothing swaps GS on the way in or out, and a system call returns with a
   jump.
 - A ring-0 program gets no stack switch when an interrupt arrives, and its
@@ -343,23 +348,96 @@ times loops of three cheap calls with the timestamp counter under
 
 | Call | Ring 3 | Ring 3, `mitigations=off` | Ring 0 |
 | --- | --- | --- | --- |
-| `getppid` | 186 | 186 | 165 |
-| `read`, 1 byte from `/dev/zero` | 362 | 359 | 338 |
-| `write`, 1 byte to `/dev/null` | 324 | 321 | 298 |
+| `getppid` | 186 | 186 | 167 |
+| `read`, 1 byte from `/dev/zero` | 362 | 359 | 340 |
+| `write`, 1 byte to `/dev/null` | 324 | 321 | 300 |
 
 Instructions per call, round trip from the program. Two cautions. The
 emulated CPU is not affected by the bugs the mitigations address, and an
 instruction count gives `swapgs`, `sysret` and a page-table switch the
 weight of one instruction each, so the table understates what real hardware
 would show. And most of a call's cost is untouched: a `getppid` whose work
-is about ten instructions still takes 165, spent saving and restoring
+is about ten instructions still takes 167, spent saving and restoring
 registers, in the generic entry and exit work, and in dispatch. Removing
-that needs the program and the kernel compiled as one program, which is not
-built.
+that needs the program and the kernel compiled as one program; the next
+section is the first slice of it.
 
 Not handled: a service that loads the GS segment register or calls through
 the legacy vsyscall page (the assumption says so), and more than one CPU has
 not been tried.
+
+## Programs in source form
+
+A program can be compiled into the kernel's own link. This is the first
+slice of it: it works for a C program built with the helper below, and
+nothing in the stock-module corpus is built this way yet.
+
+`config.system.build.nixamura.bitcode.mkProgram { name; src; }`
+(`nix/bitcode.nix`) compiles one C file and musl into a single LLVM bitcode
+module. Everything in it is internal except one entry point, and every name
+it defines carries a prefix of its own, because inside the one object the
+link produces a kernel call to `memset` would otherwise bind to the
+program's. That module is the file a unit's `ExecStart` names. The image
+build finds such files in the closure (`nixamura programs`), adds them to
+the kernel's LTO link, and leaves a stub in the root filesystem; a small
+binary format handler (`kernel/nixamura/builtin.c`) starts the linked-in
+entry point when the stub is executed. It needs `nixamura.ring0`.
+
+musl's system-call primitive is replaced by a call to `nxm_sys()`
+(`kernel/nixamura/direct.c`), which the link inlines into the program. With
+a constant call number what remains at the call site is: mark the CPU as in
+the kernel, switch to the task's kernel stack, call that one handler,
+switch back, test for pending work. The stack switch stays because kernel
+code that sleeps leaves entries on its stack for other tasks to follow, and
+a program's stack is mapped in its own address space only. For the same
+reason the handler is called, where one might hope to see it inlined into
+the program's body. Calls that need the caller's saved registers (`clone`,
+`execve`, `exit`, signal return and a few more), and the path that delivers
+signals or reschedules after a call, still go through the `syscall`
+instruction.
+
+A program's code and constants sit in the kernel image and are shared.
+Its writable data cannot be: two processes of one program, or a process and
+its restarted successor, each need their own. The build sends that data to
+sections of its own, the kernel's linker script gathers them into one
+range, and what the image holds there is only the initial contents. Each
+address space that runs such a program maps private pages over the same
+addresses (`kernel/nixamura/pdata.c`), so the code, which names its data by
+absolute address, is the same for every process. The range is in the kernel
+half, where all address spaces share their page tables, so the tables on
+the way to it are copied for that address space. `tests/procs.nix`
+(`checks.procs`) forks and exits under `Restart=always` and requires that
+the child's writes stay in the child and that every run starts from the
+initial values.
+
+The benchmark from the previous section, built this way
+(`tests/bench-builtin.nix`, `nix-build -A checks.builtin`):
+
+| Call | Ring 3 | Ring 0 | Linked into the kernel |
+| --- | --- | --- | --- |
+| `getppid` | 186 | 167 | 55 |
+| `read`, 1 byte from `/dev/zero` | 362 | 340 | 253 |
+| `write`, 1 byte to `/dev/null` | 324 | 300 | 213 |
+
+Instructions per call under emulation, with the cautions given above. The
+saving is the entry and exit path, about 110 instructions a call here; the
+work inside `read` and `write` is unchanged.
+
+What this slice does not do:
+
+- The private data pages are not in any VMA. Ordinary system calls copy
+  through the address and work; the few that pin user pages (direct I/O,
+  `vmsplice`, `process_vm_readv` and the like) fail on a pointer into the
+  program's static data. `fork` copies the pages eagerly, all programs'
+  data at once, and the range is rounded up to 2 MiB.
+- Only C programs that build against musl as one module. No constructors,
+  no thread-local variables, no thread cancellation; the build fails on the
+  first two. nginx and Python are not built this way.
+- The system-call set of an image that holds such a program is not
+  narrowed: the analysis reads machine code, and marks the set open when it
+  meets a bitcode program. Levels 1 and 2 do not apply to its calls.
+- Nothing replaces the hardware boundary with compiled-in checks. A
+  linked-in program is trusted exactly as ring 0 is.
 
 ## Results
 
@@ -550,6 +628,7 @@ appliance/           the example appliance and its hello-world server
 nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
 nix/default.nix      facts -> analysis -> plan -> residual -> image
+nix/bitcode.nix      programs in source form: musl and a C program as one bitcode module
 default.nix          plain-Nix entry point for the example and tests
 flake.nix            optional wrapper around default.nix
 nix/baseline-vm.nix  stock NixOS guest used as the baseline
@@ -567,8 +646,10 @@ kernel/nixamura/     in-kernel code compiled into every image
   trace.c            the snapshot boot's recording; guard injection
   recipes.c          level-2 recipes
   report.c           hit and miss counters
-kernel/patches/      three kernel patches: PID 1 hook, LTO keep list,
-                     dispatch of specialized entries
+  direct.c, builtin.c   system calls as function calls; starting a linked-in program
+userland/            what replaces parts of musl for a program linked into the kernel
+kernel/patches/      five kernel patches: PID 1 hook, LTO keep list,
+                     dispatch of specialized entries, ring 0, linked-in programs
 tests/               QEMU boot tests and their closures
 ```
 
@@ -611,6 +692,12 @@ tests/               QEMU boot tests and their closures
   show packets dropped.
 - `checks.ring0`: the example appliance with `nixamura.ring0`. Requires the
   same answer as the stock baseline.
+- `checks.builtin`: the benchmark program compiled into the kernel's link.
+  Requires its entry point in the kernel's symbol table, a clean run, and a
+  `getppid` cheap enough that it can only have been a direct call.
+- `checks.procs`: a linked-in program that forks and exits under
+  `Restart=always`. Requires each process to have its own copy of the
+  program's data.
 
 `nix-build -A smoke.<module>` boots one module of the stock-module corpus in
 `tests/smoke.nix`. The corpus is not part of `checks` because it takes a few

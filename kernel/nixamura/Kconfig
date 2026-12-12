@@ -22,3 +22,11 @@ config NIXAMURA_RING0
 	  with a jump. The kernel tells its own code from a program's by
 	  address. This gives up the hardware boundary between each program
 	  and the kernel.
+
+config NIXAMURA_BUILTIN
+	bool "Link the closure's bitcode programs into the image"
+	depends on NIXAMURA_RING0
+	help
+	  Programs of the closure that were built to LLVM bitcode are linked
+	  with the kernel and started from there. They make system calls as
+	  function calls.

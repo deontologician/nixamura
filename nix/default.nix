@@ -29,6 +29,17 @@ rec {
 
   closure = pkgs.closureInfo { rootPaths = [ facts ]; };
 
+  # Builders for programs in source form: one bitcode module per program,
+  # which the image build links into the kernel.
+  bitcode = import ./bitcode.nix {
+    inherit
+      pkgs
+      lib
+      llvm
+      tools
+      ;
+  };
+
   # The residual source: everything about the image that depends on the
   # closure, generated once at build time.
   residualFor = generate "nixamura-residual" facts "${closure}/store-paths" syscalls;
@@ -348,6 +359,7 @@ rec {
       ../kernel/patches/0002-lto-drop-what-the-closure-does-not-reach.patch
       ../kernel/patches/0003-x86-entry-dispatch-call-site-specialized-system-calls.patch
       ../kernel/patches/0004-x86-run-the-closure-s-programs-in-ring-0.patch
+      ../kernel/patches/0005-nixamura-programs-linked-into-the-image.patch
     ];
     hardeningDisable = [ "all" ];
     enableParallelBuilding = true;
@@ -430,9 +442,14 @@ rec {
           rm -f $tbl.new && cp $tbl.orig $tbl.new
           nixamura syscall-table --prune ${residual}/syscalls.keep $tbl.new
           cmp -s $tbl.new $tbl || cp $tbl.new $tbl
+          # The closure's programs in bitcode form join the link; a stub
+          # takes each one's place in the root filesystem.
+          nixamura programs --store-paths ${closure}/store-paths --out "$TMPDIR/programs"
+          cp "$TMPDIR"/programs/programs.c "$TMPDIR"/programs/programs.mk kernel/nixamura/
+          find "$TMPDIR/programs" -maxdepth 1 -name '*.o_shipped' -exec cp {} kernel/nixamura/ \;
           nixamura mkcpio ${residual}/initramfs.list nixamura.cpio ${
             lib.optionalString (special != null) "${special}/replace.tsv"
-          }
+          } "$TMPDIR/programs/replace.tsv"
           zstd -q -f -19 -T"$NIX_BUILD_CORES" nixamura.cpio -o nixamura.cpio.zst
           # An archive that did not make it into the image whole shows up
           # only at boot, as a panic: check that it decompresses to what was

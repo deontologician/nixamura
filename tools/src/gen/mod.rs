@@ -158,7 +158,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         rootfs::emit_initramfs_list(&services, &store_paths, &etc_files, &outdir, facts.get("links"), directories)?;
     let syscalls = args.syscalls.as_deref().map(read_json).transpose()?;
     let syscalls = syscalls.as_ref();
-    let config_opts = kconfig::kernel_config(&facts, &services, syscalls)?;
+    let bitcode_programs = crate::programs::find(&store_paths).len();
+    let config_opts = kconfig::kernel_config(&facts, &services, syscalls, bitcode_programs)?;
     let keep = match syscalls {
         Some(syscalls) if !py::truthy(syscalls.at("open")?) => {
             syscalls.at("numbers")?.items().iter().map(|nr| py::to_str(nr) + "\n").collect()

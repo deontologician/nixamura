@@ -7,13 +7,22 @@ between two pieces of code at one privilege level: nothing swaps GS, the
 return is a jump, and the hardware checks that kept the kernel from
 executing or touching user pages are off.
 
-What the kernel used to learn from the saved CS it now learns from the
-saved RIP: code in the lower half of the address space is a program, code
-in the upper half is the kernel. A program in ring 0 gets no stack switch
-when an interrupt arrives, and its stack may hold a red zone or not be
-mapped, so every vector that has no IST stack of its own uses one shared
-IST stack, and the entry code moves the frame off it before anything else
-runs.
+The saved CS no longer says whether a program or the kernel was
+interrupted. A per-CPU byte, nxm_kmode, does: it is zero while a program's
+own code runs. The interrupt stubs turn that into what the rest of the
+kernel expects, a frame carrying the user selectors, and set the byte; the
+return to a program clears it and puts the kernel's selectors back. Nothing
+outside the entry code changes its test for user mode. The byte, not an
+address range, is what tells the two apart, so that a program's code may
+later be linked into the kernel image.
+
+A program in ring 0 gets no stack switch when an interrupt arrives, and its
+stack may hold a red zone or not be mapped, so every vector that has no IST
+stack of its own uses one shared IST stack, and the entry code moves the
+frame off it before anything else runs.
+
+#NMI, #MC, #DB and #DF do not mark their frames and so treat every context
+as the kernel's; a debugger single-stepping a program is not supported.
 
 This removes the hardware boundary between each program and the kernel. A
 program can read and write kernel memory and execute privileged
@@ -40,30 +49,38 @@ that goes through its entry points.
  	depends on !X86_UMIP
 --- a/arch/x86/entry/entry_64.S
 +++ b/arch/x86/entry/entry_64.S
-@@ -84,11 +84,34 @@
+@@ -84,11 +84,45 @@
   * with them due to bugs in both AMD and Intel CPUs.
   */
  
 +/*
-+ * FROM_KERNEL_TEST cs_offset: ZF set if the frame whose CS slot is at
-+ * cs_offset(%rsp) was saved in kernel code.
-+ *
 + * nixamura (CONFIG_NIXAMURA_RING0): programs run in ring 0 with the
 + * kernel's GS base always in place, so nothing swaps GS on the way in or
-+ * out, and a frame is the kernel's when its RIP is in the upper half.
++ * out. The saved CS no longer says who was interrupted; the per-CPU byte
++ * nxm_kmode does: zero while a program's own code runs. The entry stubs
++ * turn it into what the rest of the kernel expects, a frame whose CS and
++ * SS are the user selectors, and the return to a program turns it back.
++ *
++ * #NMI, #MC, #DB and #DF do not mark their frames: they treat every
++ * context as the kernel's, run on their own stacks and return directly.
 + */
 +#ifdef CONFIG_NIXAMURA_RING0
-+.macro FROM_KERNEL_TEST cs
-+	cmpb	$0xff, \cs-1(%rsp)
-+.endm
 +.macro SWAPGS_AT_BOUNDARY
++.endm
++/* cs: offset from RSP of the hardware frame's CS slot. */
++.macro NXM_MARK_USER cs
++	cmpb	$0, PER_CPU_VAR(nxm_kmode)
++	jne	.Lnxm_kernel_\@
++	movq	$__USER_CS, \cs(%rsp)
++	movq	$__USER_DS, \cs+3*8(%rsp)
++	movb	$1, PER_CPU_VAR(nxm_kmode)
++.Lnxm_kernel_\@:
 +.endm
 +#else
-+.macro FROM_KERNEL_TEST cs
-+	testb	$3, \cs(%rsp)
-+.endm
 +.macro SWAPGS_AT_BOUNDARY
 +	swapgs
++.endm
++.macro NXM_MARK_USER cs
 +.endm
 +#endif
 +
@@ -73,10 +90,13 @@ that goes through its entry points.
  
 -	swapgs
 +	SWAPGS_AT_BOUNDARY
++#ifdef CONFIG_NIXAMURA_RING0
++	movb	$1, PER_CPU_VAR(nxm_kmode)
++#endif
  	/* tss.sp2 is scratch space. */
  	movq	%rsp, PER_CPU_VAR(cpu_tss_rw + TSS_sp2)
  	SWITCH_TO_KERNEL_CR3 scratch_reg=%rsp
-@@ -136,6 +159,23 @@
+@@ -136,6 +170,24 @@
  	 */
  syscall_return_via_sysret:
  	IBRS_EXIT
@@ -86,11 +106,12 @@ that goes through its entry points.
 +	 * RCX holds its RIP and R11 its flags (do_syscall_64 checked both, and
 +	 * that it had interrupts on). Restore the flags with interrupts still
 +	 * off, take its stack back, and jump; STI's one-instruction shadow
-+	 * keeps an interrupt from arriving on its stack with RIP in here.
++	 * keeps an interrupt from arriving before the jump.
 +	 */
 +	POP_REGS
 +	addq	$3*8, %rsp		/* orig_ax, RIP, CS */
 +	andl	$~X86_EFLAGS_IF, (%rsp)
++	movb	$0, PER_CPU_VAR(nxm_kmode)
 +	popfq
 +	popq	%rsp
 +	sti
@@ -100,64 +121,30 @@ that goes through its entry points.
  	POP_REGS pop_rdi=0
  
  	/*
-@@ -349,7 +389,7 @@
+@@ -344,6 +396,8 @@
+ 		pushq	$-1			/* ORIG_RAX: no syscall to restart */
+ 	.endif
+ 
++	NXM_MARK_USER CS-ORIG_RAX
++
+ 	.if \vector == X86_TRAP_BP
+ 		/*
  		 * If coming from kernel space, create a 6-word gap to allow the
- 		 * int3 handler to emulate a call instruction.
- 		 */
--		testb	$3, CS-ORIG_RAX(%rsp)
-+		FROM_KERNEL_TEST CS-ORIG_RAX
- 		jnz	.Lfrom_usermode_no_gap_\@
- 		.rept	6
- 		pushq	5*8(%rsp)
-@@ -407,7 +447,7 @@
- 	 * If the entry is from userspace, switch stacks and treat it as
- 	 * a normal entry.
- 	 */
--	testb	$3, CS-ORIG_RAX(%rsp)
-+	FROM_KERNEL_TEST CS-ORIG_RAX
- 	jnz	.Lfrom_usermode_switch_stack_\@
- 
- 	/* paranoid_entry returns GS information for paranoid_exit in EBX. */
-@@ -462,7 +502,7 @@
- 	 * If the entry is from userspace, switch stacks and treat it as
- 	 * a normal entry.
- 	 */
--	testb	$3, CS-ORIG_RAX(%rsp)
-+	FROM_KERNEL_TEST CS-ORIG_RAX
- 	jnz	.Lfrom_usermode_switch_stack_\@
- 
- 	/*
-@@ -572,10 +612,10 @@
+@@ -572,6 +626,13 @@
  	UNWIND_HINT_IRET_REGS
  
  .Lswapgs_and_iret:
--	swapgs
-+	SWAPGS_AT_BOUNDARY
++#ifdef CONFIG_NIXAMURA_RING0
++	/* nixamura: back to a program, which runs on the kernel's segments. */
++	movb	$0, PER_CPU_VAR(nxm_kmode)
++	movq	$__KERNEL_CS, 1*8(%rsp)
++	movq	$__KERNEL_DS, 4*8(%rsp)
++	jmp	.Lnative_iret
++#endif
+ 	swapgs
  	CLEAR_CPU_BUFFERS
  	/* Assert that the IRET frame indicates user mode. */
--	testb	$3, 8(%rsp)
-+	FROM_KERNEL_TEST 8
- 	jnz	.Lnative_iret
- 	ud2
- 
-@@ -619,7 +659,7 @@
- SYM_INNER_LABEL(restore_regs_and_return_to_kernel, SYM_L_GLOBAL)
- #ifdef CONFIG_DEBUG_ENTRY
- 	/* Assert that pt_regs indicates kernel mode. */
--	testb	$3, CS(%rsp)
-+	FROM_KERNEL_TEST CS
- 	jz	1f
- 	ud2
- 1:
-@@ -1008,14 +1048,14 @@
- 	PUSH_AND_CLEAR_REGS save_ret=1
- 	ENCODE_FRAME_POINTER 8
- 
--	testb	$3, CS+8(%rsp)
-+	FROM_KERNEL_TEST CS+8
- 	jz	.Lerror_kernelspace
- 
- 	/*
+@@ -1015,7 +1076,7 @@
  	 * We entered from user mode or we're pretending to have entered
  	 * from user mode due to an IRET fault.
  	 */
@@ -166,7 +153,7 @@ that goes through its entry points.
  	FENCE_SWAPGS_USER_ENTRY
  	/* We have user CR3.  Change to kernel CR3. */
  	SWITCH_TO_KERNEL_CR3 scratch_reg=%rax
-@@ -1056,6 +1096,15 @@
+@@ -1056,6 +1117,15 @@
  .Lerror_entry_done_lfence:
  	FENCE_SWAPGS_KERNEL_ENTRY
  	CALL_DEPTH_ACCOUNT
@@ -182,7 +169,7 @@ that goes through its entry points.
  	leaq	8(%rsp), %rax			/* return pt_regs pointer */
  	VALIDATE_UNRET_END
  	RET
-@@ -1070,7 +1119,7 @@
+@@ -1070,7 +1140,7 @@
  	 * We came from an IRET to user mode, so we have user
  	 * gsbase and CR3.  Switch to kernel gsbase and CR3:
  	 */
@@ -191,33 +178,6 @@ that goes through its entry points.
  	FENCE_SWAPGS_USER_ENTRY
  	SWITCH_TO_KERNEL_CR3 scratch_reg=%rax
  	IBRS_ENTER
-@@ -1089,7 +1138,7 @@
- SYM_CODE_START_LOCAL(error_return)
- 	UNWIND_HINT_REGS
- 	DEBUG_ENTRY_ASSERT_IRQS_OFF
--	testb	$3, CS(%rsp)
-+	FROM_KERNEL_TEST CS
- 	jz	restore_regs_and_return_to_kernel
- 	jmp	swapgs_restore_regs_and_return_to_usermode
- SYM_CODE_END(error_return)
-@@ -1150,7 +1199,7 @@
- 	/* Use %rdx as our temp variable throughout */
- 	pushq	%rdx
- 
--	testb	$3, CS-RIP+8(%rsp)
-+	FROM_KERNEL_TEST CS-RIP+8
- 	jz	.Lnmi_from_kernel
- 
- 	/*
-@@ -1164,7 +1213,7 @@
- 	 * stacks lest we corrupt the "NMI executing" variable.
- 	 */
- 
--	swapgs
-+	SWAPGS_AT_BOUNDARY
- 	FENCE_SWAPGS_USER_ENTRY
- 	SWITCH_TO_KERNEL_CR3 scratch_reg=%rdx
- 	movq	%rsp, %rdx
 --- a/arch/x86/entry/syscall_64.c
 +++ b/arch/x86/entry/syscall_64.c
 @@ -136,6 +136,10 @@
@@ -245,42 +205,6 @@ that goes through its entry points.
  static inline void idt_init_desc(gate_desc *gate, const struct idt_data *d)
  {
  	unsigned long addr = (unsigned long) d->addr;
---- a/arch/x86/include/asm/ptrace.h
-+++ b/arch/x86/include/asm/ptrace.h
-@@ -210,6 +210,12 @@
- {
- #ifdef CONFIG_X86_32
- 	return ((regs->cs & SEGMENT_RPL_MASK) | (regs->flags & X86_VM_MASK)) >= USER_RPL;
-+#elif defined(CONFIG_NIXAMURA_RING0)
-+	/*
-+	 * nixamura: programs run in ring 0, so the saved CS says nothing.
-+	 * User code is whatever executes in the lower half.
-+	 */
-+	return (long)regs->ip >= 0;
- #else
- 	return !!(regs->cs & 3);
- #endif
---- a/arch/x86/include/asm/segment.h
-+++ b/arch/x86/include/asm/segment.h
-@@ -213,8 +213,18 @@
- #define __KERNEL_CS			(GDT_ENTRY_KERNEL_CS*8)
- #define __KERNEL_DS			(GDT_ENTRY_KERNEL_DS*8)
- #define __USER32_CS			(GDT_ENTRY_DEFAULT_USER32_CS*8 + 3)
-+#ifdef CONFIG_NIXAMURA_RING0
-+/*
-+ * nixamura: the closure's programs run in ring 0, on the kernel's own
-+ * segments. What tells them from the kernel is where they execute: see
-+ * user_mode().
-+ */
-+#define __USER_DS			__KERNEL_DS
-+#define __USER_CS			__KERNEL_CS
-+#else
- #define __USER_DS			(GDT_ENTRY_DEFAULT_USER_DS*8 + 3)
- #define __USER_CS			(GDT_ENTRY_DEFAULT_USER_CS*8 + 3)
-+#endif
- #define __CPUNODE_SEG			(GDT_ENTRY_CPUNODE*8 + 3)
- 
- #endif
 --- a/arch/x86/kernel/cpu/common.c
 +++ b/arch/x86/kernel/cpu/common.c
 @@ -366,6 +366,9 @@
@@ -305,7 +229,7 @@ that goes through its entry points.
  	if (cpu_has(c, X86_FEATURE_SMAP))
  		cr4_set_bits(X86_CR4_SMAP);
  }
-@@ -2327,6 +2335,30 @@
+@@ -2327,6 +2335,34 @@
  }
  
  #ifdef CONFIG_X86_64
@@ -313,6 +237,10 @@ that goes through its entry points.
 +#define NXM_IST_SIZE	(2 * PAGE_SIZE)
 +DEFINE_PER_CPU_PAGE_ALIGNED(char [NXM_IST_SIZE], nxm_ist_stack);
 +bool nxm_ist_ready __ro_after_init;
++
++/* Zero while a program's own code runs on this CPU: see entry_64.S. */
++DEFINE_PER_CPU(u8, nxm_kmode) = 1;
++EXPORT_PER_CPU_SYMBOL_GPL(nxm_kmode);
 +
 +/*
 + * Called by error_entry for a frame saved in kernel code. If it lies on the
@@ -336,7 +264,7 @@ that goes through its entry points.
  static inline void tss_setup_ist(struct tss_struct *tss)
  {
  	/* Set up the per-CPU TSS IST stacks */
-@@ -2336,6 +2368,10 @@
+@@ -2336,6 +2372,10 @@
  	tss->x86_tss.ist[IST_INDEX_MCE] = __this_cpu_ist_top_va(MCE);
  	/* Only mapped when SEV-ES is active */
  	tss->x86_tss.ist[IST_INDEX_VC] = __this_cpu_ist_top_va(VC);
@@ -367,23 +295,6 @@ that goes through its entry points.
  		write_idt_entry(idt, t->vector, &desc);
  		if (sys)
  			set_bit(t->vector, system_vectors);
---- a/arch/x86/kernel/signal_64.c
-+++ b/arch/x86/kernel/signal_64.c
-@@ -78,8 +78,14 @@
- 	regs->r15 = sc.r15;
- 
- 	/* Get CS/SS and force CPL3 */
-+#ifdef CONFIG_NIXAMURA_RING0
-+	/* nixamura: programs run on the kernel's segments. */
-+	regs->cs = __USER_CS;
-+	regs->ss = __USER_DS;
-+#else
- 	regs->cs = sc.cs | 0x03;
- 	regs->ss = sc.ss | 0x03;
-+#endif
- 
- 	regs->flags = (regs->flags & ~FIX_EFLAGS) | (sc.flags & FIX_EFLAGS);
- 	/* disable syscall checks */
 --- a/arch/x86/kernel/traps.c
 +++ b/arch/x86/kernel/traps.c
 @@ -1572,6 +1572,10 @@

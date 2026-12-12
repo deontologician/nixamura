@@ -57,6 +57,8 @@ let
         nixamura.assume = [ "ring0" ];
       }
     ]).config.system.build.nixamura;
+  benchBuiltin = (evalNixos [ ./tests/bench-builtin.nix ]).config.system.build.nixamura;
+  procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
@@ -128,6 +130,8 @@ in
   ring0-image = ring0.image;
   bench-image = benchTest.image;
   bench-ring0-image = benchRing0.image;
+  bench-builtin-image = benchBuiltin.image;
+  procs-image = procsTest.image;
   inherit (nixamura)
     facts
     residual
@@ -151,6 +155,11 @@ in
     ring0 =
       qemuTest "ring0" ./tests/boot-test.sh
         "${ring0.image}/bzImage ${./tests/expected-response.txt}";
+    # A program built from source into the kernel's link runs there and
+    # calls the kernel directly.
+    builtin = qemuTest "builtin" ./tests/builtin-test.sh "${benchBuiltin.image}";
+    # Such a program forks and is restarted: each process has its own data.
+    procs = qemuTest "procs" ./tests/procs-test.sh "${procsTest.image}";
     # The same image again: its descriptor-kind recipes are taken, and with
     # every guard forced to miss it still answers as the baseline does.
     level2 =

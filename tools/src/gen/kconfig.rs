@@ -76,6 +76,7 @@ pub fn kernel_config(
     facts: &Json,
     services: &[Service],
     syscalls: Option<&Json>,
+    bitcode_programs: usize,
 ) -> Result<Vec<ConfigOption>, String> {
     let net = facts.at("network")?;
     let iface = net.at("interface")?;
@@ -112,7 +113,16 @@ pub fn kernel_config(
     if ring0 {
         // One trust domain: the mitigations guard a boundary that is gone.
         need("NIXAMURA_RING0", "y", "nixamura.ring0: services run in ring 0");
+        if bitcode_programs > 0 {
+            need("NIXAMURA_BUILTIN", "y", "the closure has programs in bitcode form: they are linked into the image");
+        }
     } else {
+        if bitcode_programs > 0 {
+            return Err(format!(
+                "the closure has {bitcode_programs} program(s) in bitcode form, which are linked into the kernel image \
+                 and run in ring 0; that needs nixamura.ring0 = true"
+            ));
+        }
         need("CPU_MITIGATIONS", "y", "CPU vulnerability mitigations, as in a distribution kernel");
         for name in py::split(X86_MITIGATIONS) {
             need(&format!("MITIGATION_{name}"), "y", "CPU vulnerability mitigations, as in a distribution kernel");
