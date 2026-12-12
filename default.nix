@@ -92,7 +92,16 @@ let
     system.stateVersion = "25.11";
   };
   smokeCorpus = import ./tests/smoke.nix;
-  smoke = builtins.mapAttrs (
+  smoke = smokeWith [ ];
+  # The same corpus with every program of each closure in source form.
+  smoke-source = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
+  smokeWith = extra: builtins.mapAttrs (
     name: spec:
     let
       modules = [
@@ -102,7 +111,7 @@ let
           networking.hostName = "smoke-${name}";
           nixamura.services = spec.roots or [ name ];
         }
-      ];
+      ] ++ extra;
       needed = (evalNixos modules).config.system.build.nixamura.assumptionIds;
       built =
         (evalNixos (modules ++ [ { nixamura.assume = needed; } ])).config.system.build.nixamura;
@@ -159,7 +168,7 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
-  inherit smoke;
+  inherit smoke smoke-source;
   fixed-test = fixedTest;
   deep-test = deepTest;
   redis-test = redisTest;

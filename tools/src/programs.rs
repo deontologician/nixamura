@@ -45,9 +45,12 @@ pub fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
     }
 }
 
-/// Whether a file is a dynamically linked executable, and if so whether it
-/// carries the bitcode of its link (source/ld.sh): Some(true) for a program
-/// the projection can take, Some(false) for one it cannot.
+/// Whether a file is a program, and if so whether the projection can take
+/// it: Some(true) for a dynamically linked executable that carries the
+/// bitcode of its link (source/ld.sh), Some(false) for any other
+/// executable (one without bitcode, or a statically linked one, which is
+/// what compilers that do not go through this set's linker produce), None
+/// for a file that is not a program at all, shared libraries included.
 pub fn stock(path: &Path) -> Option<bool> {
     let mut head = [0u8; 20];
     {
@@ -60,10 +63,18 @@ pub fn stock(path: &Path) -> Option<bool> {
     }
     let elf = Elf::parse(std::fs::read(path).ok()?)?;
     let has = |name: &str| elf.shdrs.iter().any(|s| elf.section_name(s) == name);
-    if !has(".interp") {
-        return None;
+    if elf.has_interp() {
+        return Some(has(".nxm_bitcode"));
     }
-    Some(has(".nxm_bitcode"))
+    // No interpreter: a static executable, a static position-independent
+    // one (marked as such in its dynamic section), or a shared library.
+    const ET_EXEC: u16 = 2;
+    const DF_1_PIE: u64 = 0x0800_0000;
+    let pie = elf.dynamic().iter().any(|(tag, value)| *tag == crate::elf::DT_FLAGS_1 && value & DF_1_PIE != 0);
+    if elf.kind == ET_EXEC || pie {
+        return Some(false);
+    }
+    None
 }
 
 /// `nixamura source-programs --store-paths <file>`: the closure's
@@ -93,7 +104,7 @@ pub fn list_main(args: &[String]) -> Result<(), String> {
     }
     if !without.is_empty() {
         return Err(format!(
-            "these programs in the closure carry no bitcode, so they were not built by the source-form package set:\n  {}",
+            "these programs in the closure cannot be linked into the image: they carry no bitcode, or are statically linked, so they were not linked by the source-form package set's linker:\n  {}",
             without.join("\n  ")
         ));
     }
