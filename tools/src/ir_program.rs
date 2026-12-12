@@ -315,20 +315,88 @@ pub fn place_data(ir: &str) -> Result<String, String> {
 /// for programs linked long ago; a program linked today never binds to it,
 /// so in a module where every reference is already resolved the directive
 /// only names a function this tool is about to rename. Those are dropped.
-/// A default version (`@@`) defines the name programs do bind to, which
-/// would need an alias here: refused until something needs it.
+/// A default version (`@@`) defines the name programs do bind to: every
+/// reference to that name becomes a reference to the function, and the
+/// name's declaration goes.
 pub fn symbol_versions(ir: &str) -> Result<String, String> {
+    // name -> the function that is its default version.
+    let mut defaults: Vec<(String, String)> = Vec::new();
+    for line in ir.lines() {
+        let Some(rest) = line.strip_prefix("module asm \".symver ") else { continue };
+        let Some((implementation, versioned)) = rest.trim_end_matches('"').split_once(',') else {
+            return Err(format!("a symbol version that was not understood: {line}"));
+        };
+        if let Some((name, _)) = versioned.trim().split_once("@@") {
+            defaults.push((name.to_string(), implementation.trim().to_string()));
+        }
+    }
+    let is_named = |line: &str, name: &str| {
+        line.find('@').is_some_and(|at| {
+            let rest = &line[at + 1..];
+            rest.strip_prefix(name).is_some_and(|after| !after.bytes().next().is_some_and(ident_byte))
+        })
+    };
+    for (name, implementation) in &defaults {
+        for line in ir.lines() {
+            let defines = (line.starts_with("define ") && is_named(line, name))
+                || (line.starts_with('@') && is_named(line, name) && !line.contains(" = external ") && !line.contains(" = extern_weak "));
+            if defines {
+                return Err(format!("{name} is defined, and is also the default version of {implementation}"));
+            }
+        }
+    }
     let mut out = String::with_capacity(ir.len());
     for line in ir.split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("module asm \".symver ") {
-            if rest.contains("@@") {
-                return Err(format!("a default symbol version is not supported yet: {}", line.trim_end()));
-            }
+        if line.starts_with("module asm \".symver ") {
             continue;
         }
-        out.push_str(line);
+        // The declaration of a name that is now another function's.
+        let declares = line.starts_with("declare ") || (line.starts_with('@') && line.contains(" = external "));
+        if declares && defaults.iter().any(|(name, _)| is_named(line, name)) {
+            continue;
+        }
+        if defaults.is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        let mut quoted = false;
+        while let Some(at) = rest.find(|c| c == '@' || c == '"') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            if rest.starts_with('"') {
+                quoted = !quoted;
+                out.push('"');
+                rest = &rest[1..];
+                continue;
+            }
+            let len = rest[1..].bytes().take_while(|&b| ident_byte(b)).count();
+            let name = &rest[1..1 + len];
+            match defaults.iter().find(|(n, _)| !quoted && n == name) {
+                Some((_, implementation)) => {
+                    out.push('@');
+                    out.push_str(implementation);
+                }
+                None => out.push_str(&rest[..1 + len]),
+            }
+            rest = &rest[1 + len..];
+        }
+        out.push_str(rest);
     }
     Ok(out)
+}
+
+/// `nixamura ir-versions < in.ll > out.ll`: resolve symbol versions and
+/// change nothing else. The projection runs it before it drops what the
+/// program cannot reach, because until then nothing in the module refers to
+/// the function behind a default version.
+pub fn versions_main(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("usage: nixamura ir-versions < in.ll > out.ll".into());
+    }
+    let mut ir = String::new();
+    std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
+    std::io::stdout().write_all(symbol_versions(&ir)?.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// A weak reference to a name that nothing in the program defines is null,
@@ -722,7 +790,13 @@ mod tests {
     fn old_symbol_versions_are_dropped() {
         let ir = "module asm \".symver libattr_getxattr, getxattr@ATTR_1.0\"\nmodule asm \".globl x\"\n";
         assert_eq!(symbol_versions(ir).unwrap(), "module asm \".globl x\"\n");
-        assert!(symbol_versions("module asm \".symver a, b@@V\"\n").is_err());
+        let ir = "module asm \".symver _impl_f,f@@V_2\"\n@s = constant [3 x i8] c\"@f\\00\"\ndeclare ptr @f(ptr)\ndeclare void @f2()\ndefine ptr @_impl_f(ptr %0) {\n  ret ptr %0\n}\ndefine void @g() {\n  %1 = call ptr @f(ptr null)\n  call void @f2()\n}\n";
+        let out = symbol_versions(ir).unwrap();
+        assert!(!out.contains("symver") && !out.contains("declare ptr @f("));
+        assert!(out.contains("  %1 = call ptr @_impl_f(ptr null)\n"));
+        assert!(out.contains("declare void @f2()\n") && out.contains("call void @f2()"));
+        assert!(out.contains("c\"@f\\00\""));
+        assert!(symbol_versions("module asm \".symver a, b@@V\"\ndefine void @b() {\n}\n").is_err());
     }
 
     #[test]

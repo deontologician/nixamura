@@ -448,7 +448,7 @@ level 0 does for ordinary binaries.
 
 A library without bitcode can only be left out, which is accepted exactly
 when nothing it defines is needed. Anything else the projection cannot do
-(an `ifunc`, a default symbol version, constructors in assembly) stops the
+(an `ifunc`, constructors in assembly) stops the
 image build with the program's path and the reason.
 
 **The image** (`nixamura programs`). Each program's module joins the
@@ -518,11 +518,17 @@ and a fork), `checks.source-python` (stock CPython 3.13 running a script
 that imports `math`, `struct`, `zlib`, `hashlib`, `json`, `sqlite3`,
 `threading` and `socket`: every C extension module is a `dlopen` answered
 from the build-time table, with OpenSSL, SQLite and the C++ runtime in the
-link; the image keeps 218 system calls).
+link; the image keeps 218 system calls), and `checks.appliance-source`:
+the example appliance itself (`appliance/configuration.nix`, unchanged)
+with nginx, CPython, bash and every other program of its closure linked
+into the kernel. It answers byte for byte as the stock NixOS baseline
+does; first response 8.6 s after QEMU starts under emulation, 221 system
+calls kept.
 
 The first three were last booted before the closure filter, the C++
 runtime rebuild and the system-call narrowing went in; only
-`source-python` has been booted on the tree as it is now.
+`source-python` and `appliance-source` have been booted on the tree as it
+is now.
 
 What it does not do yet:
 
@@ -530,8 +536,9 @@ What it does not do yet:
   has thrown an exception in one yet: unwinding finds its tables through
   `dl_iterate_phdr`, which describes a program that is not laid out the
   way an executable is.
-- Constructors in a native object, `ifunc`s and default symbol versions
-  stop the build.
+- Constructors in a native object and `ifunc`s stop the build. Default
+  symbol versions are resolved (libxcrypt has them); a name that is both
+  defined and the default version of something else stops it.
 - The private data pages are not in any VMA. The few calls that pin user
   pages (direct I/O, `vmsplice`, `process_vm_readv`) fail on a pointer
   into a program's static data. `fork` copies the pages eagerly, all

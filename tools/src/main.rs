@@ -16,6 +16,7 @@
 //!   nixamura source-syscalls  which system calls projected programs can make
 //!   nixamura ir-program     make a linked program module fit for the kernel's link
 //!   nixamura ir-rename      prefix chosen names of a module
+//!   nixamura ir-versions    resolve the symbol versions of a module
 //!   nixamura probe          ask a running service one question (tests)
 //!
 //! Nothing here ends up in an image; the image holds the C these tools
@@ -41,7 +42,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|source-programs|source-closure|ir-program|ir-rename|source-syscalls> ...");
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|source-programs|source-closure|ir-program|ir-rename|ir-versions|source-syscalls> ...");
         return ExitCode::from(2);
     };
     let result = match command.as_str() {
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
         "source-closure" => programs::closure_main(rest),
         "ir-program" => ir_program::main(rest),
         "ir-rename" => ir_program::rename_main(rest),
+        "ir-versions" => ir_program::versions_main(rest),
         "source-syscalls" => source_syscalls::main(rest),
         other => Err(format!("unknown command '{other}'")),
     };

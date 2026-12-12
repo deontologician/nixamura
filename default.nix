@@ -65,6 +65,7 @@ let
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
   sourcePython = (evalNixos [ ./tests/source-python.nix ]).config.system.build.nixamura;
+  applianceSource = (evalNixos [ ./tests/appliance-source.nix ]).config.system.build.nixamura;
   sourceAlloc = (evalNixos [ ./tests/source-alloc.nix ]).config.system.build.nixamura;
   sourceAllocLibc =
     (evalNixos [
@@ -151,6 +152,7 @@ in
   source-shell-image = sourceShell.image;
   source-tls-image = sourceTls.image;
   source-python-image = sourcePython.image;
+  appliance-source-image = applianceSource.image;
   source-python-projected = sourcePython.projected;
   source-alloc-image = sourceAlloc.image;
   source-alloc-libc-image = sourceAllocLibc.image;
@@ -189,6 +191,11 @@ in
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
     # Stock CPython with its extension modules, which it loads with dlopen.
     source-python = qemuTest "source-python" ./tests/source-python-test.sh "${sourcePython.image}";
+    # The example appliance with all of its programs projected: it answers
+    # exactly as the stock NixOS baseline does.
+    appliance-source =
+      qemuTest "appliance-source" ./tests/boot-test.sh
+        "${applianceSource.image}/bzImage ${./tests/expected-response.txt}";
     # nginx and its libraries, compiled from source into the kernel image.
     nginx-source =
       qemuTest "nginx-source" ./tests/nginx-source-test.sh

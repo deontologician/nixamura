@@ -319,6 +319,13 @@ llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$wo
 keep=$( (echo "$entry"; cat "$work/native.wants") | paste -sd, )
 # C++ cleanup code ends in `resume`, which becomes a call of the unwinder
 # only later (nixamura ir-program), so nothing refers to it by name yet.
+# A library with symbol versions (libxcrypt) says which of its functions is
+# the default for a name in a line of assembly, which the loader would act
+# on. Callers are pointed at that function here, while it is still there.
+if llvm-dis -o - "$work/merged.bc" | grep -c '^module asm "\.symver ' > /dev/null; then
+  llvm-dis -o - "$work/merged.bc" | nixamura ir-versions | llvm-as -o "$work/merged.versions.bc"
+  mv "$work/merged.versions.bc" "$work/merged.bc"
+fi
 resumes=$(llvm-dis -o - "$work/merged.bc" | grep -c '^  resume ' || true)
 [ "$resumes" -eq 0 ] || keep=$keep,_Unwind_Resume
 opt -passes='internalize,globaldce' -internalize-public-api-list="$keep" "$work/merged.bc" -o "$work/internal.bc"

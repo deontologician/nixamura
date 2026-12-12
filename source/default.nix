@@ -4,8 +4,10 @@
 # library carries the bitcode of its whole link (see ld.sh). Packages are
 # otherwise compiled, linked and installed exactly as nixpkgs says.
 #
-# Nothing here is per package. The two set-wide decisions:
+# Nothing here is per package. The set-wide decisions:
 #
+#   - A package's list of what its output may refer to also admits the
+#     compiler's runtime libraries.
 #   - Check phases are off. They test files that are not what ends up in an
 #     image (the projection links everything again), and in this
 #     configuration several fail for reasons that have nothing to do with it.
@@ -119,11 +121,33 @@ let
             };
           }
         );
+      unchecked = buildPackages.stdenvAdapters.addAttrsToDerivation {
+        doCheck = false;
+        doInstallCheck = false;
+      } (baseStdenv.override { inherit cc; });
+      # The libraries the compiler links into everything it builds (libc++,
+      # compiler-rt, libunwind). A package that lists what its output may
+      # refer to (python3Minimal does) lists the C library and GCC's runtime
+      # and not these, which stops it in nixpkgs' own LLVM cross set too.
+      # (Every output of each: the wrapper names their development outputs,
+      # a program refers to the libraries.)
+      runtime = lib.concatMap (p: map (output: p.${output}) (p.outputs or [ "out" ])) (
+        cc.depsTargetTargetPropagated or [ ]
+      );
     in
-    buildPackages.stdenvAdapters.addAttrsToDerivation {
-      doCheck = false;
-      doInstallCheck = false;
-    } (baseStdenv.override { inherit cc; });
+    unchecked.override (old: {
+      mkDerivationFromStdenv =
+        self: args:
+        (old.mkDerivationFromStdenv self args).overrideAttrs (
+          attrs:
+          lib.optionalAttrs (attrs ? allowedReferences) {
+            allowedReferences = attrs.allowedReferences ++ runtime;
+          }
+          // lib.optionalAttrs (attrs ? allowedRequisites) {
+            allowedRequisites = attrs.allowedRequisites ++ runtime;
+          }
+        );
+    });
   crossOverlays = [
     (final: prev: {
       # How nix/default.nix knows that a closure is to be projected.
