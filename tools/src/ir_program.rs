@@ -150,11 +150,12 @@ pub fn libcalls(ir: &str, defined: &HashSet<Vec<u8>>) -> Result<String, String> 
                     continue;
                 }
                 let function = format!("{name}{suffix}");
+                // Not in the module: a static link takes a C library member
+                // only for a name something asks for, and an intrinsic asks
+                // for none. The call the code generator makes then finds
+                // the image's shared copy (source/runtime.sh).
                 if !defined.contains(function.as_bytes()) {
-                    return Err(format!(
-                        "the program uses {} but its C library has no {function}",
-                        &intrinsic[1..intrinsic.len() - 1]
-                    ));
+                    continue;
                 }
                 line = line.replace(&intrinsic, &format!("@{function}("));
             }
@@ -727,7 +728,8 @@ mod tests {
         assert!(out.contains("%a = tail call double @ceil(double %x)\n"));
         assert!(out.contains("%b = call float @floorf(float %y)\n"));
         assert!(out.contains("@llvm.sqrt.f64"));
-        assert!(libcalls("  %a = call double @llvm.log10.f64(double %x)\n", &defined).is_err());
+        let absent = "  %a = call double @llvm.log10.f64(double %x)\n";
+        assert_eq!(libcalls(absent, &defined).unwrap(), absent);
     }
 
     #[test]

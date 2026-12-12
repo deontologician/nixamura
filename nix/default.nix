@@ -77,6 +77,7 @@ rec {
             in
             "${rt}/lib/linux/libclang_rt.builtins-x86_64.a";
           START = ../userland/start.c;
+          DL = ../userland/dl.c;
           TARGET = hostPkgs.stdenv.hostPlatform.config;
         }
         ''
@@ -86,6 +87,12 @@ rec {
           n=0
           nixamura source-programs --store-paths ${closure}/store-paths > programs
           export LIBC_CACHE=$PWD/libc-cache
+          # Every shared object of the closure: what a program that calls
+          # dlopen could be asked to load.
+          while IFS= read -r path; do
+            find "$path" -type f -name '*.so*'
+          done < ${closure}/store-paths | sort > plugins
+          export PLUGINS=$PWD/plugins
           ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
           while IFS= read -r program; do
             bash ${../source/project.sh} "$program" "$out/$n" 2>&1 | { grep -v '^ir-program: ' || true; }

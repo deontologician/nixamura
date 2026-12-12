@@ -5,7 +5,8 @@
 # Environment: MUSL (the C library's package, for lib/libc.a), BUILTINS
 # (compiler-rt's builtins archive, built with bitcode), START
 # (userland/start.c), TARGET, and optionally ALLOCATOR (a shared library
-# whose malloc replaces the C library's).
+# whose malloc replaces the C library's), and DL (userland/dl.c) with
+# PLUGINS (a file listing the closure's shared objects) for dlopen.
 # On PATH: clang, the LLVM tools, ld.lld, nixamura.
 #
 # The executable is one a stock package build produced; source/ld.sh left
@@ -46,7 +47,9 @@ dynamic() { llvm-readelf -d "$1" | sed -n "s/.*($2).*\[\(.*\)\]/\1/p"; }
 queue=("$exe")
 loaded=()
 unused=()
+plugins=()
 i=0
+load_queue() {
 while [ "$i" -lt "${#queue[@]}" ]; do
   file=${queue[$i]}
   i=$((i + 1))
@@ -61,11 +64,23 @@ while [ "$i" -lt "${#queue[@]}" ]; do
       if [ -f "$dir/$name" ]; then found=$(realpath "$dir/$name"); break; fi
     done
     [ -n "$found" ] || die "$file names $name, which is not on its RUNPATH"
+    # Taken earlier as something to dlopen, and now something links
+    # against it: it is one of the program's libraries after all.
+    case " ${plugins[*]:-} " in
+      *" $found "*)
+        kept=()
+        for plugin in "${plugins[@]}"; do [ "$plugin" = "$found" ] || kept+=("$plugin"); done
+        plugins=("${kept[@]}")
+        loaded+=("$found")
+        ;;
+    esac
     case " ${queue[*]} " in *" $found "*) continue ;; esac
     queue+=("$found")
     loaded+=("$found")
   done < <(dynamic "$file" NEEDED)
 done
+}
+load_queue
 
 # The allocator, when one replaces the C library's: a shared library that
 # defines malloc and its family. It comes after the program's own libraries
@@ -76,6 +91,130 @@ if [ -n "${ALLOCATOR:-}" ]; then
   llvm-readelf -S --wide "$allocator" | grep -q ' \.nxm_bitcode ' \
     || die "the allocator $ALLOCATOR carries no bitcode"
   case " ${loaded[*]} " in *" $allocator "*) ;; *) loaded+=("$allocator") ;; esac
+fi
+
+# dlopen. A program that imports it may load, at run time, any shared
+# object it can find. Which ones is not knowable here, so the answer is
+# the loader's own test, applied to every shared object of the closure
+# (PLUGINS lists them): one whose undefined symbols this program, its
+# libraries, the object's own libraries and the C library can supply could
+# be loaded, and is built in. The libraries it names join the program's.
+# Its own names stay its own, as with RTLD_LOCAL: its module is internalized
+# down to one descriptor, which userland/dl.c finds by path.
+dynsyms() { llvm-nm -D "$1" "$2" 2> /dev/null | awk '{ print $NF }' | sed 's/@.*//' | sort -u; }
+imports=$(for file in "${queue[@]}"; do llvm-nm -D --undefined-only "$file" 2> /dev/null || true; done)
+if [ -n "${PLUGINS:-}" ] && [ -n "${DL:-}" ] && [[ $imports == *" dlopen"* ]]; then
+  dynsyms --defined-only "$MUSL/lib/libc.so" > "$work/provided"
+  for file in "${queue[@]}"; do dynsyms --defined-only "$file"; done | sort -u -o "$work/provided" - "$work/provided"
+  while IFS= read -r candidate; do
+    candidate=$(realpath "$candidate")
+    case " ${queue[*]} " in *" $candidate "*) continue ;; esac
+    llvm-readelf -S --wide "$candidate" 2> /dev/null | grep -q ' \.nxm_bitcode ' || continue
+    # What it would bring along, without committing to it yet.
+    saved_queue=("${queue[@]}"); saved_loaded=("${loaded[@]}"); saved_plugins=("${plugins[@]}"); saved_i=$i
+    queue+=("$candidate")
+    if ! (load_queue) > /dev/null 2>&1; then
+      queue=("${saved_queue[@]}"); loaded=("${saved_loaded[@]}"); plugins=("${saved_plugins[@]}"); i=$saved_i
+      continue
+    fi
+    load_queue
+    { cat "$work/provided"; for file in "${queue[@]:${#saved_queue[@]}}"; do dynsyms --defined-only "$file"; done; } \
+      | sort -u > "$work/provided.with"
+    llvm-nm -D --undefined-only "$candidate" | awk '$1 == "U" { print $2 }' | sed 's/@.*//' | sort -u > "$work/needs"
+    if [ -n "$(comm -23 "$work/needs" "$work/provided.with")" ]; then
+      queue=("${saved_queue[@]}"); loaded=("${saved_loaded[@]}"); plugins=("${saved_plugins[@]}"); i=$saved_i
+      continue
+    fi
+    mv "$work/provided.with" "$work/provided"
+    # The candidate itself is not one of the program's libraries.
+    kept=()
+    for file in "${loaded[@]}"; do [ "$file" = "$candidate" ] || kept+=("$file"); done
+    loaded=("${kept[@]}")
+    plugins+=("$candidate")
+  done < "$PLUGINS"
+fi
+
+plugin_inputs=()
+if [ "${#plugins[@]}" -gt 0 ]; then
+  {
+    echo 'struct nxm_dl_lib;'
+    n=0
+    for plugin in "${plugins[@]}"; do echo "extern const struct nxm_dl_lib nxm_dl_lib_$n;"; n=$((n + 1)); done
+    echo 'const struct nxm_dl_lib *const nxm_dl_libs[] = {'
+    n=0
+    for plugin in "${plugins[@]}"; do echo "  &nxm_dl_lib_$n,"; n=$((n + 1)); done
+    echo '};'
+    echo "const unsigned long nxm_dl_count = $n;"
+  } > "$work/dl-table.c"
+  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -c "$work/dl-table.c" -o "$work/dl-table.bc"
+  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -c "$DL" -o "$work/dl.bc"
+  plugin_inputs+=("$work/dl.bc" "$work/dl-table.bc")
+  n=0
+  for plugin in "${plugins[@]}"; do
+    llvm-objcopy --dump-section ".nxm_bitcode=$work/plugin$n.bc" "$plugin" /dev/null
+    # Its constructors run when it is opened, not when the program starts.
+    llvm-dis "$work/plugin$n.bc" -o - | awk -v n="$n" '
+      match($0, /^@llvm\.global_(ctors|dtors) = appending global \[[0-9]+ x/) {
+        kind = ($0 ~ /^@llvm\.global_ctors/) ? "ctors" : "dtors"
+        count = $0; sub(/^[^[]*\[/, "", count); sub(/ x.*/, "", count)
+        sub(/^@llvm\.global_(ctors|dtors) = appending global/, "@nxm_dl_" kind "_" n " = constant")
+        have[kind] = count
+      }
+      { print }
+      END {
+        for (kind in want) if (!(kind in have)) {
+          print "@nxm_dl_" kind "_" n " = constant [0 x { i32, ptr, ptr }] zeroinitializer"
+          have[kind] = 0
+        }
+        for (kind in have) print "@nxm_dl_" kind "_" n "_count = constant i64 " have[kind]
+      }
+      BEGIN { want["ctors"]; want["dtors"] }' > "$work/plugin$n.ll"
+    # What it exports and really defines: the start files' _init and _fini
+    # are in its dynamic symbols too, and were never part of its module.
+    {
+      llvm-nm --defined-only --extern-only "$work/plugin$n.bc" | awk '{ print $NF }'
+      if llvm-objcopy --dump-section ".nxm_native=$work/plugin$n-native.o" "$plugin" /dev/null 2> /dev/null \
+        && [ -s "$work/plugin$n-native.o" ]; then
+        llvm-nm --defined-only --extern-only "$work/plugin$n-native.o" | awk '{ print $NF }'
+      fi
+    } | sort -u > "$work/plugin$n.defined"
+    llvm-nm -D --defined-only "$plugin" | awk '$3 !~ /@/ && $3 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { print $3, $2 }' \
+      | sort -u | join - "$work/plugin$n.defined" > "$work/plugin$n.exports"
+    {
+      cat << EOT
+struct nxm_ctor { int priority; void (*fn)(void); void *data; };
+struct nxm_dl_sym { const char *name; void *addr; };
+struct nxm_dl_lib {
+  const char *path; const struct nxm_dl_sym *syms; unsigned long sym_count;
+  const struct nxm_ctor *ctors, *dtors; const unsigned long *ctor_count, *dtor_count; int *state;
+};
+extern const struct nxm_ctor nxm_dl_ctors_$n[], nxm_dl_dtors_$n[];
+extern const unsigned long nxm_dl_ctors_${n}_count, nxm_dl_dtors_${n}_count;
+EOT
+      awk '{ if ($2 ~ /[TtWw]/) print "extern void " $1 "(void);"; else print "extern char " $1 "[];" }' \
+        "$work/plugin$n.exports"
+      echo 'static const struct nxm_dl_sym syms[] = {'
+      awk '{ print "  { \"" $1 "\", (void *)" $1 " }," }' "$work/plugin$n.exports"
+      echo '  { 0, 0 } };'
+      echo 'static int state;'
+      echo "const struct nxm_dl_lib nxm_dl_lib_$n = { \"$plugin\", syms, sizeof(syms) / sizeof(syms[0]) - 1,"
+      echo "  nxm_dl_ctors_$n, nxm_dl_dtors_$n, &nxm_dl_ctors_${n}_count, &nxm_dl_dtors_${n}_count, &state };"
+    } > "$work/plugin$n-desc.c"
+    clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -fno-builtin -w -c "$work/plugin$n-desc.c" -o "$work/plugin$n-desc.bc"
+    llvm-as "$work/plugin$n.ll" -o "$work/plugin$n.named.bc"
+    llvm-link "$work/plugin$n.named.bc" "$work/plugin$n-desc.bc" -o "$work/plugin$n.linked.bc"
+    keep_plugin=nxm_dl_lib_$n
+    if llvm-objcopy --dump-section ".nxm_native=$work/plugin$n-native.o" "$plugin" /dev/null 2> /dev/null \
+      && [ -s "$work/plugin$n-native.o" ]; then
+      # Machine code refers to the module by name; those names stay.
+      keep_plugin=$keep_plugin,$(llvm-nm --undefined-only "$work/plugin$n-native.o" | awk '{ print $NF }' | paste -sd,)
+      plugin_inputs+=("$work/plugin$n-native.o")
+    fi
+    opt -passes=internalize -internalize-public-api-list="$keep_plugin" "$work/plugin$n.linked.bc" -o "$work/plugin$n.final.bc"
+    plugin_inputs+=("$work/plugin$n.final.bc")
+    n=$((n + 1))
+  done
+  echo "project: $exe: ${#plugins[@]} shared objects built in for dlopen" >&2
 fi
 
 clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -DNXM_ENTRY="$entry" \
@@ -131,7 +270,7 @@ if [ ! -e "$cache/done" ]; then
 fi
 ld.lld -static -z muldefs --unresolved-symbols=ignore-all -e "$entry" \
   --fat-lto-objects --lto-emit-llvm --lto-O0 --trace \
-  "${inputs[@]}" --start-lib "$cache"/libc/* "$cache/$(basename "$BUILTINS" .a)"/* --end-lib \
+  "${inputs[@]}" "${plugin_inputs[@]}" --start-lib "$cache"/libc/* "$cache/$(basename "$BUILTINS" .a)"/* --end-lib \
   -o "$work/merged.bc" > "$work/trace" \
   || die "its modules do not link"
 
