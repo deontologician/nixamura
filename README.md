@@ -368,87 +368,145 @@ not been tried.
 
 ## Programs in source form
 
-A program can be compiled into the kernel's own link. This is the first
-slice of it: it works for a C program built with the helper below, and
-nothing in the stock-module corpus is built this way yet.
+With `nixamura.sourceForm = true` every program of the closure is compiled
+into the kernel's own link. Nothing about a package is written for this:
+packages are built by their stock nixpkgs definitions, and the projection
+works on what those builds leave behind.
 
-`config.system.build.nixamura.bitcode` (`nix/bitcode.nix`) is a toolchain
-for this: `stdenv` is the nixpkgs standard environment with clang wrapped
-to produce such programs, and `mkProgram { name; src; }` builds one C file
-with it. Its linker (`userland/ld.sh`) links twice. The first link gives an
-ordinary static executable, so a package's build can run what it builds.
-The second makes the same program as a single LLVM bitcode module, against
-a musl whose system calls are calls into the kernel, and stores the module
-in a section of the executable. Everything in the module is internal except
-one entry point, and every name it defines carries a prefix of its own,
-because inside the one object the kernel's link produces a kernel call to
-`memset` would otherwise bind to the program's (`nixamura ir-program`). The
-module's constructors become an array its start code runs in each process.
+**The package set** (`source/default.nix`). The configuration's `pkgs`
+becomes nixpkgs' own musl-and-LLVM cross set with two changes made in one
+place, the standard environment. The compiler wrapper adds `-flto
+-ffat-lto-objects`, so every object holds machine code and LLVM bitcode
+side by side; the linker is a wrapper (`source/ld.sh`). Package checks are
+switched off set-wide. The wrapper links as asked, so a build can run what
+it builds, and then links the same inputs a second time, stopping at the
+merged LLVM module. It stores the module in a section of the output
+(`.nxm_bitcode`), and next to it the objects that had no bitcode, which is
+hand-written assembly for the most part (`.nxm_native`). It does this for
+executables and for shared libraries, and it never fails a build: an
+output without bitcode is found later, when an image needs it.
 
-The image build finds such executables in the closure (`nixamura
-programs`), adds their modules to the kernel's LTO link, and leaves a stub
-at each path; a small binary format handler (`kernel/nixamura/builtin.c`)
-starts the linked-in entry point when the stub is executed. It needs
-`nixamura.ring0`. A program whose module could not be made, or breaks a
-rule (thread-local variables, a symbol nothing provides), carries the
-reason, and the image build fails with it.
+**The projection** (`source/project.sh`, run per program by the image
+build). It does what the dynamic loader would do at start-up, once, at
+build time. The program's `NEEDED` libraries are found through each
+file's `RUNPATH`, in the loader's order. One link then puts together the
+program's module, its libraries' modules, the allocator, and the C library
+and compiler-rt as archives, under the rules of a static link: the first
+definition of a name wins, and an archive member is taken only when
+something needs it. That last rule matters beyond size, because musl is
+written for it (a program that never cancels a thread gets no cancellation
+points). The result is one module with one visible symbol, the entry
+point, plus one native object. `nixamura ir-program --stock` then rewrites
+the module for its new surroundings:
 
-musl's system-call primitive is replaced by a call to `nxm_sys()`
-(`kernel/nixamura/direct.c`), which the link inlines into the program. With
-a constant call number what remains at the call site is: mark the CPU as in
-the kernel, switch to the task's kernel stack, call that one handler,
-switch back, test for pending work. The stack switch stays because kernel
-code that sleeps leaves entries on its stack for other tasks to follow, and
-a program's stack is mapped in its own address space only. For the same
-reason the handler is called, where one might hope to see it inlined into
-the program's body. Calls that need the caller's saved registers (`clone`,
-`execve`, `exit`, signal return and a few more), and the path that delivers
-signals or reschedules after a call, still go through the `syscall`
-instruction.
+- every name the program defines gets a prefix of its own, because in the
+  one object the kernel's link produces, a kernel call to `memset` would
+  otherwise bind to the program's;
+- musl's inline `syscall` instructions become calls to `nxm_sys()`;
+- writable data is sent to sections that are private to each address
+  space (below);
+- constructors and destructors become arrays the start code runs in each
+  process;
+- position-independent code becomes fixed-address code, stack protectors
+  are removed, and weak references to names nothing defines become null.
+
+A library without bitcode can only be left out, which is accepted exactly
+when nothing it defines is needed. Anything else the projection cannot do
+(an `ifunc`, a default symbol version, constructors in assembly) stops the
+image build with the program's path and the reason.
+
+**The image** (`nixamura programs`). Each program's module joins the
+kernel's LTO link and its native object the final link; a stub naming the
+program is left at its path, and a binary format handler
+(`kernel/nixamura/builtin.c`) starts the linked-in entry point when the
+stub is executed, scripts with `#!` lines included. Calls the code
+generator emits by plain name (`modf`, `__multi3`) resolve to one shared
+archive of the C library's math routines and compiler-rt
+(`source/runtime.sh`). It needs `nixamura.ring0`.
+
+`nxm_sys()` (`kernel/nixamura/direct.c`) is inlined into the program by
+the link. With a constant call number what remains at the call site is:
+mark the CPU as in the kernel, switch to the task's kernel stack, call
+that one handler, switch back, test for pending work. The stack switch
+stays because kernel code that sleeps leaves entries on its stack for
+other tasks to follow, and a program's stack is mapped in its own address
+space only. Calls that need the caller's saved registers (`clone`,
+`execve`, `exit`, signal return and a few more), and the path that
+delivers signals or reschedules after a call, still go through the
+`syscall` instruction.
 
 A program's code and constants sit in the kernel image and are shared.
-Its writable data cannot be: two processes of one program, or a process and
-its restarted successor, each need their own. The build sends that data to
-sections of its own, the kernel's linker script gathers them into one
-range, and what the image holds there is only the initial contents. Each
-address space that runs such a program maps private pages over the same
-addresses (`kernel/nixamura/pdata.c`), so the code, which names its data by
-absolute address, is the same for every process. The range is in the kernel
-half, where all address spaces share their page tables, so the tables on
-the way to it are copied for that address space. `tests/procs.nix`
-(`checks.procs`) forks and exits under `Restart=always` and requires that
-the child's writes stay in the child and that every run starts from the
-initial values.
+Its writable data cannot be: two processes of one program each need their
+own. The kernel's linker script gathers that data into one range, what the
+image holds there is only the initial contents, and each address space
+that runs such a program maps private pages over the same addresses
+(`kernel/nixamura/pdata.c`). User-pointer checks accept that range, and a
+futex in it is keyed as a private one.
 
-The benchmark from the previous section, built this way
-(`tests/bench-builtin.nix`, `nix-build -A checks.builtin`):
+**Thread-local variables.** The image has one thread-local segment for
+all its programs, so the linker can turn each access into a fixed offset
+from the thread pointer. The handler passes each program a program header
+describing that segment, and the program's own musl copies it for each
+thread exactly as in a static executable.
+
+**The allocator.** `nixamura.allocator` names a shared library from the
+same package set whose `malloc` family replaces the C library's in every
+program; it is merged like any other library, ahead of the C library. The
+default is mimalloc, as nixpkgs builds it. `null` keeps musl's.
+
+**Measured.** Instructions per call or operation under emulation
+(`-icount shift=0`), for the benchmark programs built by the stock
+definitions (`tests/bench-source.nix`, `tests/source-alloc.nix`):
 
 | Call | Ring 3 | Ring 0 | Linked into the kernel |
 | --- | --- | --- | --- |
-| `getppid` | 186 | 167 | 55 |
-| `read`, 1 byte from `/dev/zero` | 362 | 340 | 253 |
-| `write`, 1 byte to `/dev/null` | 324 | 300 | 213 |
+| `getppid` | 186 | 167 | 65 |
+| `read`, 1 byte from `/dev/zero` | 362 | 340 | 263 |
+| `write`, 1 byte to `/dev/null` | 324 | 300 | 223 |
 
-Instructions per call under emulation, with the cautions given above. The
-saving is the entry and exit path, about 110 instructions a call here; the
-work inside `read` and `write` is unchanged.
+| Allocator operation | musl | mimalloc |
+| --- | --- | --- |
+| `malloc` + `free`, 64 bytes | 2321 | 112 |
+| replace one of 4096 live objects, mixed sizes | 442 | 202 |
+| `calloc` + `realloc` + `free` | 1048 | 692 |
 
-What this slice does not do:
+The saving per system call is the entry and exit path, about 100
+instructions; the work inside `read` and `write` is unchanged. The ring-3
+and ring-0 columns are the same benchmark as an ordinary glibc binary.
 
-- The private data pages are not in any VMA. Ordinary system calls copy
-  through the address and work; the few that pin user pages (direct I/O,
-  `vmsplice`, `process_vm_readv` and the like) fail on a pointer into the
-  program's static data. `fork` copies the pages eagerly, all programs'
-  data at once, and the range is rounded up to 2 MiB.
-- Only C programs that build against musl as one static module. No
-  thread-local variables (the image build fails on them) and no thread
-  cancellation. Only the two test programs are built this way so far;
-  nginx and Python are not.
-- The system-call set of an image that holds such a program is not
-  narrowed: the analysis reads machine code, and marks the set open when it
-  meets a bitcode program. Levels 1 and 2 do not apply to its calls.
+**Tested** (each boots an image in QEMU): `checks.source` (the benchmark),
+`checks.source-shell` (a script in which stock bash and coreutils fork,
+exec and pipe into each other, with GMP's assembly and mimalloc in the
+link), `checks.source-tls` (thread-local variables across four threads
+and a fork).
+
+What it does not do yet:
+
+- `dlopen`. musl's static stub answers, so a program that loads plugins
+  at run time starts and then fails to load them. Python is in this
+  state: it builds and projects, and its C extension modules are not
+  reachable.
+- Libraries without bitcode are refused when used. In the set that is
+  libunwind and libc++, which come from the compiler's own bootstrap, so
+  C++ programs are out for now.
+- Constructors in a native object, `ifunc`s and default symbol versions
+  stop the build.
+- The private data pages are not in any VMA. The few calls that pin user
+  pages (direct I/O, `vmsplice`, `process_vm_readv`) fail on a pointer
+  into a program's static data. `fork` copies the pages eagerly, all
+  programs' data at once, and the range is rounded up to 2 MiB. Every
+  thread's thread-local block holds every program's variables.
+- The system-call set of such an image is not narrowed, and levels 1 and
+  2 do not apply to its calls: those analyses read machine code.
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
+- One CPU.
+
+An earlier form of this, a hand-built toolchain with a patched musl and
+per-package overrides (`nix/bitcode.nix`, `userland/ld.sh`,
+`tests/bench-builtin.nix`, `tests/procs.nix`, `tests/nginx-source.nix`),
+is still in the tree and is what `checks.builtin` and `checks.procs` run.
+It goes once nginx and Python run on the stock path.
 
 ## Results
 
@@ -639,7 +697,11 @@ appliance/           the example appliance and its hello-world server
 nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
 nix/default.nix      facts -> analysis -> plan -> residual -> image
-nix/bitcode.nix      the source-form toolchain: musl twice, linker, wrapped clang, stdenv
+source/default.nix   the source-form package set: stock nixpkgs, bitcode kept in every output
+source/ld.sh         its linker wrapper: links as asked, then once more to bitcode
+source/project.sh    one stock-built program -> one module and one native object for the kernel link
+source/runtime.sh    the archive of helper routines the code generator calls by name
+nix/bitcode.nix      the earlier hand-built source-form toolchain (to be removed)
 default.nix          plain-Nix entry point for the example and tests
 flake.nix            optional wrapper around default.nix
 nix/baseline-vm.nix  stock NixOS guest used as the baseline
@@ -658,7 +720,8 @@ kernel/nixamura/     in-kernel code compiled into every image
   recipes.c          level-2 recipes
   report.c           hit and miss counters
   direct.c, builtin.c   system calls as function calls; starting a linked-in program
-userland/            the source-form toolchain's linker, start code and musl replacements
+userland/start.c     where a linked-in program starts
+userland/            otherwise the earlier toolchain's linker and musl replacements
 kernel/patches/      five kernel patches: PID 1 hook, LTO keep list,
                      dispatch of specialized entries, ring 0, linked-in programs
 tests/               QEMU boot tests and their closures

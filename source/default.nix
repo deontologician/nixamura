@@ -59,6 +59,12 @@ let
           cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
             "-flto"
             "-ffat-lto-objects"
+            # After the package's own flags, so it wins over a -Werror
+            # there. This set is nixpkgs' musl-and-clang cross set, where
+            # warnings fire that the package was never built to be free of
+            # (nginx: a sign comparison in musl's CMSG_NXTHDR); whether they
+            # stop a build is not this set's question.
+            "-Wno-error"
           ];
         };
       });

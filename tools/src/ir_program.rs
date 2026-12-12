@@ -401,6 +401,176 @@ pub fn weak_undefined(ir: &str, defined: &HashSet<Vec<u8>>) -> String {
     out
 }
 
+/// A function that passes one of its own parameters on as the system call
+/// number is a forwarder: musl has a few (`__syscall_cp`, and behind it the
+/// function that stands in for the cancellable call when nothing cancels
+/// threads), and every blocking call goes through them. Left as calls, the
+/// number is not a constant where `nxm_sys()` is, and the kernel entry is
+/// found by table at run time. They are marked to be inlined into each
+/// caller, where the number is known; a call through an internal alias is
+/// sent to the function itself so that the inliner sees it.
+pub fn forwarders(ir: &str) -> String {
+    use std::collections::HashMap;
+    fn callee_and_first(line: &str) -> Option<(&str, &str)> {
+        // `... call <ty> @NAME(<ty> [noundef] %ARG, ...`
+        let call = line.find(" call ").or_else(|| line.strip_prefix("call ").map(|_| 0))?;
+        let at = call + line[call..].find(" @")? + 2;
+        let open = at + line[at..].find('(')?;
+        let name = &line[at..open];
+        if name.is_empty() || !name.bytes().all(ident_byte) {
+            return None;
+        }
+        let first = line[open + 1..].split(',').next()?.trim_end_matches(')');
+        let arg = first.rsplit(' ').next()?;
+        arg.starts_with('%').then_some((name, arg))
+    }
+    struct Function<'a> {
+        params: Vec<String>,
+        calls: Vec<(&'a str, &'a str)>,
+        blocked: bool,
+    }
+    let mut aliases: HashMap<&str, &str> = HashMap::new();
+    let mut blocked_groups: HashSet<&str> = HashSet::new();
+    let mut functions: HashMap<&str, Function> = HashMap::new();
+    let mut current: Option<&str> = None;
+    // Attribute groups come after the functions that name them.
+    for line in ir.lines() {
+        if let Some((group, body)) = line.strip_prefix("attributes ").and_then(|rest| rest.split_once(" = ")) {
+            if [" noinline ", " optnone ", " naked "].iter().any(|a| body.contains(a)) {
+                blocked_groups.insert(group);
+            }
+        }
+    }
+    for line in ir.lines() {
+        if let Some(rest) = line.strip_prefix('@') {
+            if let Some((name, value)) = rest.split_once(" = ") {
+                if value.contains(" alias ") && value.starts_with("internal ") {
+                    if let Some(target) = value.rsplit(" @").next() {
+                        aliases.insert(name, target.trim());
+                    }
+                }
+            }
+        } else if line.starts_with("define ") {
+            let Some(at) = line.find(" @") else { continue };
+            let Some(open) = line[at..].find('(').map(|i| at + i) else { continue };
+            let name = &line[at + 2..open];
+            let mut depth = 0usize;
+            let mut close = None;
+            for (i, c) in line[open..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else { continue };
+            let list = &line[open + 1..close];
+            let mut params = Vec::new();
+            if !list.trim().is_empty() {
+                let mut depth = 0usize;
+                let mut start = 0;
+                let mut pieces = Vec::new();
+                for (i, c) in list.char_indices() {
+                    match c {
+                        '(' | '[' | '{' | '<' => depth += 1,
+                        ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => {
+                            pieces.push(&list[start..i]);
+                            start = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                pieces.push(&list[start..]);
+                for (n, piece) in pieces.iter().enumerate() {
+                    match piece.trim().rsplit(' ').next() {
+                        Some(named) if named.starts_with('%') => params.push(named.to_string()),
+                        _ => params.push(format!("%{n}")),
+                    }
+                }
+            }
+            let tail = &line[close..];
+            let blocked = list.contains("...")
+                || tail.split(' ').any(|w| w.starts_with('#') && blocked_groups.contains(w))
+                || [" noinline", " optnone", " naked"].iter().any(|a| tail.contains(a));
+            functions.insert(name, Function { params, calls: Vec::new(), blocked });
+            current = Some(name);
+        } else if line == "}" {
+            current = None;
+        } else if let (Some(name), Some(call)) = (current, callee_and_first(line)) {
+            if let Some(function) = functions.get_mut(name) {
+                function.calls.push(call);
+            }
+        }
+    }
+    let resolve = |name: &'_ str| -> String {
+        let mut name = name.to_string();
+        for _ in 0..8 {
+            match aliases.get(name.as_str()) {
+                Some(target) => name = target.to_string(),
+                None => break,
+            }
+        }
+        name
+    };
+    let mut forward: HashSet<String> = HashSet::new();
+    forward.insert("nxm_sys".to_string());
+    loop {
+        let mut grew = false;
+        for (name, function) in &functions {
+            if function.blocked || forward.contains(*name) {
+                continue;
+            }
+            if function.calls.iter().any(|(callee, arg)| {
+                forward.contains(&resolve(callee)) && function.params.iter().any(|p| p == arg)
+            }) {
+                forward.insert(name.to_string());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    forward.remove("nxm_sys");
+    if forward.is_empty() {
+        return ir.to_string();
+    }
+    let mut out = String::with_capacity(ir.len() + 64);
+    for line in ir.split_inclusive('\n') {
+        if line.starts_with("define ") {
+            let name = line.find(" @").and_then(|at| line[at + 2..].find('(').map(|open| &line[at + 2..at + 2 + open]));
+            if name.is_some_and(|n| forward.contains(n)) && !line.contains(" alwaysinline") {
+                if let Some(brace) = line.rfind(" {") {
+                    // Function attributes go before any metadata attachment.
+                    let cut = line[..brace].find(" !").unwrap_or(brace);
+                    out.push_str(&line[..cut]);
+                    out.push_str(" alwaysinline");
+                    out.push_str(&line[cut..]);
+                    continue;
+                }
+            }
+            out.push_str(line);
+        } else if let Some((callee, _)) = callee_and_first(line) {
+            let target = resolve(callee);
+            if target != callee && forward.contains(&target) {
+                out.push_str(&line.replacen(&format!(" @{callee}("), &format!(" @{target}("), 1));
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Stack protectors are compiled out. The check they add compares a value
 /// on the stack with one in the thread's control block, found through a
 /// segment register that the kernel's code model takes to be the kernel's
@@ -466,6 +636,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let ir = if stock {
         let (ir, count) = syscalls(&ir);
         eprintln!("ir-program: {count} inline system calls became calls");
+        let ir = forwarders(&ir);
         weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename)
     } else {
         ir
@@ -503,6 +674,18 @@ mod tests {
         assert!(out.contains("  call void null()\n"));
         assert!(out.contains("ptr @have\n"));
         assert!(out.contains("ptr @_DYNAMIC2\n"));
+    }
+
+    #[test]
+    fn syscall_forwarders_are_inlined() {
+        let ir = "@cp_c = internal alias i64 (i64, i64), ptr @sccp\n@other = internal alias void (), ptr @leaf\ndefine internal i64 @sccp(i64 noundef %0, i64 noundef %1) #1 !dbg !5 {\n  %3 = tail call i64 @nxm_sys(i64 noundef %0, i64 %1, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret i64 %3\n}\ndefine internal i64 @cp(i64 noundef %0, i64 noundef %1) #1 {\n  %3 = tail call i64 @cp_c(i64 noundef %0, i64 noundef %1)\n  ret i64 %3\n}\ndefine i64 @read(i32 %0) #1 {\n  %2 = sext i32 %0 to i64\n  %3 = tail call i64 @cp(i64 noundef 0, i64 noundef %2)\n  ret i64 %3\n}\ndefine i64 @held(i64 %0) #2 {\n  %2 = tail call i64 @nxm_sys(i64 %0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret i64 %2\n}\ndefine void @leaf() {\n  ret void\n}\nattributes #1 = { nounwind }\nattributes #2 = { noinline nounwind }\n";
+        let out = forwarders(ir);
+        assert!(out.contains("define internal i64 @sccp(i64 noundef %0, i64 noundef %1) #1 alwaysinline !dbg !5 {\n"));
+        assert!(out.contains("define internal i64 @cp(i64 noundef %0, i64 noundef %1) #1 alwaysinline {\n"));
+        assert!(out.contains("  %3 = tail call i64 @sccp(i64 noundef %0, i64 noundef %1)\n"));
+        assert!(out.contains("define i64 @read(i32 %0) #1 {\n"));
+        assert!(out.contains("define i64 @held(i64 %0) #2 {\n"));
+        assert!(out.contains("define void @leaf() {\n"));
     }
 
     #[test]
