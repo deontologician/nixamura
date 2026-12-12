@@ -372,16 +372,26 @@ A program can be compiled into the kernel's own link. This is the first
 slice of it: it works for a C program built with the helper below, and
 nothing in the stock-module corpus is built this way yet.
 
-`config.system.build.nixamura.bitcode.mkProgram { name; src; }`
-(`nix/bitcode.nix`) compiles one C file and musl into a single LLVM bitcode
-module. Everything in it is internal except one entry point, and every name
-it defines carries a prefix of its own, because inside the one object the
-link produces a kernel call to `memset` would otherwise bind to the
-program's. That module is the file a unit's `ExecStart` names. The image
-build finds such files in the closure (`nixamura programs`), adds them to
-the kernel's LTO link, and leaves a stub in the root filesystem; a small
-binary format handler (`kernel/nixamura/builtin.c`) starts the linked-in
-entry point when the stub is executed. It needs `nixamura.ring0`.
+`config.system.build.nixamura.bitcode` (`nix/bitcode.nix`) is a toolchain
+for this: `stdenv` is the nixpkgs standard environment with clang wrapped
+to produce such programs, and `mkProgram { name; src; }` builds one C file
+with it. Its linker (`userland/ld.sh`) links twice. The first link gives an
+ordinary static executable, so a package's build can run what it builds.
+The second makes the same program as a single LLVM bitcode module, against
+a musl whose system calls are calls into the kernel, and stores the module
+in a section of the executable. Everything in the module is internal except
+one entry point, and every name it defines carries a prefix of its own,
+because inside the one object the kernel's link produces a kernel call to
+`memset` would otherwise bind to the program's (`nixamura ir-program`). The
+module's constructors become an array its start code runs in each process.
+
+The image build finds such executables in the closure (`nixamura
+programs`), adds their modules to the kernel's LTO link, and leaves a stub
+at each path; a small binary format handler (`kernel/nixamura/builtin.c`)
+starts the linked-in entry point when the stub is executed. It needs
+`nixamura.ring0`. A program whose module could not be made, or breaks a
+rule (thread-local variables, a symbol nothing provides), carries the
+reason, and the image build fails with it.
 
 musl's system-call primitive is replaced by a call to `nxm_sys()`
 (`kernel/nixamura/direct.c`), which the link inlines into the program. With
@@ -430,9 +440,10 @@ What this slice does not do:
   `vmsplice`, `process_vm_readv` and the like) fail on a pointer into the
   program's static data. `fork` copies the pages eagerly, all programs'
   data at once, and the range is rounded up to 2 MiB.
-- Only C programs that build against musl as one module. No constructors,
-  no thread-local variables, no thread cancellation; the build fails on the
-  first two. nginx and Python are not built this way.
+- Only C programs that build against musl as one static module. No
+  thread-local variables (the image build fails on them) and no thread
+  cancellation. Only the two test programs are built this way so far;
+  nginx and Python are not.
 - The system-call set of an image that holds such a program is not
   narrowed: the analysis reads machine code, and marks the set open when it
   meets a bitcode program. Levels 1 and 2 do not apply to its calls.
@@ -628,7 +639,7 @@ appliance/           the example appliance and its hello-world server
 nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
 nix/default.nix      facts -> analysis -> plan -> residual -> image
-nix/bitcode.nix      programs in source form: musl and a C program as one bitcode module
+nix/bitcode.nix      the source-form toolchain: musl twice, linker, wrapped clang, stdenv
 default.nix          plain-Nix entry point for the example and tests
 flake.nix            optional wrapper around default.nix
 nix/baseline-vm.nix  stock NixOS guest used as the baseline
@@ -647,7 +658,7 @@ kernel/nixamura/     in-kernel code compiled into every image
   recipes.c          level-2 recipes
   report.c           hit and miss counters
   direct.c, builtin.c   system calls as function calls; starting a linked-in program
-userland/            what replaces parts of musl for a program linked into the kernel
+userland/            the source-form toolchain's linker, start code and musl replacements
 kernel/patches/      five kernel patches: PID 1 hook, LTO keep list,
                      dispatch of specialized entries, ring 0, linked-in programs
 tests/               QEMU boot tests and their closures

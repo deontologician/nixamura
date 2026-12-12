@@ -614,12 +614,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
     type CallKey = (String, u64, i64, [Option<i64>; 6], [Option<Arc<str>>; 6]);
     let mut index: HashMap<CallKey, usize> = HashMap::new();
     let mut modeled = 0usize;
-    // A program in bitcode form is linked into the image; what it calls is
+    // A program in source form is linked into the image; what it calls is
     // in its module, which this analysis does not read.
     for p in crate::programs::find(&store_paths) {
         dynamic.insert(
             (p.path.clone(), 0),
-            json!({"object": p.path, "site": "-", "symbol": "bitcode program: its calls are not analyzed", "reached_in": p.path}),
+            json!({"object": p.path, "site": "-", "symbol": "source-form program: its calls are not analyzed", "reached_in": p.path}),
         );
     }
 

@@ -1,36 +1,48 @@
-// SPDX-License-Identifier: GPL-2.0
-//! programs: the closure's bitcode programs, prepared for the kernel link.
+//! programs: the closure's programs in source form, prepared for the kernel link.
 //!
 //!   nixamura programs --store-paths <file> --out <dir>
 //!
-//! An executable of the closure that is LLVM bitcode is a program in source
-//! form: one module holding the program and its C library, with a single
-//! entry point left visible. The image build links each into the kernel
-//! and leaves a stub at its path. This writes what that takes:
+//! A program built by the source-form toolchain (nix/bitcode.nix) is an
+//! ordinary static executable that also carries, in sections of its own,
+//! the LLVM bitcode module of the whole program:
+//!
+//!   .nxm_entry    the name of the module's one visible symbol
+//!   .nxm_bitcode  the module
+//!   .nxm_native   the object holding the few C library routines that stay
+//!                 assembly
+//!   .nxm_error    present when the module could not be made, or breaks a
+//!                 rule; the text says which
+//!
+//! The executable runs anywhere, which is what lets a package's build run
+//! its own programs. In an image the module is linked into the kernel and a
+//! stub is left at the executable's path. This writes what that takes:
 //!
 //!   programs.c     the table the kernel's loader looks programs up in
 //!   programs.mk    the objects to add to the link
-//!   <n>.o_shipped  each program's module, and each distinct native object
-//!                  that came with one (<store path>/nixamura/native.o)
+//!   <n>.o_shipped  each distinct module and native object
 //!   stubs/<n>      what goes into the root filesystem at the program's path
 //!   replace.tsv    original path -> stub, for `nixamura mkcpio`
 //!
-//! A program is named by the hash of its store path and its file name; its
-//! entry point must be `nxm_prog_<that name>`, which is how the program was
-//! built (nix/bitcode.nix).
+//! A program that carries .nxm_error fails the image build: a package built
+//! in source form is either linked in or refused.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-const BITCODE_MAGIC: [u8; 4] = [b'B', b'C', 0xC0, 0xDE];
+use crate::elf::Elf;
+
 pub const STUB_MAGIC: &[u8] = b"\x7fNXM:";
+const ENTRY_PREFIX: &str = "nxm_prog_";
 
 pub struct Program {
     pub path: String,
+    /// The entry symbol without its `nxm_prog_` prefix.
     pub name: String,
-    pub native: Option<String>,
+    pub module: Vec<u8>,
+    pub native: Option<Vec<u8>>,
+    pub error: Option<String>,
 }
 
 fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
@@ -46,16 +58,46 @@ fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
     }
 }
 
-/// `<hash>_<file name>` with everything but letters, digits and `_` replaced.
-fn name_of(store_path: &str, file: &Path) -> Option<String> {
-    let base = Path::new(store_path).file_name()?.to_str()?;
-    let hash = base.get(..32)?;
-    let file = file.file_name()?.to_str()?;
-    let clean: String = file.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    Some(format!("{hash}_{clean}"))
+/// What a source-form executable carries, or None for any other file.
+pub fn embedded(path: &Path) -> Option<Program> {
+    // Such a program is a static executable that is not position
+    // independent. Nearly everything else in a NixOS closure is, so the
+    // file header rules most files out before they are read whole.
+    let mut head = [0u8; 20];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        f.read_exact(&mut head).ok()?;
+    }
+    if &head[..4] != b"\x7fELF" || crate::elf::u16_at(&head, 16) != Some(2) {
+        return None;
+    }
+    let elf = Elf::parse(std::fs::read(path).ok()?)?;
+    let section = |name: &str| -> Option<Vec<u8>> {
+        let s = elf.shdrs.iter().find(|s| elf.section_name(s) == name)?;
+        elf.data.get(s.offset as usize..(s.offset + s.size) as usize).map(<[u8]>::to_vec)
+    };
+    let entry = String::from_utf8(section(".nxm_entry")?).ok()?;
+    let entry = entry.trim();
+    let name = entry.strip_prefix(ENTRY_PREFIX)?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let module = section(".nxm_bitcode");
+    let mut error = section(".nxm_error").map(|e| String::from_utf8_lossy(&e).trim().to_string());
+    if module.is_none() && error.is_none() {
+        error = Some("it carries an entry name but no module".into());
+    }
+    Some(Program {
+        path: path.to_string_lossy().into_owned(),
+        name: name.to_string(),
+        module: module.unwrap_or_default(),
+        native: section(".nxm_native"),
+        error,
+    })
 }
 
-/// The closure's bitcode executables, in a fixed order.
+/// The closure's source-form executables, in a fixed order.
 pub fn find(store_paths: &[String]) -> Vec<Program> {
     let mut out = Vec::new();
     for sp in store_paths {
@@ -64,21 +106,9 @@ pub fn find(store_paths: &[String]) -> Vec<Program> {
             if !m.is_file() || m.permissions().mode() & 0o111 == 0 {
                 return;
             }
-            let mut head = [0u8; 4];
-            {
-                use std::io::Read;
-                let Ok(mut f) = std::fs::File::open(p) else { return };
-                if f.read_exact(&mut head).is_err() || head != BITCODE_MAGIC {
-                    return;
-                }
+            if let Some(program) = embedded(p) {
+                out.push(program);
             }
-            let Some(name) = name_of(sp, p) else { return };
-            let native = format!("{sp}/nixamura/native.o");
-            out.push(Program {
-                path: p.to_string_lossy().into_owned(),
-                name,
-                native: Path::new(&native).is_file().then_some(native),
-            });
         });
     }
     out
@@ -101,20 +131,34 @@ pub fn main(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(format!("{out}/stubs")).map_err(|e| format!("{out}: {e}"))?;
 
     let programs = find(&store_paths);
+    let refused: Vec<String> = programs
+        .iter()
+        .filter_map(|p| p.error.as_ref().map(|e| format!("  {}: {}", p.path, e.replace('\n', "\n    "))))
+        .collect();
+    if !refused.is_empty() {
+        return Err(format!(
+            "these programs were built in source form but cannot be linked into the image:\n{}",
+            refused.join("\n")
+        ));
+    }
     let mut objects: Vec<String> = Vec::new();
     let mut natives: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
+    // The same executable at two paths is one program with two stubs.
+    let mut linked: BTreeMap<&str, ()> = BTreeMap::new();
     let mut table = String::new();
     let mut decls = String::new();
     let mut tsv = String::new();
     for (i, p) in programs.iter().enumerate() {
-        let module = std::fs::read(&p.path).map_err(|e| format!("{}: {e}", p.path))?;
-        write(format!("{out}/program_{i}.o_shipped"), &module)?;
-        objects.push(format!("program_{i}.o"));
+        if linked.insert(p.name.as_str(), ()).is_none() {
+            write(format!("{out}/program_{i}.o_shipped"), &p.module)?;
+            objects.push(format!("program_{i}.o"));
+            writeln!(decls, "void {ENTRY_PREFIX}{}(void);", p.name).unwrap();
+            writeln!(table, "\t{{ \"{}\", {ENTRY_PREFIX}{} }},\t/* {} */", p.name, p.name, p.path).unwrap();
+        }
         if let Some(native) = &p.native {
-            let data = std::fs::read(native).map_err(|e| format!("{native}: {e}"))?;
-            if natives.insert(data.clone(), ()).is_none() {
+            if natives.insert(native.clone(), ()).is_none() {
                 let n = natives.len() - 1;
-                write(format!("{out}/native_{n}.o_shipped"), &data)?;
+                write(format!("{out}/native_{n}.o_shipped"), native)?;
                 objects.push(format!("native_{n}.o"));
             }
         }
@@ -123,8 +167,6 @@ pub fn main(args: &[String]) -> Result<(), String> {
         stub.push(b'\n');
         write(format!("{out}/stubs/{i}"), &stub)?;
         writeln!(tsv, "{}\tstubs/{i}", p.path).unwrap();
-        writeln!(decls, "void nxm_prog_{}(void);", p.name).unwrap();
-        writeln!(table, "\t{{ \"{}\", nxm_prog_{} }},\t/* {} */", p.name, p.name, p.path).unwrap();
     }
     let source = format!(
         "// SPDX-License-Identifier: GPL-2.0\n\
@@ -133,7 +175,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
          {decls}\n\
          const struct nxm_program nxm_programs[] = {{\n{table}\t{{ }}\n}};\n\
          const unsigned int nxm_program_count = {};\n",
-        programs.len()
+        linked.len()
     );
     write(format!("{out}/programs.c"), source.as_bytes())?;
     let mk = if objects.is_empty() {
@@ -143,6 +185,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
     };
     write(format!("{out}/programs.mk"), mk.as_bytes())?;
     write(format!("{out}/replace.tsv"), tsv.as_bytes())?;
-    eprintln!("programs: {} linked into the image, {} native objects", programs.len(), natives.len());
+    eprintln!(
+        "programs: {} linked into the image at {} paths, {} native objects",
+        linked.len(),
+        programs.len(),
+        natives.len()
+    );
     Ok(())
 }
