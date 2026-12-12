@@ -132,8 +132,18 @@ signal delivery and restarts behave as they do for any other call.
  
  		preempt_disable();
 --- a/arch/x86/kernel/vmlinux.lds.S	2026-12-12 00:32:04.107604246 +0000
-+++ b/arch/x86/kernel/vmlinux.lds.S	2026-12-12 05:49:40.205725304 +0000
-@@ -147,6 +147,15 @@
++++ b/arch/x86/kernel/vmlinux.lds.S	2026-12-12 07:24:12.615103154 +0000
+@@ -116,6 +116,9 @@
+ 	text PT_LOAD FLAGS(5);          /* R_E */
+ 	data PT_LOAD FLAGS(6);          /* RW_ */
+ 	note PT_NOTE FLAGS(0);          /* ___ */
++#ifdef CONFIG_NIXAMURA_BUILTIN
++	tls PT_TLS FLAGS(4);            /* R__ */
++#endif
+ }
+ 
+ SECTIONS
+@@ -147,6 +150,15 @@
  		ALIGN_ENTRY_TEXT_END
  
  		TEXT_TEXT
@@ -149,7 +159,7 @@ signal delivery and restarts behave as they do for any other call.
  		SCHED_TEXT
  		LOCK_TEXT
  		KPROBES_TEXT
-@@ -197,6 +206,21 @@
+@@ -197,10 +209,45 @@
  		/* rarely changed data like cpu maps */
  		READ_MOSTLY_DATA(INTERNODE_CACHE_BYTES)
  
@@ -171,6 +181,48 @@ signal delivery and restarts behave as they do for any other call.
  		/* End of data section */
  		_edata = .;
  	} :data
+ 
++#ifdef CONFIG_NIXAMURA_BUILTIN
++	/*
++	 * Thread-local variables of the programs linked into the image: one
++	 * segment for all of them, so that the linker can turn each access
++	 * into an offset from the thread pointer. A program's C library
++	 * copies the segment for each thread (kernel/nixamura/builtin.c).
++	 * The alignment is NXM_TLS_ALIGN there. It sits after the data, where
++	 * nothing is freed or write-protected once the kernel is up.
++	 */
++	.nxm_tls : AT(ADDR(.nxm_tls) - LOAD_OFFSET) ALIGN(64) {
++		__nxm_tls_start = .;
++		*(.tdata .tdata.*)
++		*(.tbss .tbss.*)
++		__nxm_tls_end = .;
++	} :data :tls
++	.nxm_tls_after : AT(ADDR(.nxm_tls_after) - LOAD_OFFSET) {
++		BYTE(0)
++	} :data
++#endif
++
+ 	BUG_TABLE
+ 
+ 	ORC_UNWIND_TABLE
+--- a/arch/x86/lib/putuser.S	2026-12-12 08:15:51.599710355 +0000
++++ b/arch/x86/lib/putuser.S	2026-12-12 08:15:51.630809986 +0000
+@@ -34,7 +34,14 @@
+  */
+ 
+ .macro check_range size:req
+-.if IS_ENABLED(CONFIG_X86_64)
++.if IS_ENABLED(CONFIG_NIXAMURA_BUILTIN)
++	/*
++	 * nixamura: no address is refused, as for the copy routines (see
++	 * USER_PTR_MAX in arch/x86/kernel/cpu/common.c). A linked-in program's
++	 * static data is in the kernel half, and the test below turns such an
++	 * address into one that faults.
++	 */
++.elseif IS_ENABLED(CONFIG_X86_64)
+ 	mov %rcx, %rbx
+ 	sar $63, %rbx
+ 	or %rbx, %rcx
 --- a/include/linux/nixamura.h	2026-12-11 23:16:00.185879954 +0000
 +++ b/include/linux/nixamura.h	2026-12-11 23:16:00.216822523 +0000
 @@ -14,6 +14,8 @@
@@ -182,6 +234,39 @@ signal delivery and restarts behave as they do for any other call.
  #define NXM_SC_MAX	4096
  
  #ifdef CONFIG_NIXAMURA
+--- a/kernel/futex/core.c	2026-12-12 08:15:51.608683053 +0000
++++ b/kernel/futex/core.c	2026-12-12 08:15:51.631549108 +0000
+@@ -46,6 +46,10 @@
+ #include <linux/mmap_lock.h>
+ 
+ #include "futex.h"
++
++#ifdef CONFIG_NIXAMURA_BUILTIN
++extern char __nxm_pdata_start[], __nxm_pdata_end[];
++#endif
+ #include "../locking/rtmutex_common.h"
+ 
+ /*
+@@ -558,6 +562,19 @@
+ 	bool fshared;
+ 
+ 	fshared = flags & FLAGS_SHARED;
++#ifdef CONFIG_NIXAMURA_BUILTIN
++	/*
++	 * nixamura: a linked-in program's static data is mapped per address
++	 * space without a VMA (kernel/nixamura/pdata.c), so the page lookup a
++	 * shared futex needs finds nothing there. No two address spaces share
++	 * those pages, so such a futex is keyed as a private one. The C
++	 * library's thread-list lock is one: the kernel wakes it, shared, when
++	 * a thread exits.
++	 */
++	if (address >= (unsigned long)__nxm_pdata_start &&
++	    address < (unsigned long)__nxm_pdata_end)
++		fshared = false;
++#endif
+ 	size = futex_size(flags);
+ 	if (flags & FLAGS_NUMA)
+ 		size *= 2;
 --- a/lib/strncpy_from_user.c	2026-12-11 23:16:00.083455366 +0000
 +++ b/lib/strncpy_from_user.c	2026-12-11 23:16:00.217197288 +0000
 @@ -132,7 +132,8 @@

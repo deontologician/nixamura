@@ -270,12 +270,10 @@ pub fn place_data(ir: &str) -> Result<String, String> {
                 match word {
                     "external" | "extern_weak" | "constant" | "alias" => return Ok(false),
                     "ifunc" => return Err(format!("{name} is an ifunc, which needs a dynamic linker")),
-                    "global" => {
-                        if thread_local {
-                            return Err(format!("{name} is a thread-local variable, which is not supported yet"));
-                        }
-                        return Ok(true);
-                    }
+                    // A thread-local variable is not placed: it goes to the
+                    // image's one thread-local segment, which the C library
+                    // copies for each thread.
+                    "global" => return Ok(!thread_local),
                     w if w.starts_with("thread_local") => thread_local = true,
                     w if w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_()".contains(&b)) => {}
                     _ => return Ok(false),
@@ -532,7 +530,8 @@ mod tests {
         assert!(out.contains("@c = external global i32\n"));
         assert!(out.contains("@d = dso_local global ptr @a #2\n"));
         assert!(out.contains("attributes #3 = { \"bss-section\"=\".nxm_pbss\" \"data-section\"=\".nxm_pdata\" }\n"));
-        assert!(place_data("@t = thread_local global i32 0\n").is_err());
+        let t = "@t = internal thread_local(initialexec) global i32 0\n";
+        assert_eq!(place_data(t).unwrap(), t);
         assert!(place_data("@e = global i32 0 #1\nattributes #1 = { \"x\" }\n").is_err());
     }
 

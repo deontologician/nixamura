@@ -4,7 +4,8 @@
 #
 # Environment: MUSL (the C library's package, for lib/libc.a), BUILTINS
 # (compiler-rt's builtins archive, built with bitcode), START
-# (userland/start.c), TARGET.
+# (userland/start.c), TARGET, and optionally ALLOCATOR (a shared library
+# whose malloc replaces the C library's).
 # On PATH: clang, the LLVM tools, ld.lld, nixamura.
 #
 # The executable is one a stock package build produced; source/ld.sh left
@@ -38,51 +39,9 @@ base=$(basename "$exe" | tr -c 'A-Za-z0-9_\n' '_' | cut -c1-40)
 entry=nxm_prog_${hash}_${base}
 prefix=nxmp_$(printf %s "$hash" | cut -c1-12)_
 
-# The C library, whole, in its static form: the one whose start-up code
-# expects no dynamic loader. Its bitcode members become one module; its
-# assembly members are the ones without a .llvm.lto section.
-#
-# The same for every program, so it is kept in LIBC_CACHE when that is set.
-cache=${LIBC_CACHE:-$work/cache}
-if [ ! -e "$cache/done" ]; then
-  mkdir -p "$cache/objects"
-  ld.lld -shared --whole-archive "$MUSL/lib/libc.a" --fat-lto-objects --lto-emit-llvm --lto-O0 \
-    -o "$cache/libc.bc"
-  (cd "$cache/objects" && llvm-ar x "$MUSL/lib/libc.a")
-  for object in "$cache"/objects/*; do
-    # (Not a pipe into grep -q: with pipefail its early exit reads as failure.)
-    sections=$(llvm-readelf -S "$object")
-    case "$sections" in *' .llvm.lto '*) ;; *) echo "$object" ;; esac
-  done > "$cache/natives"
-  # compiler-rt's helper routines, the same way, except that nothing names
-  # them until code is generated: their bitcode members join every module
-  # (and go again if unused), their assembly members stay an archive that
-  # is searched.
-  mkdir -p "$cache/rt" "$cache/rt-bc"
-  (cd "$cache/rt" && llvm-ar x "$BUILTINS")
-  for object in "$cache"/rt/*; do
-    if llvm-objcopy --dump-section ".llvm.lto=$cache/rt-bc/$(basename "$object").bc" "$object" /dev/null 2> /dev/null; then
-      :
-    else
-      llvm-ar rc "$cache/rt-native.a" "$object"
-    fi
-  done
-  [ -e "$cache/rt-native.a" ] || llvm-ar rc "$cache/rt-native.a"
-  if ls "$cache"/rt-bc/*.bc > /dev/null 2>&1; then
-    llvm-link "$cache/libc.bc" "$cache"/rt-bc/*.bc -o "$cache/base.bc"
-  else
-    cp "$cache/libc.bc" "$cache/base.bc"
-  fi
-  : > "$cache/done"
-fi
-cp "$cache/base.bc" "$work/libc.bc"
-while IFS= read -r object; do natives+=("$object"); done < "$cache/natives"
-
 # Shared libraries, found the way the dynamic loader would find them: each
 # file's own RUNPATH, breadth first from the program. That order is also
-# the order in which a symbol defined twice is looked up, so the modules are
-# merged from the last library to the program, each overriding what came
-# before. The C library is last of all, in its static form.
+# the order in which a symbol defined twice is looked up.
 dynamic() { llvm-readelf -d "$1" | sed -n "s/.*($2).*\[\(.*\)\]/\1/p"; }
 queue=("$exe")
 loaded=()
@@ -108,42 +67,91 @@ while [ "$i" -lt "${#queue[@]}" ]; do
   done < <(dynamic "$file" NEEDED)
 done
 
+# The allocator, when one replaces the C library's: a shared library that
+# defines malloc and its family. It comes after the program's own libraries
+# and before the C library, so it replaces the C library's and anything the
+# program or its libraries define replaces it in turn.
+if [ -n "${ALLOCATOR:-}" ]; then
+  allocator=$(realpath "$ALLOCATOR")
+  llvm-readelf -S --wide "$allocator" | grep -q ' \.nxm_bitcode ' \
+    || die "the allocator $ALLOCATOR carries no bitcode"
+  case " ${loaded[*]} " in *" $allocator "*) ;; *) loaded+=("$allocator") ;; esac
+fi
+
 clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -DNXM_ENTRY="$entry" \
   -c "$START" -o "$work/start.bc"
-cp "$work/libc.bc" "$work/merged.bc"
-n=${#loaded[@]}
-while [ "$n" -gt 0 ]; do
-  n=$((n - 1))
+# One link puts them together, with the rules of a static link: the
+# program first, then its libraries in the order the loader would search
+# them, then the allocator, each as the module its own link left; then the
+# C library and compiler-rt's helper routines as archives, of which only the
+# members something needs are taken. That matters beyond size. The C
+# library is written for it: a program that never cancels a thread gets no
+# cancellation points, one that never starts a thread gets no locking. A
+# name defined twice is the first one found, as for the loader.
+#
+# The link stops at the merged module (--lto-emit-llvm), unoptimized. What
+# it keeps visible is the entry point and what machine-code objects in the
+# link refer to. Names nothing defines are let through here and judged at
+# the end, when the ones this script supplies itself are in.
+inputs=("$work/start.bc" "$work/exe.bc" "${natives[@]}")
+natives=()
+n=0
+while [ "$n" -lt "${#loaded[@]}" ]; do
   library=${loaded[$n]}
   if llvm-objcopy --dump-section ".nxm_bitcode=$work/lib$n.bc" "$library" /dev/null 2> /dev/null \
     && [ -s "$work/lib$n.bc" ]; then
-    llvm-link "$work/merged.bc" --override "$work/lib$n.bc" -o "$work/next.bc"
-    mv "$work/next.bc" "$work/merged.bc"
+    inputs+=("$work/lib$n.bc")
     if llvm-objcopy --dump-section ".nxm_native=$work/lib$n-native.o" "$library" /dev/null 2> /dev/null \
       && [ -s "$work/lib$n-native.o" ]; then
-      natives+=("$work/lib$n-native.o")
+      inputs+=("$work/lib$n-native.o")
     fi
   else
     # No bitcode: it can only be left out, which is right exactly when
     # nothing is missing in the end.
     unused+=("$library")
   fi
+  n=$((n + 1))
 done
-llvm-link "$work/merged.bc" --override "$work/exe.bc" -o "$work/next.bc"
-llvm-link "$work/next.bc" "$work/start.bc" -o "$work/merged.bc"
+# The two archives go in as their members, each still taken only when
+# needed (--start-lib): an archive may hold two members of one name (the C
+# library has clone.lo twice, one C and one assembly), and the link's trace
+# has to say which one it took. Unpacked once for all programs when
+# LIBC_CACHE is set.
+cache=${LIBC_CACHE:-$work/cache}
+if [ ! -e "$cache/done" ]; then
+  for archive in "$MUSL/lib/libc.a" "$BUILTINS"; do
+    dir=$cache/$(basename "$archive" .a)
+    mkdir -p "$dir" "$cache/tmp"
+    llvm-ar t "$archive" | awk '{ seen[$0]++; print seen[$0], $0 }' | while read -r nth member; do
+      (cd "$cache/tmp" && llvm-ar xN "$nth" "$archive" "$member")
+      mv "$cache/tmp/$member" "$dir/$nth-$member"
+    done
+  done
+  : > "$cache/done"
+fi
+ld.lld -static -z muldefs --unresolved-symbols=ignore-all -e "$entry" \
+  --fat-lto-objects --lto-emit-llvm --lto-O0 --trace \
+  "${inputs[@]}" --start-lib "$cache"/libc/* "$cache/$(basename "$BUILTINS" .a)"/* --end-lib \
+  -o "$work/merged.bc" > "$work/trace" \
+  || die "its modules do not link"
 
-# Native code: what the module does not define and compiler-rt has comes
-# out of its archive.
-wanted=()
-while IFS= read -r symbol; do wanted+=(-u "$symbol"); done \
-  < <(llvm-nm --undefined-only "$work/merged.bc" | awk '$1 == "U" { print $2 }' | sort -u)
-ld.lld -r -d -o "$work/native.o" "${natives[@]}" "${wanted[@]}" "$cache/rt-native.a"
+# Native code: every object in that link that had no bitcode.
+while IFS= read -r input; do
+  object=$input
+  [ "$(od -An -tu2 -j16 -N2 "$object" 2> /dev/null | tr -d ' ')" = 1 ] || continue
+  sections=$(llvm-readelf -S "$object")
+  case "$sections" in *' .llvm.lto '*) ;; *) natives+=("$object") ;; esac
+done < "$work/trace"
+if [ "${#natives[@]}" -gt 0 ]; then
+  ld.lld -r -d -o "$work/native.o" "${natives[@]}"
+else
+  echo | clang --target="$TARGET" -x c -c - -o "$work/native.o"
+fi
 
 # One visible symbol; what the native object calls back stays reachable.
+# Then what the program cannot reach goes.
 llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$work/native.wants"
 keep=$( (echo "$entry"; cat "$work/native.wants") | paste -sd, )
-# Then what the program cannot reach goes: most of the C library, for most
-# programs.
 opt -passes='internalize,globaldce' -internalize-public-api-list="$keep" "$work/merged.bc" -o "$work/internal.bc"
 
 llvm-nm --defined-only "$work/internal.bc" | awk '{ print $NF }' > "$work/defined.module"
@@ -168,7 +176,9 @@ while read -r name type flags; do
   case "$name" in .nxm_*) continue ;; esac
   case "$type:$flags" in
     PROGBITS:*X*) renames+=(--rename-section "$name=.nxm_ntext,alloc,load,readonly,contents") ;;
-    PROGBITS:*T* | NOBITS:*T*) die "its native code has thread-local data ($name), which is not supported yet" ;;
+    # Thread-local sections keep their names: the kernel's linker script
+    # gathers them into the image's thread-local segment.
+    PROGBITS:*T* | NOBITS:*T*) ;;
     PROGBITS:*W*) renames+=(--rename-section "$name=.nxm_pdata,alloc,load,data,contents") ;;
     NOBITS:*W*) renames+=(--rename-section "$name=.nxm_pbss") ;;
     INIT_ARRAY:* | FINI_ARRAY:* | PREINIT_ARRAY:*) die "its native code has constructors ($name)" ;;
@@ -201,9 +211,6 @@ missing=$(comm -23 "$work/undefined" "$work/provided" | tr '\n' ' ')
 visible=$(llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print $NF }' \
   | grep -vx "$entry" | grep -v "^$prefix" | tr '\n' ' ' || true)
 [ -z "$visible" ] || die "its module defines names it shares with the rest of the image (file-level assembly?): $visible"
-if grep -qE '^@[^ ]+ = .*\bthread_local\b' "$work/module.ll"; then
-  die "it has thread-local variables, which are not supported yet"
-fi
 
 mkdir -p "$out"
 printf '%s\n' "$entry" > "$out/entry"

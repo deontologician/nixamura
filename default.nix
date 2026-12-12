@@ -63,6 +63,13 @@ let
   benchBuiltin = (evalNixos [ ./tests/bench-builtin.nix ]).config.system.build.nixamura;
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
+  sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
+  sourceAlloc = (evalNixos [ ./tests/source-alloc.nix ]).config.system.build.nixamura;
+  sourceAllocLibc =
+    (evalNixos [
+      ./tests/source-alloc.nix
+      { nixamura.allocator = null; }
+    ]).config.system.build.nixamura;
   deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
@@ -141,6 +148,9 @@ in
   bench-source-projected = benchSource.projected;
   procs-image = procsTest.image;
   source-shell-image = sourceShell.image;
+  source-tls-image = sourceTls.image;
+  source-alloc-image = sourceAlloc.image;
+  source-alloc-libc-image = sourceAllocLibc.image;
   inherit (nixamura)
     facts
     residual
@@ -172,6 +182,8 @@ in
     source = qemuTest "source" ./tests/builtin-test.sh "${benchSource.image}";
     # Stock bash and coreutils, linked into the kernel, run a script.
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
+    # Thread-local variables and threads in such a program.
+    source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
     # nginx and its libraries, compiled from source into the kernel image.
     nginx-source =
       qemuTest "nginx-source" ./tests/nginx-source-test.sh

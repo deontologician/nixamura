@@ -67,6 +67,19 @@
       '';
     };
 
+    allocator = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = if config.nixamura.sourceForm then "${pkgs.mimalloc}/lib/libmimalloc.so" else null;
+      defaultText = lib.literalExpression ''"''${pkgs.mimalloc}/lib/libmimalloc.so" with sourceForm'';
+      description = ''
+        With `sourceForm`: a shared library, built by the same package set,
+        whose malloc, free and the rest replace the C library's in every
+        program of the image, as if it were preloaded. musl's allocator is
+        slow under threads; the default is mimalloc. `null` keeps the C
+        library's.
+      '';
+    };
+
     ring0 = lib.mkOption {
       type = lib.types.bool;
       default = false;

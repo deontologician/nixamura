@@ -86,6 +86,7 @@ rec {
           n=0
           nixamura source-programs --store-paths ${closure}/store-paths > programs
           export LIBC_CACHE=$PWD/libc-cache
+          ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
           while IFS= read -r program; do
             bash ${../source/project.sh} "$program" "$out/$n" 2>&1 | { grep -v '^ir-program: ' || true; }
             printf '%s\t%s\n' "$program" "$n" >> $out/index.tsv
@@ -557,6 +558,13 @@ rec {
       want=$(stat -c %s nixamura.cpio.zst)
       [ "$size" -eq "$want" ] \
         || { echo "root filesystem in vmlinux is $size bytes, expected $want" >&2; exit 1; }
+      # The loader tells each program's C library the alignment of the
+      # image's thread-local segment (NXM_TLS_ALIGN); the two must agree.
+      tls_align=$(llvm-readelf -l --wide vmlinux | awk '$1 == "TLS" { print $NF }')
+      if [ -n "$tls_align" ] && [ $((tls_align)) -ne 64 ]; then
+        echo "nixamura: the thread-local segment is aligned to $tls_align, not the 64 the loader assumes" >&2
+        exit 1
+      fi
       cp arch/x86/boot/bzImage $out/bzImage
       cp vmlinux System.map $out/
       cp .config $out/kernel.config

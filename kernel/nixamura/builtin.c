@@ -28,6 +28,14 @@
 
 #include "internal.h"
 
+/*
+ * The image's thread-local segment (vmlinux.lds.S). The linker script
+ * aligns it to NXM_TLS_ALIGN, and the image build fails if a variable
+ * asks for more.
+ */
+extern char __nxm_tls_start[], __nxm_tls_end[];
+#define NXM_TLS_ALIGN 64
+
 static const struct nxm_program *nxm_find_program(const char *buf)
 {
 	const char *name = buf + sizeof(NXM_STUB_MAGIC) - 1;
@@ -62,6 +70,9 @@ static int nxm_stack(struct linux_binprm *bprm, unsigned long *start)
 		AT_EGID, from_kgid_munged(cred->user_ns, cred->egid),
 		AT_SECURE, bprm->secureexec,
 		AT_RANDOM, 0,
+		AT_PHDR, 0,
+		AT_PHENT, sizeof(struct elf_phdr),
+		AT_PHNUM, 0,
 		AT_EXECFN, bprm->exec,
 		AT_NULL, 0,
 	};
@@ -77,6 +88,34 @@ static int nxm_stack(struct linux_binprm *bprm, unsigned long *start)
 	for (i = 0; i < ARRAY_SIZE(aux); i += 2)
 		if (aux[i] == AT_RANDOM)
 			aux[i + 1] = p;
+
+	/*
+	 * Thread-local variables. The image has one thread-local segment for
+	 * all its programs (vmlinux.lds.S), and each program's C library sets
+	 * up a thread's copy of it the way it does in any static program: it
+	 * looks for the segment in its program headers. The program has none,
+	 * so it is handed one.
+	 */
+	if (__nxm_tls_end > __nxm_tls_start) {
+		struct elf_phdr tls = {
+			.p_type = PT_TLS,
+			.p_flags = PF_R,
+			.p_vaddr = (unsigned long)__nxm_tls_start,
+			.p_filesz = __nxm_tls_end - __nxm_tls_start,
+			.p_memsz = __nxm_tls_end - __nxm_tls_start,
+			.p_align = NXM_TLS_ALIGN,
+		};
+
+		p = ALIGN_DOWN(p - sizeof(tls), 16);
+		if (copy_to_user((void __user *)p, &tls, sizeof(tls)))
+			return -EFAULT;
+		for (i = 0; i < ARRAY_SIZE(aux); i += 2) {
+			if (aux[i] == AT_PHDR)
+				aux[i + 1] = p;
+			if (aux[i] == AT_PHNUM)
+				aux[i + 1] = 1;
+		}
+	}
 
 	words = 1 + bprm->argc + 1 + bprm->envc + 1 + ARRAY_SIZE(aux);
 	p = ALIGN_DOWN(p - words * sizeof(long), 16);
