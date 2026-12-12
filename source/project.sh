@@ -3,7 +3,8 @@
 #   project.sh <executable> <out directory>
 #
 # Environment: MUSL (the C library's package, for lib/libc.a), BUILTINS
-# (compiler-rt's builtins archive), START (userland/start.c), TARGET.
+# (compiler-rt's builtins archive, built with bitcode), START
+# (userland/start.c), TARGET.
 # On PATH: clang, the LLVM tools, ld.lld, nixamura.
 #
 # The executable is one a stock package build produced; source/ld.sh left
@@ -53,9 +54,28 @@ if [ ! -e "$cache/done" ]; then
     sections=$(llvm-readelf -S "$object")
     case "$sections" in *' .llvm.lto '*) ;; *) echo "$object" ;; esac
   done > "$cache/natives"
+  # compiler-rt's helper routines, the same way, except that nothing names
+  # them until code is generated: their bitcode members join every module
+  # (and go again if unused), their assembly members stay an archive that
+  # is searched.
+  mkdir -p "$cache/rt" "$cache/rt-bc"
+  (cd "$cache/rt" && llvm-ar x "$BUILTINS")
+  for object in "$cache"/rt/*; do
+    if llvm-objcopy --dump-section ".llvm.lto=$cache/rt-bc/$(basename "$object").bc" "$object" /dev/null 2> /dev/null; then
+      :
+    else
+      llvm-ar rc "$cache/rt-native.a" "$object"
+    fi
+  done
+  [ -e "$cache/rt-native.a" ] || llvm-ar rc "$cache/rt-native.a"
+  if ls "$cache"/rt-bc/*.bc > /dev/null 2>&1; then
+    llvm-link "$cache/libc.bc" "$cache"/rt-bc/*.bc -o "$cache/base.bc"
+  else
+    cp "$cache/libc.bc" "$cache/base.bc"
+  fi
   : > "$cache/done"
 fi
-cp "$cache/libc.bc" "$work/libc.bc"
+cp "$cache/base.bc" "$work/libc.bc"
 while IFS= read -r object; do natives+=("$object"); done < "$cache/natives"
 
 # Shared libraries, found the way the dynamic loader would find them: each
@@ -117,7 +137,7 @@ llvm-link "$work/next.bc" "$work/start.bc" -o "$work/merged.bc"
 wanted=()
 while IFS= read -r symbol; do wanted+=(-u "$symbol"); done \
   < <(llvm-nm --undefined-only "$work/merged.bc" | awk '$1 == "U" { print $2 }' | sort -u)
-ld.lld -r -o "$work/native.o" "${natives[@]}" "${wanted[@]}" "$BUILTINS"
+ld.lld -r -d -o "$work/native.o" "${natives[@]}" "${wanted[@]}" "$cache/rt-native.a"
 
 # One visible symbol; what the native object calls back stays reachable.
 llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$work/native.wants"
@@ -136,7 +156,32 @@ llvm-as "$work/module.ll" -o "$work/module.bc"
 
 # The same names in the native object.
 awk -v p="$prefix" '{ print $0, p $0 }' "$work/own" > "$work/renames"
-llvm-objcopy --redefine-syms="$work/renames" "$work/native.o" "$work/native.renamed.o"
+llvm-objcopy --redefine-syms="$work/renames" "$work/native.o" "$work/native.named.o"
+
+# And its sections sent where the module's go. Writable data to the ranges
+# that are copied per address space. Code to a section of its own that is
+# not flagged executable: the kernel's linker script puts it in the text,
+# and objtool, which checks the kernel's code after the link, does not try
+# to hold hand-written assembly to the kernel's rules.
+renames=()
+while read -r name type flags; do
+  case "$name" in .nxm_*) continue ;; esac
+  case "$type:$flags" in
+    PROGBITS:*X*) renames+=(--rename-section "$name=.nxm_ntext,alloc,load,readonly,contents") ;;
+    PROGBITS:*T* | NOBITS:*T*) die "its native code has thread-local data ($name), which is not supported yet" ;;
+    PROGBITS:*W*) renames+=(--rename-section "$name=.nxm_pdata,alloc,load,data,contents") ;;
+    NOBITS:*W*) renames+=(--rename-section "$name=.nxm_pbss") ;;
+    INIT_ARRAY:* | FINI_ARRAY:* | PREINIT_ARRAY:*) die "its native code has constructors ($name)" ;;
+  esac
+done < <(llvm-readelf -S --wide "$work/native.named.o" | awk '
+  /^ *\[ *[0-9]+\] \./ {
+    sub(/^ *\[ *[0-9]+\] /, "")
+    flags = $7
+    if (flags ~ /^[0-9]+$/) flags = "-"
+    print $1, $2, flags
+  }')
+[ "${#renames[@]}" -gt 0 ] || die "its native object has no code or data sections: the section listing was not understood"
+llvm-objcopy "${renames[@]}" "$work/native.named.o" "$work/native.renamed.o"
 
 # Nothing may be left for a dynamic loader to find.
 {
@@ -150,6 +195,12 @@ llvm-objcopy --redefine-syms="$work/renames" "$work/native.o" "$work/native.rena
 } | sort -u > "$work/provided"
 missing=$(comm -23 "$work/undefined" "$work/provided" | tr '\n' ' ')
 [ -z "$missing" ] || die "nothing defines: $missing(shared libraries without bitcode: ${unused[*]:-none})"
+# Apart from the entry point, a visible name is one the native object calls,
+# and carries the program's prefix. Any other would be shared by accident
+# with the kernel and with every other program.
+visible=$(llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print $NF }' \
+  | grep -vx "$entry" | grep -v "^$prefix" | tr '\n' ' ' || true)
+[ -z "$visible" ] || die "its module defines names it shares with the rest of the image (file-level assembly?): $visible"
 if grep -qE '^@[^ ]+ = .*\bthread_local\b' "$work/module.ll"; then
   die "it has thread-local variables, which are not supported yet"
 fi

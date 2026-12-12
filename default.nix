@@ -136,6 +136,7 @@ in
   bench-ring0-image = benchRing0.image;
   bench-builtin-image = benchBuiltin.image;
   bench-source-image = benchSource.image;
+  benchSourceHost = (evalNixos [ ./tests/bench-source.nix ]).pkgs;
   bench-source-projected = benchSource.projected;
   procs-image = procsTest.image;
   inherit (nixamura)
@@ -164,6 +165,9 @@ in
     # A program built from source into the kernel's link runs there and
     # calls the kernel directly.
     builtin = qemuTest "builtin" ./tests/builtin-test.sh "${benchBuiltin.image}";
+    # The same benchmark, with every program in its closure built by the
+    # stock package definitions and projected from the bitcode they carry.
+    source = qemuTest "source" ./tests/builtin-test.sh "${benchSource.image}";
     # nginx and its libraries, compiled from source into the kernel image.
     nginx-source =
       qemuTest "nginx-source" ./tests/nginx-source-test.sh

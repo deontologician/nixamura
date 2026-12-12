@@ -74,6 +74,9 @@ opt --strip-debug "$work/module.bc" -o "$work/module.stripped.bc" 2>> "$work/log
 n=0
 natives=()
 while IFS= read -r input; do
+  # compiler-rt's helper routines are the toolchain's, like the start files:
+  # the projection brings its own copy, with bitcode.
+  case "$input" in */libclang_rt.builtins*) continue ;; esac
   case "$input" in
     *'('*')')
       archive=${input%%(*}

@@ -65,22 +65,49 @@ rec {
             llvm.lld
           ];
           MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
-          BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
+          # compiler-rt is built before the standard environment that adds
+          # bitcode exists, so the projection has its own copy with it.
+          BUILTINS =
+            let
+              rt = hostPkgs.llvmPackages.compiler-rt.overrideAttrs (old: {
+                env = (old.env or { }) // {
+                  NIX_CFLAGS_COMPILE = toString (old.env.NIX_CFLAGS_COMPILE or "") + " -flto -ffat-lto-objects";
+                };
+              });
+            in
+            "${rt}/lib/linux/libclang_rt.builtins-x86_64.a";
           START = ../userland/start.c;
           TARGET = hostPkgs.stdenv.hostPlatform.config;
         }
         ''
+          set -o pipefail
           mkdir -p $out
           : > $out/index.tsv
           n=0
           nixamura source-programs --store-paths ${closure}/store-paths > programs
           export LIBC_CACHE=$PWD/libc-cache
           while IFS= read -r program; do
-            bash ${../source/project.sh} "$program" "$out/$n" 2>&1 | grep -v '^ir-program: ' || true
+            bash ${../source/project.sh} "$program" "$out/$n" 2>&1 | { grep -v '^ir-program: ' || true; }
             printf '%s\t%s\n' "$program" "$n" >> $out/index.tsv
             n=$((n + 1))
           done < programs
           echo "projected $n programs"
+        '';
+
+  # Routines that generated code calls by name, one copy for the image
+  # (../source/runtime.sh).
+  runtime =
+    if !sourceForm then
+      null
+    else
+      pkgs.runCommand "nixamura-runtime.a"
+        {
+          nativeBuildInputs = [ llvm.llvm ];
+          MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
+          BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
+        }
+        ''
+          bash ${../source/runtime.sh} $out
         '';
 
   # The residual source: everything about the image that depends on the
@@ -300,7 +327,7 @@ rec {
         linked=1
         break
       fi
-      grep -oE 'undefined (hidden |protected )?symbol: [^ ]+' "$TMPDIR/link.err" \
+      { grep -oE 'undefined (hidden |protected )?symbol: [^ ]+' "$TMPDIR/link.err" || true; } \
         | sed 's/.*: //' | sort -u > "$TMPDIR/more"
       if [ ! -s "$TMPDIR/more" ]; then
         cat "$TMPDIR/link.err" >&2
@@ -491,6 +518,8 @@ rec {
             lib.optionalString (projected != null) "--projected ${projected}"
           } --out "$TMPDIR/programs"
           cp "$TMPDIR"/programs/programs.c "$TMPDIR"/programs/programs.mk kernel/nixamura/
+          rm -f kernel/nixamura/runtime.a
+          ${lib.optionalString (runtime != null) "cp ${runtime} kernel/nixamura/runtime.a"}
           find "$TMPDIR/programs" -maxdepth 1 -name '*.o_shipped' -exec cp {} kernel/nixamura/ \;
           nixamura mkcpio ${residual}/initramfs.list nixamura.cpio ${
             lib.optionalString (special != null) "${special}/replace.tsv"

@@ -21,8 +21,8 @@ NXM_SYS_WORK, carrying the call's number, arguments and result; present
 those to the ordinary exit path as the call that just finished, so that
 signal delivery and restarts behave as they do for any other call.
 ---
---- a/arch/x86/entry/syscall_64.c
-+++ b/arch/x86/entry/syscall_64.c
+--- a/arch/x86/entry/syscall_64.c	2026-12-11 23:16:00.195788134 +0000
++++ b/arch/x86/entry/syscall_64.c	2026-12-11 23:16:00.216724317 +0000
 @@ -108,7 +108,17 @@
  	if (nxm_tracing())
  		nxm_trace(regs, nr, special);
@@ -42,8 +42,8 @@ signal delivery and restarts behave as they do for any other call.
  		regs->ax = nxm_sc_call(regs, special);
  	} else if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
  		/* Invalid system call, but still a system call. */
---- a/arch/x86/include/asm/mmu.h
-+++ b/arch/x86/include/asm/mmu.h
+--- a/arch/x86/include/asm/mmu.h	2026-12-12 00:32:04.060001752 +0000
++++ b/arch/x86/include/asm/mmu.h	2026-12-12 00:32:04.136090980 +0000
 @@ -57,6 +57,11 @@
  #endif
  
@@ -56,8 +56,8 @@ signal delivery and restarts behave as they do for any other call.
  	void __user *vdso;			/* vdso base address */
  	const struct vdso_image *vdso_image;	/* vdso image in use */
  
---- a/arch/x86/include/asm/mmu_context.h
-+++ b/arch/x86/include/asm/mmu_context.h
+--- a/arch/x86/include/asm/mmu_context.h	2026-12-12 00:32:04.083471507 +0000
++++ b/arch/x86/include/asm/mmu_context.h	2026-12-12 00:32:04.146505260 +0000
 @@ -149,10 +149,22 @@
   * and on mm's that are brand-new, like at execve().
   */
@@ -98,8 +98,8 @@ signal delivery and restarts behave as they do for any other call.
  	return ldt_dup_context(oldmm, mm);
  }
  
---- a/arch/x86/kernel/cpu/common.c
-+++ b/arch/x86/kernel/cpu/common.c
+--- a/arch/x86/kernel/cpu/common.c	2026-12-11 23:16:00.195984024 +0000
++++ b/arch/x86/kernel/cpu/common.c	2026-12-11 23:16:00.217060659 +0000
 @@ -2636,6 +2636,12 @@
  		if (cpu_feature_enabled(X86_FEATURE_LAM))
  			USER_PTR_MAX = (1ul << 63) - PAGE_SIZE;
@@ -113,8 +113,8 @@ signal delivery and restarts behave as they do for any other call.
  		runtime_const_init(ptr, USER_PTR_MAX);
  
  		/*
---- a/arch/x86/kernel/process_64.c
-+++ b/arch/x86/kernel/process_64.c
+--- a/arch/x86/kernel/process_64.c	2026-12-12 00:18:29.364649318 +0000
++++ b/arch/x86/kernel/process_64.c	2026-12-12 00:18:37.868351660 +0000
 @@ -901,8 +901,14 @@
  		/*
  		 * Not strictly needed for %fs, but do it for symmetry
@@ -131,9 +131,25 @@ signal delivery and restarts behave as they do for any other call.
  			return -EPERM;
  
  		preempt_disable();
---- a/arch/x86/kernel/vmlinux.lds.S
-+++ b/arch/x86/kernel/vmlinux.lds.S
-@@ -197,6 +197,21 @@
+--- a/arch/x86/kernel/vmlinux.lds.S	2026-12-12 00:32:04.107604246 +0000
++++ b/arch/x86/kernel/vmlinux.lds.S	2026-12-12 05:49:40.205725304 +0000
+@@ -147,6 +147,15 @@
+ 		ALIGN_ENTRY_TEXT_END
+ 
+ 		TEXT_TEXT
++#ifdef CONFIG_NIXAMURA_BUILTIN
++		/*
++		 * Machine code that programs linked into the image bring along
++		 * (hand-written assembly of their libraries). Its sections are
++		 * not flagged executable in the objects, so that objtool does
++		 * not hold other people's assembly to the kernel's rules.
++		 */
++		*(.nxm_ntext)
++#endif
+ 		SCHED_TEXT
+ 		LOCK_TEXT
+ 		KPROBES_TEXT
+@@ -197,6 +206,21 @@
  		/* rarely changed data like cpu maps */
  		READ_MOSTLY_DATA(INTERNODE_CACHE_BYTES)
  
@@ -155,8 +171,8 @@ signal delivery and restarts behave as they do for any other call.
  		/* End of data section */
  		_edata = .;
  	} :data
---- a/include/linux/nixamura.h
-+++ b/include/linux/nixamura.h
+--- a/include/linux/nixamura.h	2026-12-11 23:16:00.185879954 +0000
++++ b/include/linux/nixamura.h	2026-12-11 23:16:00.216822523 +0000
 @@ -14,6 +14,8 @@
   * programs' call sites are rewritten to use these numbers.
   */
@@ -166,8 +182,8 @@ signal delivery and restarts behave as they do for any other call.
  #define NXM_SC_MAX	4096
  
  #ifdef CONFIG_NIXAMURA
---- a/lib/strncpy_from_user.c
-+++ b/lib/strncpy_from_user.c
+--- a/lib/strncpy_from_user.c	2026-12-11 23:16:00.083455366 +0000
++++ b/lib/strncpy_from_user.c	2026-12-11 23:16:00.217197288 +0000
 @@ -132,7 +132,8 @@
  		return retval;
  	}
@@ -178,8 +194,8 @@ signal delivery and restarts behave as they do for any other call.
  	src_addr = (unsigned long)untagged_addr(src);
  	if (likely(src_addr < max_addr)) {
  		unsigned long max = max_addr - src_addr;
---- a/lib/strnlen_user.c
-+++ b/lib/strnlen_user.c
+--- a/lib/strnlen_user.c	2026-12-11 23:16:00.107438122 +0000
++++ b/lib/strnlen_user.c	2026-12-11 23:16:00.217244917 +0000
 @@ -105,7 +105,8 @@
  		return retval;
  	}
@@ -190,3 +206,17 @@ signal delivery and restarts behave as they do for any other call.
  	src_addr = (unsigned long)untagged_addr(str);
  	if (likely(src_addr < max_addr)) {
  		unsigned long max = max_addr - src_addr;
+--- a/scripts/link-vmlinux.sh	2026-12-12 06:24:20.941648490 +0000
++++ b/scripts/link-vmlinux.sh	2026-12-12 06:24:20.956276814 +0000
+@@ -64,6 +64,11 @@
+ 		# Use vmlinux.o instead of performing the slow LTO link again.
+ 		objs=vmlinux.o
+ 		libs=
++		# nixamura: routines that generated code of linked-in programs
++		# calls by name; machine code, so not part of vmlinux.o.
++		if [ -e kernel/nixamura/runtime.a ]; then
++			libs=kernel/nixamura/runtime.a
++		fi
+ 	else
+ 		objs=vmlinux.a
+ 		libs="${KBUILD_VMLINUX_LIBS}"

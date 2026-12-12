@@ -311,6 +311,121 @@ pub fn place_data(ir: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Symbol versions are a contract with the dynamic loader. A library gives
+/// an old name to one of its functions with `.symver impl, name@VERSION`,
+/// for programs linked long ago; a program linked today never binds to it,
+/// so in a module where every reference is already resolved the directive
+/// only names a function this tool is about to rename. Those are dropped.
+/// A default version (`@@`) defines the name programs do bind to, which
+/// would need an alias here: refused until something needs it.
+pub fn symbol_versions(ir: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("module asm \".symver ") {
+            if rest.contains("@@") {
+                return Err(format!("a default symbol version is not supported yet: {}", line.trim_end()));
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
+/// A weak reference to a name that nothing in the program defines is null,
+/// as it is in a static link. The module still asks for the name, though,
+/// and in the kernel's link that either finds an unrelated symbol or, since
+/// the compiler loads the address of a possibly missing symbol from a table,
+/// needs a table the kernel does not have. Such references become null here.
+pub fn weak_undefined(ir: &str, defined: &HashSet<Vec<u8>>) -> String {
+    fn name_at(text: &str) -> Option<&str> {
+        let rest = text.strip_prefix('@')?;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            return quoted.find('"').map(|end| &text[..end + 3]);
+        }
+        let end = rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len());
+        (end > 0).then(|| &text[..end + 1])
+    }
+    let mut missing: HashSet<&str> = HashSet::new();
+    for line in ir.lines() {
+        let name = if line.starts_with('@') && line.contains(" = extern_weak ") {
+            name_at(line)
+        } else if line.starts_with("declare extern_weak ") {
+            line.find('@').and_then(|at| name_at(&line[at..]))
+        } else {
+            None
+        };
+        if let Some(name) = name {
+            let bare = name[1..].trim_matches('"');
+            if !defined.contains(bare.as_bytes()) {
+                missing.insert(name);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return ir.to_string();
+    }
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        let declares = (line.starts_with('@') && line.contains(" = extern_weak "))
+            || line.starts_with("declare extern_weak ");
+        if declares && line.find('@').and_then(|at| name_at(&line[at..])).is_some_and(|n| missing.contains(n)) {
+            continue;
+        }
+        let mut rest = line;
+        let mut quoted = false;
+        while let Some(at) = rest.find(|c| c == '@' || c == '"') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            if rest.starts_with('"') {
+                quoted = !quoted;
+                out.push('"');
+                rest = &rest[1..];
+                continue;
+            }
+            match name_at(rest) {
+                Some(name) if !quoted && missing.contains(name) => {
+                    out.push_str("null");
+                    rest = &rest[name.len()..];
+                }
+                Some(name) if !quoted => {
+                    out.push_str(name);
+                    rest = &rest[name.len()..];
+                }
+                _ => {
+                    out.push('@');
+                    rest = &rest[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Stack protectors are compiled out. The check they add compares a value
+/// on the stack with one in the thread's control block, found through a
+/// segment register that the kernel's code model takes to be the kernel's
+/// own; and a failed check calls `__stack_chk_fail` by its plain name.
+/// This is one of the protections a ring-0 image states it gives up.
+pub fn no_stack_protector(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        if line.starts_with("attributes #") || line.starts_with("define ") {
+            let mut line = line.to_string();
+            for attribute in [" sspstrong ", " sspreq ", " ssp "] {
+                while line.contains(attribute) {
+                    line = line.replace(attribute, " ");
+                }
+            }
+            out.push_str(&line);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// A module compiled as position-independent code says so in its flags, and
 /// in the kernel's relocatable link the flags decide how everything in the
 /// link is compiled. The program is at a fixed address like the rest.
@@ -353,7 +468,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let ir = if stock {
         let (ir, count) = syscalls(&ir);
         eprintln!("ir-program: {count} inline system calls became calls");
-        fixed_address(&place_data(&ir)?)
+        weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename)
     } else {
         ir
     };
@@ -375,6 +490,37 @@ mod tests {
         assert!(out.contains("asm sideeffect \"ud2\", \"~{memory}\"()"));
         assert!(out.contains("\"={ax},{ax},{si},~{rcx}\"(i64 1, i64 2)"));
         assert!(out.ends_with("declare i64 @nxm_sys(i64, i64, i64, i64, i64, i64, i64)\n"));
+    }
+
+    #[test]
+    fn weak_references_to_nothing_become_null() {
+        let ir = "@_DYNAMIC = extern_weak hidden global [0 x i64]\n@have = extern_weak global i32\n@s = constant [10 x i8] c\"@_DYNAMIC\\00\"\ndeclare extern_weak void @\"odd name\"()\ndefine void @f() {\n  %a = icmp ne ptr @_DYNAMIC, null\n  call void @\"odd name\"()\n  %b = load i32, ptr @have\n  %c = load i32, ptr @_DYNAMIC2\n}\n";
+        let defined: HashSet<Vec<u8>> = [b"have".to_vec()].into_iter().collect();
+        let out = weak_undefined(ir, &defined);
+        assert!(!out.contains("@_DYNAMIC = "));
+        assert!(out.contains("@have = extern_weak global i32\n"));
+        assert!(out.contains("c\"@_DYNAMIC\\00\""));
+        assert!(!out.contains("declare extern_weak"));
+        assert!(out.contains("  %a = icmp ne ptr null, null\n"));
+        assert!(out.contains("  call void null()\n"));
+        assert!(out.contains("ptr @have\n"));
+        assert!(out.contains("ptr @_DYNAMIC2\n"));
+    }
+
+    #[test]
+    fn stack_protectors_are_removed() {
+        let ir = "attributes #0 = { nounwind sspstrong uwtable \"x\"=\"ssp \" }\ndefine void @f() ssp {\n  ; sspstrong stays here\n";
+        let out = no_stack_protector(ir);
+        assert!(out.contains("attributes #0 = { nounwind uwtable \"x\"=\"ssp \" }\n"));
+        assert!(out.contains("define void @f() {\n"));
+        assert!(out.contains("; sspstrong stays here"));
+    }
+
+    #[test]
+    fn old_symbol_versions_are_dropped() {
+        let ir = "module asm \".symver libattr_getxattr, getxattr@ATTR_1.0\"\nmodule asm \".globl x\"\n";
+        assert_eq!(symbol_versions(ir).unwrap(), "module asm \".globl x\"\n");
+        assert!(symbol_versions("module asm \".symver a, b@@V\"\n").is_err());
     }
 
     #[test]
