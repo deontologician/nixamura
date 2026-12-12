@@ -448,6 +448,15 @@ that is computed at run time makes the whole image keep every call. The
 union over the closure's programs prunes the kernel's table exactly as
 level 0 does for ordinary binaries.
 
+Before the modules of a program are merged, each file's module is reduced
+to the names in that file's dynamic symbol table. Anything else was bound
+inside the file when it was linked and the loader would never let another
+file's definition stand in; without this, two libraries with a private
+helper of the same name (gnutls and OpenSSL both carry
+`aesni_ecb_encrypt`) silently shared the first one found. Names a file's
+module and its machine code share without exporting get a prefix of the
+file's own on both sides.
+
 A name the module refers to but defines only as a label in a function's
 inline assembly (libpsx's signal restorer) is found in the assembly text
 and given the program's prefix there too.

@@ -33,11 +33,57 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 die() { echo "project: $exe: $*" >&2; exit 1; }
 
+# Whether a file carries bitcode. The count reads the whole listing: a grep
+# that stops at the first match would kill the lister, and under pipefail
+# that reads as "no".
+has_bitcode() { [ "$(llvm-readelf -S --wide "$1" 2> /dev/null | grep -c ' \.nxm_bitcode ' || true)" -gt 0 ]; }
 section() { llvm-objcopy --dump-section "$1=$2" "$exe" /dev/null 2> /dev/null && [ -s "$2" ]; }
 section .nxm_bitcode "$work/exe.bc" \
   || die "it carries no bitcode: it was not built by the source-form package set"
 natives=()
 if section .nxm_native "$work/exe-native.o"; then natives+=("$work/exe-native.o"); fi
+
+# A file's names that are not in its dynamic symbol table are its own: its
+# link bound every use of them inside the file, and the loader never lets
+# another file's definition stand in. Two libraries of one program may each
+# have a helper of the same name (gnutls and OpenSSL both carry
+# `aesni_ecb_encrypt`). So before the modules meet, each is reduced to what
+# its file exports. The names its module and its machine code share without
+# exporting them cannot become invisible; they get a prefix of the file's
+# own on both sides instead.
+#   own_names <file> <module> <native object or ''> <prefix> [<name to keep>]
+own_names() {
+  local file=$1 bc=$2 native=$3 tag=$4 extra=${5:-}
+  llvm-nm -D --defined-only "$file" 2> /dev/null | awk '{ print $NF }' | sed 's/@.*//' | sort -u > "$bc.exports"
+  llvm-nm --defined-only --extern-only "$bc" | awk '{ print $NF }' | sort -u > "$bc.defines"
+  # Both sides of a symbol version are named in assembly, which a rename
+  # of the module would not reach.
+  llvm-dis -o - "$bc" | sed -n 's/^module asm "[[:space:]]*\.symver[[:space:]]*\([^,[:space:]]*\)[[:space:]]*,[[:space:]]*\([^@[:space:]]*\)@.*/\1\n\2/p' \
+    | sort -u > "$bc.versioned"
+  : > "$bc.wants"
+  : > "$bc.shared"
+  if [ -n "$native" ]; then
+    llvm-nm --undefined-only "$native" | awk '{ print $NF }' | sort -u | comm -12 - "$bc.defines" > "$bc.wants"
+    { llvm-nm --defined-only --extern-only "$native" | awk '{ print $NF }'; cat "$bc.wants"; } \
+      | sort -u | comm -23 - "$bc.exports" | comm -23 - "$bc.versioned" > "$bc.shared"
+  fi
+  if [ -s "$bc.shared" ]; then
+    awk -v p="$tag" '{ print $1, p $1 }' "$bc.shared" > "$bc.redefine"
+    llvm-objcopy --redefine-syms="$bc.redefine" "$native" "$native.private"
+    mv "$native.private" "$native"
+    llvm-dis -o - "$bc" | nixamura ir-rename "$tag" "$bc.shared" | llvm-as -o "$bc.private"
+    mv "$bc.private" "$bc"
+  fi
+  {
+    cat "$bc.exports" "$bc.versioned"
+    comm -23 "$bc.wants" "$bc.shared"
+    comm -12 "$bc.wants" "$bc.shared" | awk -v p="$tag" '{ print p $1 }'
+    [ -z "$extra" ] || echo "$extra"
+  } | sort -u > "$bc.keep"
+  opt -passes=internalize -internalize-public-api-file="$bc.keep" "$bc" -o "$bc.own"
+  mv "$bc.own" "$bc"
+}
+own_names "$exe" "$work/exe.bc" "${natives[0]:-}" nxm_x_ main
 
 hash=$(sha256sum < "$exe" | cut -c1-32)
 base=$(basename "$exe" | tr -c 'A-Za-z0-9_\n' '_' | cut -c1-40)
@@ -92,7 +138,7 @@ load_queue
 # program or its libraries define replaces it in turn.
 if [ -n "${ALLOCATOR:-}" ]; then
   allocator=$(realpath "$ALLOCATOR")
-  llvm-readelf -S --wide "$allocator" | grep -q ' \.nxm_bitcode ' \
+  has_bitcode "$allocator" \
     || die "the allocator $ALLOCATOR carries no bitcode"
   case " ${loaded[*]} " in *" $allocator "*) ;; *) loaded+=("$allocator") ;; esac
 fi
@@ -113,7 +159,7 @@ if [ -n "${PLUGINS:-}" ] && [ -n "${DL:-}" ] && [[ $imports == *" dlopen"* ]]; t
   while IFS= read -r candidate; do
     candidate=$(realpath "$candidate")
     case " ${queue[*]} " in *" $candidate "*) continue ;; esac
-    llvm-readelf -S --wide "$candidate" 2> /dev/null | grep -q ' \.nxm_bitcode ' || continue
+    has_bitcode "$candidate" || continue
     # What it would bring along, without committing to it yet.
     saved_queue=("${queue[@]}"); saved_loaded=("${loaded[@]}"); saved_plugins=("${plugins[@]}"); saved_i=$i
     queue+=("$candidate")
@@ -271,6 +317,9 @@ while [ "$n" -lt "${#loaded[@]}" ]; do
     if llvm-objcopy --dump-section ".nxm_native=$work/lib$n-native.o" "$library" /dev/null 2> /dev/null \
       && [ -s "$work/lib$n-native.o" ]; then
       inputs+=("$work/lib$n-native.o")
+      own_names "$library" "$work/lib$n.bc" "$work/lib$n-native.o" "nxm_l${n}_"
+    else
+      own_names "$library" "$work/lib$n.bc" '' "nxm_l${n}_"
     fi
   else
     # No bitcode: it can only be left out, which is right exactly when
