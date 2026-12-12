@@ -51,17 +51,6 @@ rec {
         nixamura source-closure --store-paths ${closureInfo}/store-paths --out $out
       '';
 
-  # Builders for programs in source form: one bitcode module per program,
-  # which the image build links into the kernel.
-  bitcode = import ./bitcode.nix {
-    inherit
-      pkgs
-      lib
-      llvm
-      tools
-      ;
-  };
-
   # A closure from the source-form package set: each of its programs,
   # merged with the libraries it names and the C library into one module
   # for the kernel's link (../source/project.sh). A program in the closure
@@ -550,7 +539,7 @@ rec {
           cmp -s $tbl.new $tbl || cp $tbl.new $tbl
           # The closure's programs in bitcode form join the link; a stub
           # takes each one's place in the root filesystem.
-          nixamura programs --store-paths ${closure}/store-paths ${
+          nixamura programs ${
             lib.optionalString (projected != null) "--projected ${projected}"
           } --out "$TMPDIR/programs"
           cp "$TMPDIR"/programs/programs.c "$TMPDIR"/programs/programs.mk kernel/nixamura/

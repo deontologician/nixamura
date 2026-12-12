@@ -158,9 +158,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
         rootfs::emit_initramfs_list(&services, &store_paths, &etc_files, &outdir, facts.get("links"), directories)?;
     let syscalls = args.syscalls.as_deref().map(read_json).transpose()?;
     let syscalls = syscalls.as_ref();
-    // Both kinds: built by the old toolchain (static, module embedded), and
-    // stock builds that the projection turns into modules.
-    let mut bitcode_programs = crate::programs::find(&store_paths).len();
+    // Programs that carry the bitcode of their link, which the projection
+    // turns into modules for the kernel's link.
+    let mut bitcode_programs = 0usize;
     for sp in &store_paths {
         crate::programs::walk(std::path::Path::new(sp), &mut |p| {
             let executable = std::fs::symlink_metadata(p)

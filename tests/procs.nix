@@ -1,17 +1,21 @@
 # A linked-in program that forks and exits, under Restart=always: each
 # process must have its own copy of the program's data.
-{ config, lib, ... }:
+{ lib, pkgs, ... }:
 let
-  program = config.system.build.nixamura.bitcode.mkProgram {
-    name = "procs";
-    src = ./procs.c;
-  };
+  program = pkgs.runCommandCC "nixamura-procs-program" { } ''
+    mkdir -p $out/bin
+    $CC -O2 -Wall -o $out/bin/procs ${./procs.c}
+  '';
 in
 {
   imports = [ ./bench.nix ];
+  nixamura.sourceForm = true;
   nixamura.ring0 = true;
   nixamura.services = lib.mkForce [ "procs" ];
-  nixamura.assume = [ "ring0" ];
+  nixamura.assume = [
+    "ring0"
+    "build-platform-paths"
+  ];
   systemd.services.procs = {
     description = "Fork and exit, again and again";
     wantedBy = [ "multi-user.target" ];

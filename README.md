@@ -400,7 +400,7 @@ definition of a name wins, and an archive member is taken only when
 something needs it. That last rule matters beyond size, because musl is
 written for it (a program that never cancels a thread gets no cancellation
 points). The result is one module with one visible symbol, the entry
-point, plus one native object. `nixamura ir-program --stock` then rewrites
+point, plus one native object. `nixamura ir-program` then rewrites
 the module for its new surroundings:
 
 - every name the program defines gets a prefix of its own, because in the
@@ -554,12 +554,6 @@ What it does not do yet:
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
 - One CPU.
-
-An earlier form of this, a hand-built toolchain with a patched musl and
-per-package overrides (`nix/bitcode.nix`, `userland/ld.sh`,
-`tests/bench-builtin.nix`, `tests/procs.nix`, `tests/nginx-source.nix`),
-is still in the tree and is what `checks.builtin` and `checks.procs` run.
-It goes once nginx and Python run on the stock path.
 
 ## Results
 
@@ -754,7 +748,6 @@ source/default.nix   the source-form package set: stock nixpkgs, bitcode kept in
 source/ld.sh         its linker wrapper: links as asked, then once more to bitcode
 source/project.sh    one stock-built program -> one module and one native object for the kernel link
 source/runtime.sh    the archive of helper routines the code generator calls by name
-nix/bitcode.nix      the earlier hand-built source-form toolchain (to be removed)
 default.nix          plain-Nix entry point for the example and tests
 flake.nix            optional wrapper around default.nix
 nix/baseline-vm.nix  stock NixOS guest used as the baseline
@@ -774,7 +767,7 @@ kernel/nixamura/     in-kernel code compiled into every image
   report.c           hit and miss counters
   direct.c, builtin.c   system calls as function calls; starting a linked-in program
 userland/start.c     where a linked-in program starts
-userland/            otherwise the earlier toolchain's linker and musl replacements
+userland/dl.c        dlopen and dlsym answered from the table made at build time
 kernel/patches/      five kernel patches: PID 1 hook, LTO keep list,
                      dispatch of specialized entries, ring 0, linked-in programs
 tests/               QEMU boot tests and their closures
@@ -819,9 +812,12 @@ tests/               QEMU boot tests and their closures
   show packets dropped.
 - `checks.ring0`: the example appliance with `nixamura.ring0`. Requires the
   same answer as the stock baseline.
-- `checks.builtin`: the benchmark program compiled into the kernel's link.
-  Requires its entry point in the kernel's symbol table, a clean run, and a
-  `getppid` cheap enough that it can only have been a direct call.
+- `checks.source`: the benchmark program, built by the stock package set
+  and linked into the kernel. Requires its entry point in the kernel's
+  symbol table, a clean run, and a `getppid` cheap enough that it can only
+  have been a direct call.
+- `checks.source-shell`, `checks.source-tls`, `checks.source-python`,
+  `checks.appliance-source`: see "Programs in source form".
 - `checks.procs`: a linked-in program that forks and exits under
   `Restart=always`. Requires each process to have its own copy of the
   program's data.

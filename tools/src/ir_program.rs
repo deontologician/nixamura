@@ -677,15 +677,8 @@ pub fn fixed_address(ir: &str) -> String {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    // --stock: the module comes from a package compiled as nixpkgs compiles
-    // it (source/), so what the old toolchain did at compile time is done
-    // here, on the module.
-    let (stock, args) = match args {
-        [flag, rest @ ..] if flag == "--stock" => (true, rest),
-        _ => (false, args),
-    };
     let [with, names] = args else {
-        return Err("usage: nixamura ir-program [--stock] <prefix> <file of names to rename> < in.ll > out.ll".into());
+        return Err("usage: nixamura ir-program <prefix> <file of names to rename> < in.ll > out.ll".into());
     };
     if with.is_empty() || !with.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(format!("'{with}' is not a usable prefix"));
@@ -702,16 +695,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let mut ir = String::new();
     std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
     let ir = constructors(&ir)?.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
-    let ir = if stock {
-        let (ir, count) = syscalls(&ir);
-        eprintln!("ir-program: {count} inline system calls became calls");
-        let ir = forwarders(&ir);
-        let ir = no_dependent_libraries(&ir);
-        let ir = resumes(&ir);
-        weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename)
-    } else {
-        ir
-    };
+    // The module comes from packages compiled as nixpkgs compiles anything,
+    // for an ordinary process; the rest makes it fit the kernel's link.
+    let (ir, count) = syscalls(&ir);
+    eprintln!("ir-program: {count} inline system calls became calls");
+    let ir = forwarders(&ir);
+    let ir = no_dependent_libraries(&ir);
+    let ir = resumes(&ir);
+    let ir = weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename);
     let ir = libcalls(&ir, &rename)?;
     let out = prefix(ir.as_bytes(), &rename, with.as_bytes())?;
     std::io::stdout().write_all(&out).map_err(|e| e.to_string())

@@ -335,7 +335,7 @@ llvm-nm --defined-only "$work/native.o" | awk '$2 != "t" && $2 != "d" && $2 != "
 cat "$work/defined.module" "$work/defined.native" | grep -vx "$entry" | sort -u > "$work/own"
 
 llvm-dis -o - "$work/internal.bc" \
-  | nixamura ir-program --stock "$prefix" "$work/own" > "$work/module.ll"
+  | nixamura ir-program "$prefix" "$work/own" > "$work/module.ll"
 llvm-as "$work/module.ll" -o "$work/module.bc"
 
 # The same names in the native object.

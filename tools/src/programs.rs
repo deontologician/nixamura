@@ -1,30 +1,18 @@
-//! programs: the closure's programs in source form, prepared for the kernel link.
+//! programs: the closure's projected programs, prepared for the kernel link.
 //!
-//!   nixamura programs --store-paths <file> --out <dir>
+//!   nixamura programs --projected <dir> --out <dir>
 //!
-//! A program built by the source-form toolchain (nix/bitcode.nix) is an
-//! ordinary static executable that also carries, in sections of its own,
-//! the LLVM bitcode module of the whole program:
-//!
-//!   .nxm_entry    the name of the module's one visible symbol
-//!   .nxm_bitcode  the module
-//!   .nxm_native   the object holding the few C library routines that stay
-//!                 assembly
-//!   .nxm_error    present when the module could not be made, or breaks a
-//!                 rule; the text says which
-//!
-//! The executable runs anywhere, which is what lets a package's build run
-//! its own programs. In an image the module is linked into the kernel and a
-//! stub is left at the executable's path. This writes what that takes:
+//! `<dir>` is what the image build made of the closure's programs
+//! (source/project.sh): an index of paths, and for each program the name of
+//! its entry point, its module and its native object. In an image the
+//! module is linked into the kernel and a stub is left at the program's
+//! path. This writes what that takes:
 //!
 //!   programs.c     the table the kernel's loader looks programs up in
 //!   programs.mk    the objects to add to the link
 //!   <n>.o_shipped  each distinct module and native object
 //!   stubs/<n>      what goes into the root filesystem at the program's path
 //!   replace.tsv    original path -> stub, for `nixamura mkcpio`
-//!
-//! A program that carries .nxm_error fails the image build: a package built
-//! in source form is either linked in or refused.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -42,7 +30,6 @@ pub struct Program {
     pub name: String,
     pub module: Vec<u8>,
     pub native: Option<Vec<u8>>,
-    pub error: Option<String>,
 }
 
 pub fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
@@ -56,45 +43,6 @@ pub fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
             Err(_) => {}
         }
     }
-}
-
-/// What a source-form executable carries, or None for any other file.
-pub fn embedded(path: &Path) -> Option<Program> {
-    // Such a program is a static executable that is not position
-    // independent. Nearly everything else in a NixOS closure is, so the
-    // file header rules most files out before they are read whole.
-    let mut head = [0u8; 20];
-    {
-        use std::io::Read;
-        let mut f = std::fs::File::open(path).ok()?;
-        f.read_exact(&mut head).ok()?;
-    }
-    if &head[..4] != b"\x7fELF" || crate::elf::u16_at(&head, 16) != Some(2) {
-        return None;
-    }
-    let elf = Elf::parse(std::fs::read(path).ok()?)?;
-    let section = |name: &str| -> Option<Vec<u8>> {
-        let s = elf.shdrs.iter().find(|s| elf.section_name(s) == name)?;
-        elf.data.get(s.offset as usize..(s.offset + s.size) as usize).map(<[u8]>::to_vec)
-    };
-    let entry = String::from_utf8(section(".nxm_entry")?).ok()?;
-    let entry = entry.trim();
-    let name = entry.strip_prefix(ENTRY_PREFIX)?;
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return None;
-    }
-    let module = section(".nxm_bitcode");
-    let mut error = section(".nxm_error").map(|e| String::from_utf8_lossy(&e).trim().to_string());
-    if module.is_none() && error.is_none() {
-        error = Some("it carries an entry name but no module".into());
-    }
-    Some(Program {
-        path: path.to_string_lossy().into_owned(),
-        name: name.to_string(),
-        module: module.unwrap_or_default(),
-        native: section(".nxm_native"),
-        error,
-    })
 }
 
 /// Whether a file is a dynamically linked executable, and if so whether it
@@ -172,27 +120,9 @@ pub fn projected(dir: &str) -> Result<Vec<Program>, String> {
             name,
             module: read(format!("{dir}/{sub}/module.bc"))?,
             native: Some(read(format!("{dir}/{sub}/native.o"))?),
-            error: None,
         });
     }
     Ok(out)
-}
-
-/// The closure's source-form executables, in a fixed order.
-pub fn find(store_paths: &[String]) -> Vec<Program> {
-    let mut out = Vec::new();
-    for sp in store_paths {
-        walk(Path::new(sp), &mut |p| {
-            let Ok(m) = std::fs::symlink_metadata(p) else { return };
-            if !m.is_file() || m.permissions().mode() & 0o111 == 0 {
-                return;
-            }
-            if let Some(program) = embedded(p) {
-                out.push(program);
-            }
-        });
-    }
-    out
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
@@ -200,31 +130,20 @@ pub fn main(args: &[String]) -> Result<(), String> {
     for pair in args.chunks(2) {
         match pair {
             [k, v] => opt.insert(k.as_str(), v.as_str()),
-            _ => return Err("usage: nixamura programs --store-paths <file> [--projected <dir>] --out <dir>".into()),
+            _ => return Err("usage: nixamura programs [--projected <dir>] --out <dir>".into()),
         };
     }
     let need = |k: &str| opt.get(k).copied().ok_or_else(|| format!("missing {k}"));
-    let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
     let write = |p: String, data: &[u8]| std::fs::write(&p, data).map_err(|e| format!("{p}: {e}"));
-    let store_paths: Vec<String> =
-        read(need("--store-paths")?)?.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
     let out = need("--out")?;
     std::fs::create_dir_all(format!("{out}/stubs")).map_err(|e| format!("{out}: {e}"))?;
 
-    let mut programs = find(&store_paths);
-    if let Some(dir) = opt.get("--projected") {
-        programs.extend(projected(dir)?);
-    }
-    let refused: Vec<String> = programs
-        .iter()
-        .filter_map(|p| p.error.as_ref().map(|e| format!("  {}: {}", p.path, e.replace('\n', "\n    "))))
-        .collect();
-    if !refused.is_empty() {
-        return Err(format!(
-            "these programs were built in source form but cannot be linked into the image:\n{}",
-            refused.join("\n")
-        ));
-    }
+    // Without --projected the image has no linked-in programs, and the
+    // table is empty.
+    let programs = match opt.get("--projected") {
+        Some(dir) => projected(dir)?,
+        None => Vec::new(),
+    };
     let mut objects: Vec<String> = Vec::new();
     let mut natives: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
     // The same executable at two paths is one program with two stubs.

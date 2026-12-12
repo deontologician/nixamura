@@ -45,8 +45,6 @@ let
         nixamura.assume = [ "ring0" ];
       }
     ]).config.system.build.nixamura;
-  # The appliance with nginx in source form, linked into the kernel image.
-  nginxSource = (evalNixos [ ./tests/nginx-source.nix ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   forkingTest = (evalNixos [ ./tests/forking.nix ]).config.system.build.nixamura;
   fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
@@ -60,7 +58,6 @@ let
       }
     ]).config.system.build.nixamura;
   benchSource = (evalNixos [ ./tests/bench-source.nix ]).config.system.build.nixamura;
-  benchBuiltin = (evalNixos [ ./tests/bench-builtin.nix ]).config.system.build.nixamura;
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
@@ -141,10 +138,8 @@ in
 {
   inherit appliance;
   ring0-image = ring0.image;
-  nginx-source-image = nginxSource.image;
   bench-image = benchTest.image;
   bench-ring0-image = benchRing0.image;
-  bench-builtin-image = benchBuiltin.image;
   bench-source-image = benchSource.image;
   benchSourceHost = (evalNixos [ ./tests/bench-source.nix ]).pkgs;
   bench-source-projected = benchSource.projected;
@@ -179,9 +174,6 @@ in
     ring0 =
       qemuTest "ring0" ./tests/boot-test.sh
         "${ring0.image}/bzImage ${./tests/expected-response.txt}";
-    # A program built from source into the kernel's link runs there and
-    # calls the kernel directly.
-    builtin = qemuTest "builtin" ./tests/builtin-test.sh "${benchBuiltin.image}";
     # The same benchmark, with every program in its closure built by the
     # stock package definitions and projected from the bitcode they carry.
     source = qemuTest "source" ./tests/builtin-test.sh "${benchSource.image}";
@@ -196,10 +188,6 @@ in
     appliance-source =
       qemuTest "appliance-source" ./tests/boot-test.sh
         "${applianceSource.image}/bzImage ${./tests/expected-response.txt}";
-    # nginx and its libraries, compiled from source into the kernel image.
-    nginx-source =
-      qemuTest "nginx-source" ./tests/nginx-source-test.sh
-        "${nginxSource.image} ${./tests/expected-response.txt} ${./tests/boot-test.sh}";
     # Such a program forks and is restarted: each process has its own data.
     procs = qemuTest "procs" ./tests/procs-test.sh "${procsTest.image}";
     # The same image again: its descriptor-kind recipes are taken, and with
