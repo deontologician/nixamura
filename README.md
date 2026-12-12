@@ -448,6 +448,10 @@ that is computed at run time makes the whole image keep every call. The
 union over the closure's programs prunes the kernel's table exactly as
 level 0 does for ordinary binaries.
 
+A shared library that can also be executed (libcap's prints its version)
+counts as a library and stays a file; running it is not something an image
+supports.
+
 Before the modules of a program are merged, each file's module is reduced
 to the names in that file's dynamic symbol table. Anything else was bound
 inside the file when it was linked and the loader would never let another

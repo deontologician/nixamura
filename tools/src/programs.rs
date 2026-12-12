@@ -52,7 +52,8 @@ pub fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
 /// bitcode of its link (source/ld.sh), Some(false) for any other
 /// executable (one without bitcode, or a statically linked one, which is
 /// what compilers that do not go through this set's linker produce), None
-/// for a file that is not a program at all, shared libraries included.
+/// for a file that is not a program at all, shared libraries included,
+/// also one that has an interpreter and can be run.
 pub fn stock(path: &Path) -> Option<bool> {
     let mut head = [0u8; 20];
     {
@@ -66,6 +67,13 @@ pub fn stock(path: &Path) -> Option<bool> {
     let elf = Elf::parse(std::fs::read(path).ok()?)?;
     let has = |name: &str| elf.shdrs.iter().any(|s| elf.section_name(s) == name);
     if elf.has_interp() {
+        // A shared library that can also be run (libcap prints its version
+        // that way) is a library: it has a name others link against, and
+        // its entry point is not a `main`. It stays a file in the image.
+        const DT_SONAME: i64 = 14;
+        if elf.dynamic().iter().any(|(tag, _)| *tag == DT_SONAME) {
+            return None;
+        }
         return Some(has(".nxm_bitcode"));
     }
     // No interpreter: a static executable, a static position-independent
