@@ -62,6 +62,7 @@ let
   benchSource = (evalNixos [ ./tests/bench-source.nix ]).config.system.build.nixamura;
   benchBuiltin = (evalNixos [ ./tests/bench-builtin.nix ]).config.system.build.nixamura;
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
+  sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
@@ -139,6 +140,7 @@ in
   benchSourceHost = (evalNixos [ ./tests/bench-source.nix ]).pkgs;
   bench-source-projected = benchSource.projected;
   procs-image = procsTest.image;
+  source-shell-image = sourceShell.image;
   inherit (nixamura)
     facts
     residual
@@ -168,6 +170,8 @@ in
     # The same benchmark, with every program in its closure built by the
     # stock package definitions and projected from the bitcode they carry.
     source = qemuTest "source" ./tests/builtin-test.sh "${benchSource.image}";
+    # Stock bash and coreutils, linked into the kernel, run a script.
+    source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
     # nginx and its libraries, compiled from source into the kernel image.
     nginx-source =
       qemuTest "nginx-source" ./tests/nginx-source-test.sh
