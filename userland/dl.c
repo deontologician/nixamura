@@ -39,6 +39,17 @@ struct nxm_dl_lib {
 extern const struct nxm_dl_lib *const nxm_dl_libs[];
 extern const unsigned long nxm_dl_count;
 
+/*
+ * File names without a directory that the program's code asks for, each
+ * with the object the loader's search would have found for it.
+ */
+struct nxm_dl_name {
+	const char *name;
+	const struct nxm_dl_lib *lib;
+};
+extern const struct nxm_dl_name nxm_dl_names[];
+extern const unsigned long nxm_dl_name_count;
+
 static const char *nxm_dl_error;
 static char nxm_dl_self;
 
@@ -80,6 +91,10 @@ static const struct nxm_dl_lib *nxm_dl_find(const char *path)
 	for (i = 0; i < nxm_dl_count; i++)
 		if (!strcmp(nxm_dl_libs[i]->path, path))
 			return nxm_dl_libs[i];
+	if (!strchr(path, '/'))
+		for (i = 0; i < nxm_dl_name_count; i++)
+			if (!strcmp(nxm_dl_names[i].name, path))
+				return nxm_dl_names[i].lib;
 	return 0;
 }
 
@@ -93,7 +108,7 @@ void *dlopen(const char *file, int mode)
 	if (!file)
 		return &nxm_dl_self;
 	lib = nxm_dl_find(file);
-	if (!lib && realpath(file, resolved))
+	if (!lib && strchr(file, '/') && realpath(file, resolved))
 		lib = nxm_dl_find(resolved);
 	if (!lib) {
 		nxm_dl_error = "the image was not built with this shared object";

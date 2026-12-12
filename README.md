@@ -417,19 +417,27 @@ the module for its new surroundings:
 - position-independent code becomes fixed-address code, stack protectors
   are removed, and weak references to names nothing defines become null.
 
-**`dlopen`.** What a program will load at run time is not knowable at
-build time, so the projection applies the loader's own test to every
-shared object in the closure: one whose undefined symbols the program, its
-libraries, the object's own libraries and the C library can supply could
-be loaded, and is built in. Its libraries join the program's. Its own
-names stay private, as with `RTLD_LOCAL`, down to the assembly routines it
-shares with nothing else (OpenSSL's legacy provider has its own copy of
-libcrypto's). `dlopen` (`userland/dl.c`) then looks a path up in a table
-made at build time, runs that object's constructors the first time, and
-`dlsym` reads its export table. This is how Python reaches its C extension
-modules: 89 shared objects are built into the interpreter. It is also why
-a closure that holds bash and Python gives bash a copy of every library
-that could be loaded as a bash builtin.
+**`dlopen`.** `nixamura source-dlopen` reads the program's bitcode and
+follows every argument that can reach `dlopen`'s name parameter, through
+wrapper functions and across libraries. Where every such argument is a
+string constant, only the named objects are built in; a bare name such as
+`libkmod.so.2` is searched for on the run paths of the program and its
+libraries, and resolved through a name table at run time. `busctl` gets one
+built-in object this way. Where any name is computed, or the address of
+`dlopen` or of a wrapper is taken, the set is not knowable, and the
+projection falls back to the loader's own test on every shared object in
+the closure: one whose undefined symbols the program, its libraries, the
+object's own libraries and the C library can supply could be loaded, and is
+built in. Its libraries join the program's. Its own names stay private, as
+with `RTLD_LOCAL`, down to the assembly routines it shares with nothing
+else (OpenSSL's legacy provider has its own copy of libcrypto's). `dlopen`
+(`userland/dl.c`) then looks a path up in a table made at build time, runs
+that object's constructors the first time, and `dlsym` reads its export
+table. This is how Python reaches its C extension modules: 89 shared
+objects are built into the interpreter. It is also why a closure that holds
+bash and Python gives bash a copy of every library that could be loaded as
+a bash builtin. Two limits: `dlopen` of a library the program already links
+returns null, and a named object that carries no bitcode is not available.
 
 **The closure.** A package that records the compiler it was built with
 (Python's `sysconfig` does) drags that compiler into the closure, and

@@ -143,55 +143,123 @@ if [ -n "${ALLOCATOR:-}" ]; then
   case " ${loaded[*]} " in *" $allocator "*) ;; *) loaded+=("$allocator") ;; esac
 fi
 
-# dlopen. A program that imports it may load, at run time, any shared
-# object it can find. Which ones is not knowable here, so the answer is
-# the loader's own test, applied to every shared object of the closure
-# (PLUGINS lists them): one whose undefined symbols this program, its
-# libraries, the object's own libraries and the C library can supply could
-# be loaded, and is built in. The libraries it names join the program's.
+# dlopen. A program that imports it may load shared objects at run time.
+# Where every call passes a constant file name, those files are the
+# answer. Where some call computes the name it may be any shared object the
+# program can find, and the answer is every one in the closure (PLUGINS
+# lists them). Either way the loader's own test applies: an object whose
+# undefined symbols this program, its libraries, the object's own
+# libraries and the C library can supply could be loaded, and is built in.
+# The libraries it names join the program's.
 # Its own names stay its own, as with RTLD_LOCAL: its module is internalized
 # down to one descriptor, which userland/dl.c finds by path.
 dynsyms() { llvm-nm -D "$1" "$2" 2> /dev/null | awk '{ print $NF }' | sed 's/@.*//' | sort -u; }
 imports=$(for file in "${queue[@]}"; do llvm-nm -D --undefined-only "$file" 2> /dev/null || true; done)
+# consider <shared object>: take it for dlopen if it could be loaded.
+consider() {
+  local candidate
+  candidate=$(realpath "$1")
+  case " ${queue[*]} " in *" $candidate "*) return 0 ;; esac
+  has_bitcode "$candidate" || return 0
+  # What it would bring along, without committing to it yet.
+  saved_queue=("${queue[@]}"); saved_loaded=("${loaded[@]}"); saved_plugins=("${plugins[@]}"); saved_i=$i
+  queue+=("$candidate")
+  if ! (load_queue) > /dev/null 2>&1; then
+    queue=("${saved_queue[@]}"); loaded=("${saved_loaded[@]}"); plugins=("${saved_plugins[@]}"); i=$saved_i
+    return 0
+  fi
+  load_queue
+  # What became one of the program's libraries on its account (new
+  # ones, and any taken earlier for dlopen alone that it links against)
+  # supplies names from here on; the candidate's own names supply
+  # nothing to anyone.
+  {
+    cat "$work/provided"
+    for file in "${loaded[@]}"; do
+      [ "$file" != "$candidate" ] || continue
+      case " ${saved_loaded[*]} " in *" $file "*) ;; *) dynsyms --defined-only "$file" ;; esac
+    done
+  } \
+    | sort -u > "$work/provided.with"
+  llvm-nm -D --undefined-only "$candidate" | awk '$1 == "U" { print $2 }' | sed 's/@.*//' | sort -u > "$work/needs"
+  if [ -n "$(comm -23 "$work/needs" "$work/provided.with")" ]; then
+    queue=("${saved_queue[@]}"); loaded=("${saved_loaded[@]}"); plugins=("${saved_plugins[@]}"); i=$saved_i
+    return 0
+  fi
+  mv "$work/provided.with" "$work/provided"
+  # The candidate itself is not one of the program's libraries.
+  kept=()
+  for file in "${loaded[@]}"; do [ "$file" = "$candidate" ] || kept+=("$file"); done
+  loaded=("${kept[@]}")
+  plugins+=("$candidate")
+}
+# The file names the program's code passes to dlopen, read off the modules
+# of the program, its libraries and the objects taken so far (nixamura
+# source-dlopen): "$work/dl-targets".
+dl_scan() {
+  local file key list=()
+  mkdir -p "$work/dlscan"
+  for file in "$exe" "${loaded[@]}" "${plugins[@]}"; do
+    key=$(printf %s "$file" | sha256sum | cut -c1-16)
+    if [ ! -e "$work/dlscan/$key.ll" ]; then
+      if llvm-objcopy --dump-section ".nxm_bitcode=$work/dlscan/$key.bc" "$file" /dev/null 2> /dev/null \
+        && [ -s "$work/dlscan/$key.bc" ]; then
+        llvm-dis "$work/dlscan/$key.bc" -o "$work/dlscan/$key.ll"
+      else
+        : > "$work/dlscan/$key.ll"
+      fi
+    fi
+    list+=("$work/dlscan/$key.ll")
+  done
+  nixamura source-dlopen "${list[@]}" > "$work/dl-targets"
+}
+# name=object, for the names without a directory that were found.
+dl_names=()
 if [ -n "${PLUGINS:-}" ] && [ -n "${DL:-}" ] && [[ $imports == *" dlopen"* ]]; then
   dynsyms --defined-only "$MUSL/lib/libc.so" > "$work/provided"
   for file in "${queue[@]}"; do dynsyms --defined-only "$file"; done | sort -u -o "$work/provided" - "$work/provided"
-  while IFS= read -r candidate; do
-    candidate=$(realpath "$candidate")
-    case " ${queue[*]} " in *" $candidate "*) continue ;; esac
-    has_bitcode "$candidate" || continue
-    # What it would bring along, without committing to it yet.
-    saved_queue=("${queue[@]}"); saved_loaded=("${loaded[@]}"); saved_plugins=("${plugins[@]}"); saved_i=$i
-    queue+=("$candidate")
-    if ! (load_queue) > /dev/null 2>&1; then
-      queue=("${saved_queue[@]}"); loaded=("${saved_loaded[@]}"); plugins=("${saved_plugins[@]}"); i=$saved_i
-      continue
+  while IFS= read -r candidate; do realpath "$candidate"; done < "$PLUGINS" | sort -u > "$work/plugins.real"
+  tried=' '
+  while :; do
+    dl_scan
+    count_before=$(( ${#plugins[@]} + ${#loaded[@]} ))
+    # A name with a directory is that file. One without is looked for as
+    # the loader would for a library some object of the program asks for:
+    # on the RUNPATH of each. (LD_LIBRARY_PATH and the system directories
+    # are not part of a closure.)
+    while IFS= read -r name; do
+      found=()
+      case "$name" in
+        */*) [ ! -e "$name" ] || found+=("$name") ;;
+        *)
+          for file in "${queue[@]}" "${plugins[@]}"; do
+            runpath=$(dynamic "$file" RUNPATH)
+            [ -n "$runpath" ] || runpath=$(dynamic "$file" RPATH)
+            IFS=: read -r -a dirs <<< "$runpath"
+            for dir in "${dirs[@]}"; do
+              if [ -e "$dir/$name" ]; then found+=("$dir/$name"); break 2; fi
+            done
+          done
+          ;;
+      esac
+      [ "${#found[@]}" -gt 0 ] || continue
+      real=$(realpath "${found[0]}")
+      [ "$(grep -cFx -- "$real" "$work/plugins.real" || true)" -gt 0 ] || continue
+      case "$name" in */*) ;; *) case " ${dl_names[*]:-} " in *" $name=$real "*) ;; *) dl_names+=("$name=$real") ;; esac ;; esac
+      case "$tried" in *" $real "*) continue ;; esac
+      tried+="$real "
+      consider "$real"
+    done < <(sed -n 's/^name //p' "$work/dl-targets")
+    if [ "$(grep -c '^open ' "$work/dl-targets" || true)" -gt 0 ]; then
+      # Some call computes the name: which objects is not knowable here,
+      # so the answer is the loader's own test applied to every shared
+      # object of the closure.
+      while IFS= read -r candidate; do consider "$candidate"; done < "$work/plugins.real"
+      break
     fi
-    load_queue
-    # What became one of the program's libraries on its account (new
-    # ones, and any taken earlier for dlopen alone that it links against)
-    # supplies names from here on; the candidate's own names supply
-    # nothing to anyone.
-    {
-      cat "$work/provided"
-      for file in "${loaded[@]}"; do
-        [ "$file" != "$candidate" ] || continue
-        case " ${saved_loaded[*]} " in *" $file "*) ;; *) dynsyms --defined-only "$file" ;; esac
-      done
-    } \
-      | sort -u > "$work/provided.with"
-    llvm-nm -D --undefined-only "$candidate" | awk '$1 == "U" { print $2 }' | sed 's/@.*//' | sort -u > "$work/needs"
-    if [ -n "$(comm -23 "$work/needs" "$work/provided.with")" ]; then
-      queue=("${saved_queue[@]}"); loaded=("${saved_loaded[@]}"); plugins=("${saved_plugins[@]}"); i=$saved_i
-      continue
-    fi
-    mv "$work/provided.with" "$work/provided"
-    # The candidate itself is not one of the program's libraries.
-    kept=()
-    for file in "${loaded[@]}"; do [ "$file" = "$candidate" ] || kept+=("$file"); done
-    loaded=("${kept[@]}")
-    plugins+=("$candidate")
-  done < "$PLUGINS"
+    # An object just taken may itself load others.
+    [ "$(( ${#plugins[@]} + ${#loaded[@]} ))" -ne "$count_before" ] || break
+  done
 fi
 
 plugin_inputs=()
@@ -205,6 +273,21 @@ if [ "${#plugins[@]}" -gt 0 ]; then
     for plugin in "${plugins[@]}"; do echo "  &nxm_dl_lib_$n,"; n=$((n + 1)); done
     echo '};'
     echo "const unsigned long nxm_dl_count = $n;"
+    echo 'struct nxm_dl_name { const char *name; const struct nxm_dl_lib *lib; };'
+    echo 'const struct nxm_dl_name nxm_dl_names[] = {'
+    names=0
+    for pair in "${dl_names[@]}"; do
+      n=0
+      for plugin in "${plugins[@]}"; do
+        if [ "$plugin" = "${pair#*=}" ]; then
+          echo "  { \"${pair%%=*}\", &nxm_dl_lib_$n },"
+          names=$((names + 1))
+        fi
+        n=$((n + 1))
+      done
+    done
+    echo '  { 0, 0 } };'
+    echo "const unsigned long nxm_dl_name_count = $names;"
   } > "$work/dl-table.c"
   clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -nostdlibinc -isystem "$MUSL_INCLUDE" -c "$work/dl-table.c" -o "$work/dl-table.bc"
   clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -nostdlibinc -isystem "$MUSL_INCLUDE" -c "$DL" -o "$work/dl.bc"

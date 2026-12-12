@@ -33,6 +33,7 @@ mod measure;
 mod probe;
 mod programs;
 mod snapshot;
+mod source_dlopen;
 mod source_syscalls;
 mod specialize;
 mod syscall_table;
@@ -42,7 +43,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|source-programs|source-closure|ir-program|ir-rename|ir-versions|ir-sites|source-syscalls> ...");
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|source-programs|source-closure|ir-program|ir-rename|ir-versions|ir-sites|source-syscalls|source-dlopen> ...");
         return ExitCode::from(2);
     };
     let result = match command.as_str() {
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         "ir-versions" => ir_program::versions_main(rest),
         "ir-sites" => ir_program::sites_main(rest),
         "source-syscalls" => source_syscalls::main(rest),
+        "source-dlopen" => source_dlopen::main(rest),
         other => Err(format!("unknown command '{other}'")),
     };
     match result {
