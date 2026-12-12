@@ -91,12 +91,14 @@ let
       isUnwind = p: (p.pname or "") == "libunwind";
       cc = withBitcode
         [
-          # After the package's own flags, so it wins over a -Werror
-          # there. This set is nixpkgs' musl-and-clang cross set, where
-          # warnings fire that the package was never built to be free of
-          # (nginx: a sign comparison in musl's CMSG_NXTHDR); whether they
-          # stop a build is not this set's question.
-          "-Wno-error"
+          # This set is nixpkgs' musl-and-clang cross set, where a warning
+          # fires that packages were never built to be free of: a sign
+          # comparison in musl's CMSG_NXTHDR, which stops nginx's -Werror
+          # build. Only that warning is kept from being an error. A
+          # blanket -Wno-error here would also undo the -Werror that
+          # configure scripts probe the compiler with (cryptsetup then
+          # believes clang has the symver attribute).
+          "-Wno-error=sign-compare"
         ]
         baseStdenv.cc
         (
@@ -113,7 +115,7 @@ let
               cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
                 "-flto"
                 "-ffat-lto-objects"
-                "-Wno-error"
+                "-Wno-error=sign-compare"
               ];
               cc-ldflags = map (builtins.replaceStrings [ "${stockUnwind}" ] [ "${libunwind}" ]) (
                 old.nixSupport.cc-ldflags or [ ]

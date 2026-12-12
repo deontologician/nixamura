@@ -378,8 +378,9 @@ becomes nixpkgs' own musl-and-LLVM cross set with two changes made in one
 place, the standard environment. The compiler wrapper adds `-flto
 -ffat-lto-objects`, so every object holds machine code and LLVM bitcode
 side by side; the linker is a wrapper (`source/ld.sh`). Package checks are
-switched off set-wide, `-Wno-error` is added after each package's own
-flags, and the linker accepts a version script that names an undefined
+switched off set-wide, `-Wno-error=sign-compare` is added after each
+package's own flags (musl's `CMSG_NXTHDR` trips it under clang, which
+stops nginx), and the linker accepts a version script that names an undefined
 symbol as GNU ld does (linux-pam needs it; nixpkgs gives the flag to
 packages one at a time). The C library and the C++ runtime (libc++, libunwind) are built
 before that standard environment exists, so the same two changes are
@@ -596,9 +597,6 @@ What it does not do yet:
   and level 2's recipes by kind of descriptor have no counterpart yet.
 - `dlopen` of the main program finds only the built-in objects' exports,
   and an object is never unloaded.
-- `-Wno-error` also reaches the compile tests of `configure` scripts that
-  rely on `-Werror=...` to detect a missing declaration. No package built
-  so far was seen to go wrong from it, and none was checked for it.
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
 - One CPU.
