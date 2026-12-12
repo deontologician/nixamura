@@ -1,16 +1,23 @@
 # The pipeline: evaluated NixOS configuration -> facts -> residual source ->
 # image. Called by nix/module.nix, which exposes the result as
 # config.system.build.nixamura.
+#
+# pkgs builds the image; hostPkgs is the package set of the configuration,
+# whose packages go into it. They differ when the configuration uses the
+# source-form set (../source).
 {
   pkgs,
+  hostPkgs ? pkgs,
   lib,
   config,
   options,
 }:
 let
   factsAttrs = import ./facts.nix {
-    inherit lib config pkgs options;
+    inherit lib config options;
+    pkgs = hostPkgs;
   };
+  sourceForm = hostPkgs.nixamuraSourceForm or false;
 
   # The long-term kernel release the project is pinned to.
   kernel = pkgs.linux_6_18;
@@ -19,7 +26,8 @@ in
 rec {
   # The ids this configuration would have to list in nixamura.assume.
   assumptionIds = import ./facts.nix {
-    inherit lib config pkgs options;
+    inherit lib config options;
+    pkgs = hostPkgs;
     idsOnly = true;
   };
 
@@ -39,6 +47,41 @@ rec {
       tools
       ;
   };
+
+  # A closure from the source-form package set: each of its programs,
+  # merged with the libraries it names and the C library into one module
+  # for the kernel's link (../source/project.sh). A program in the closure
+  # that carries no bitcode fails this build.
+  projected =
+    if !sourceForm then
+      null
+    else
+      pkgs.runCommand "nixamura-projected"
+        {
+          nativeBuildInputs = [
+            tools
+            llvm.llvm
+            llvm.clang-unwrapped
+            llvm.lld
+          ];
+          MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
+          BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
+          START = ../userland/start.c;
+          TARGET = hostPkgs.stdenv.hostPlatform.config;
+        }
+        ''
+          mkdir -p $out
+          : > $out/index.tsv
+          n=0
+          nixamura source-programs --store-paths ${closure}/store-paths > programs
+          export LIBC_CACHE=$PWD/libc-cache
+          while IFS= read -r program; do
+            bash ${../source/project.sh} "$program" "$out/$n" 2>&1 | grep -v '^ir-program: ' || true
+            printf '%s\t%s\n' "$program" "$n" >> $out/index.tsv
+            n=$((n + 1))
+          done < programs
+          echo "projected $n programs"
+        '';
 
   # The residual source: everything about the image that depends on the
   # closure, generated once at build time.
@@ -444,7 +487,9 @@ rec {
           cmp -s $tbl.new $tbl || cp $tbl.new $tbl
           # The closure's programs in bitcode form join the link; a stub
           # takes each one's place in the root filesystem.
-          nixamura programs --store-paths ${closure}/store-paths --out "$TMPDIR/programs"
+          nixamura programs --store-paths ${closure}/store-paths ${
+            lib.optionalString (projected != null) "--projected ${projected}"
+          } --out "$TMPDIR/programs"
           cp "$TMPDIR"/programs/programs.c "$TMPDIR"/programs/programs.mk kernel/nixamura/
           find "$TMPDIR/programs" -maxdepth 1 -name '*.o_shipped' -exec cp {} kernel/nixamura/ \;
           nixamura mkcpio ${residual}/initramfs.list nixamura.cpio ${

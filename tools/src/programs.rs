@@ -45,7 +45,7 @@ pub struct Program {
     pub error: Option<String>,
 }
 
-fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
+pub fn walk(root: &Path, f: &mut dyn FnMut(&Path)) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
@@ -97,6 +97,87 @@ pub fn embedded(path: &Path) -> Option<Program> {
     })
 }
 
+/// Whether a file is a dynamically linked executable, and if so whether it
+/// carries the bitcode of its link (source/ld.sh): Some(true) for a program
+/// the projection can take, Some(false) for one it cannot.
+pub fn stock(path: &Path) -> Option<bool> {
+    let mut head = [0u8; 20];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        f.read_exact(&mut head).ok()?;
+    }
+    if &head[..4] != b"\x7fELF" {
+        return None;
+    }
+    let elf = Elf::parse(std::fs::read(path).ok()?)?;
+    let has = |name: &str| elf.shdrs.iter().any(|s| elf.section_name(s) == name);
+    if !has(".interp") {
+        return None;
+    }
+    Some(has(".nxm_bitcode"))
+}
+
+/// `nixamura source-programs --store-paths <file>`: the closure's
+/// dynamically linked executables, one path per line. Every one of them has
+/// to carry bitcode: a closure in source form has no other kind.
+pub fn list_main(args: &[String]) -> Result<(), String> {
+    let [flag, file] = args else {
+        return Err("usage: nixamura source-programs --store-paths <file>".into());
+    };
+    if flag != "--store-paths" {
+        return Err(format!("unknown option {flag}"));
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let mut without = Vec::new();
+    for sp in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        walk(Path::new(sp), &mut |p| {
+            let Ok(m) = std::fs::symlink_metadata(p) else { return };
+            if !m.is_file() || m.permissions().mode() & 0o111 == 0 {
+                return;
+            }
+            match stock(p) {
+                Some(true) => println!("{}", p.display()),
+                Some(false) => without.push(p.display().to_string()),
+                None => {}
+            }
+        });
+    }
+    if !without.is_empty() {
+        return Err(format!(
+            "these programs in the closure carry no bitcode, so they were not built by the source-form package set:\n  {}",
+            without.join("\n  ")
+        ));
+    }
+    Ok(())
+}
+
+/// Programs the projection prepared (source/project.sh): `<dir>/index.tsv`
+/// has a line `<path>\t<subdirectory>` for each, and the subdirectory holds
+/// `entry`, `module.bc` and `native.o`.
+pub fn projected(dir: &str) -> Result<Vec<Program>, String> {
+    let read = |p: String| std::fs::read(&p).map_err(|e| format!("{p}: {e}"));
+    let index = String::from_utf8(read(format!("{dir}/index.tsv"))?).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in index.lines().filter(|l| !l.is_empty()) {
+        let (path, sub) = line.split_once('\t').ok_or_else(|| format!("{dir}/index.tsv: bad line {line:?}"))?;
+        let entry = String::from_utf8(read(format!("{dir}/{sub}/entry"))?).map_err(|e| e.to_string())?;
+        let name = entry
+            .trim()
+            .strip_prefix(ENTRY_PREFIX)
+            .ok_or_else(|| format!("{dir}/{sub}/entry: not an entry name"))?
+            .to_string();
+        out.push(Program {
+            path: path.to_string(),
+            name,
+            module: read(format!("{dir}/{sub}/module.bc"))?,
+            native: Some(read(format!("{dir}/{sub}/native.o"))?),
+            error: None,
+        });
+    }
+    Ok(out)
+}
+
 /// The closure's source-form executables, in a fixed order.
 pub fn find(store_paths: &[String]) -> Vec<Program> {
     let mut out = Vec::new();
@@ -119,7 +200,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     for pair in args.chunks(2) {
         match pair {
             [k, v] => opt.insert(k.as_str(), v.as_str()),
-            _ => return Err("usage: nixamura programs --store-paths <file> --out <dir>".into()),
+            _ => return Err("usage: nixamura programs --store-paths <file> [--projected <dir>] --out <dir>".into()),
         };
     }
     let need = |k: &str| opt.get(k).copied().ok_or_else(|| format!("missing {k}"));
@@ -130,7 +211,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let out = need("--out")?;
     std::fs::create_dir_all(format!("{out}/stubs")).map_err(|e| format!("{out}: {e}"))?;
 
-    let programs = find(&store_paths);
+    let mut programs = find(&store_paths);
+    if let Some(dir) = opt.get("--projected") {
+        programs.extend(projected(dir)?);
+    }
     let refused: Vec<String> = programs
         .iter()
         .filter_map(|p| p.error.as_ref().map(|e| format!("  {}: {}", p.path, e.replace('\n', "\n    "))))

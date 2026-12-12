@@ -14,16 +14,10 @@
 {
   nixpkgs,
   system ? "x86_64-linux",
+  config ? { },
 }:
-import nixpkgs {
-  localSystem = system;
-  crossSystem = {
-    config = "x86_64-unknown-linux-musl";
-    useLLVM = true;
-    linker = "lld";
-  };
-  overlays = [ ];
-  config.replaceCrossStdenv =
+let
+  replaceCrossStdenv =
     { buildPackages, baseStdenv }:
     let
       inherit (buildPackages) lib;
@@ -46,7 +40,9 @@ import nixpkgs {
         ''
         + builtins.readFile ./ld.sh;
       };
-      unwrapped = native.runCommand "nixamura-source-bintools" { } ''
+      # Under the stock name and attributes: packages decide things by them
+      # (the version of lld, whether the tools are LLVM's).
+      unwrapped = native.runCommand stock.name { passthru = stock.passthru or { }; } ''
         mkdir -p $out/bin
         for tool in ${stock}/bin/*; do
           ln -s "$tool" $out/bin/
@@ -73,6 +69,8 @@ import nixpkgs {
     } (baseStdenv.override { inherit cc; });
   crossOverlays = [
     (final: prev: {
+      # How nix/default.nix knows that a closure is to be projected.
+      nixamuraSourceForm = true;
       musl = prev.musl.overrideAttrs (old: {
         # Bitcode in every object; the library itself still linked from
         # machine code, as upstream builds it.
@@ -83,4 +81,17 @@ import nixpkgs {
       });
     })
   ];
+in
+import nixpkgs {
+  localSystem = system;
+  crossSystem = {
+    config = "x86_64-unknown-linux-musl";
+    useLLVM = true;
+    linker = "lld";
+  };
+  overlays = [ ];
+  config = config // {
+    inherit replaceCrossStdenv;
+  };
+  inherit crossOverlays;
 }

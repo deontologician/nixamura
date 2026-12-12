@@ -302,15 +302,34 @@ let
       section = null;
       out = { };
     } lines).out;
+  # Looking inside a package means building it, at evaluation time. A bare
+  # NixOS system already lists several large ones (systemd, lvm2, nix), so
+  # the packages this configuration adds are searched first, and the bare
+  # system's only for a listed service that the configuration itself gives
+  # no command.
   packagedUnit =
     name:
     let
-      files = builtins.filter builtins.pathExists (
-        concatMap (pkg: [
-          "${pkg}/etc/systemd/system/${name}.service"
-          "${pkg}/lib/systemd/system/${name}.service"
-        ]) config.systemd.packages
-      );
+      barePackages = map toString bare.config.systemd.packages;
+      isBare = pkg: elem (toString pkg) barePackages;
+      filesIn =
+        packages:
+        builtins.filter builtins.pathExists (
+          concatMap (pkg: [
+            "${pkg}/etc/systemd/system/${name}.service"
+            "${pkg}/lib/systemd/system/${name}.service"
+          ]) packages
+        );
+      added = filesIn (builtins.filter (pkg: !(isBare pkg)) config.systemd.packages);
+      complete = (config.systemd.services.${name}.serviceConfig or { }) ? ExecStart;
+      # Only for a service the image is to run: other units are looked at
+      # for ordering alone.
+      listed = elem name config.nixamura.services;
+      files =
+        if added != [ ] || complete || !listed then
+          added
+        else
+          filesIn (builtins.filter isBare config.systemd.packages);
     in
     if files == [ ] then
       { }
@@ -689,7 +708,20 @@ let
           );
         };
         explicitUser = sc ? User;
-        environment = filterAttrs (k: v: !(elem k profileEnv) && v != null) unit.environment;
+        # NixOS puts systemd's own programs on every unit's PATH. The image
+        # has no systemd for them to talk to, so they are left out;
+        # otherwise every closure would contain all of systemd. PATH is put
+        # together again from the unit's `path`, as NixOS does it: taking
+        # the entry out of the finished string would keep the dependency.
+        environment =
+          let
+            env = filterAttrs (k: v: !(elem k profileEnv) && v != null) unit.environment;
+            path = builtins.filter (p: toString p != toString config.systemd.package) unit.path;
+          in
+          env
+          // lib.optionalAttrs (env ? PATH) {
+            PATH = "${lib.makeBinPath path}:${lib.makeSearchPathOutput "bin" "sbin" path}";
+          };
         serviceConfig =
           filterAttrs (k: _: isCarriedKey k) sc // lib.optionalAttrs dynamic { NoNewPrivileges = true; };
       };

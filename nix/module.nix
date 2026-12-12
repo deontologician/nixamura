@@ -6,6 +6,7 @@
   options,
   lib,
   pkgs,
+  modulesPath,
   ...
 }:
 {
@@ -50,6 +51,19 @@
         Names under `environment.etc` to carry into the image, as the symlinks
         NixOS would create. Everything else under /etc is not carried, which
         is what the `system-options` assumption states.
+      '';
+    };
+
+    sourceForm = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Build the configuration with the source-form package set
+        (../source): nixpkgs compiled from source by clang against musl,
+        every program carrying the LLVM bitcode of its link. Each program of
+        the closure is then merged with its libraries and compiled into the
+        kernel image; a program without bitcode fails the build. Needs
+        `ring0`.
       '';
     };
 
@@ -155,7 +169,23 @@
       ];
   };
 
+  config.nixpkgs.pkgs = lib.mkIf config.nixamura.sourceForm (
+    import ../source {
+      nixpkgs = modulesPath + "/../..";
+      inherit (config.nixpkgs) config;
+    }
+  );
+
   # Like system.build.vm or system.build.toplevel: another way to realise
   # this configuration. Attributes: facts, residual, image, run.
-  config.system.build.nixamura = import ./default.nix { inherit pkgs lib config options; };
+  #
+  # The configuration's own package set decides what goes into the image; it
+  # may be the source-form set (../source), which is a cross set. What builds
+  # the image (kernel toolchain, tools, QEMU) always comes from the native
+  # set behind it.
+  config.system.build.nixamura = import ./default.nix {
+    inherit lib config options;
+    pkgs = pkgs.pkgsBuildBuild;
+    hostPkgs = pkgs;
+  };
 }

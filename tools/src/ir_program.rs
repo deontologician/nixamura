@@ -164,9 +164,176 @@ pub fn libcalls(ir: &str, defined: &HashSet<Vec<u8>>) -> Result<String, String> 
     Ok(out)
 }
 
+/// The registers of the x86-64 system-call convention, in the order of
+/// nxm_sys()'s arguments.
+const SYSCALL_REGISTERS: [&str; 7] = ["{ax}", "{di}", "{si}", "{dx}", "{r10}", "{r8}", "{r9}"];
+
+/// Turn inline `syscall` instructions into calls to nxm_sys(), which the
+/// kernel defines to be inlined. Only the shape every C library uses is
+/// taken: result in rax, arguments in the convention's registers in order.
+/// Anything else stays an instruction, which still works: it traps into the
+/// kernel the ordinary way. Returns the text and how many were rewritten.
+pub fn syscalls(ir: &str) -> (String, usize) {
+    const ASM: &str = "asm sideeffect \"syscall\", \"";
+    const DECLARATION: &str = "declare i64 @nxm_sys(i64, i64, i64, i64, i64, i64, i64)\n";
+    let mut out = String::with_capacity(ir.len());
+    let mut count = 0;
+    let mut declared = false;
+    for line in ir.split_inclusive('\n') {
+        declared |= line.starts_with("declare") && line.contains("@nxm_sys(");
+        let rewritten = (|| {
+            let at = line.find(ASM)?;
+            let constraints_at = at + ASM.len();
+            let constraints_len = line[constraints_at..].find('"')?;
+            let constraints = &line[constraints_at..constraints_at + constraints_len];
+            let mut inputs = 0;
+            for (i, c) in constraints.split(',').enumerate() {
+                match (i, c) {
+                    (0, "={ax}") => {}
+                    (_, c) if c.starts_with('~') => {}
+                    (i, c) if SYSCALL_REGISTERS.get(i - 1) == Some(&c) && i - 1 == inputs => inputs += 1,
+                    _ => return None,
+                }
+            }
+            let open = constraints_at + constraints_len + 1;
+            if inputs == 0 || line.as_bytes().get(open) != Some(&b'(') {
+                return None;
+            }
+            let mut depth = 0;
+            let close = open
+                + line[open..].bytes().position(|b| {
+                    match b {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })?;
+            let mut new = String::with_capacity(line.len() + 64);
+            new.push_str(&line[..at]);
+            new.push_str("@nxm_sys");
+            new.push_str(&line[open..close]);
+            for _ in inputs..SYSCALL_REGISTERS.len() {
+                new.push_str(", i64 0");
+            }
+            new.push_str(&line[close..]);
+            Some(new)
+        })();
+        match rewritten {
+            Some(new) => {
+                count += 1;
+                out.push_str(&new);
+            }
+            // A crash in the C library is `hlt`, which in ring 0 would only
+            // wait for an interrupt.
+            None => out.push_str(&line.replace("asm sideeffect \"hlt\", \"", "asm sideeffect \"ud2\", \"")),
+        }
+    }
+    if count > 0 && !declared {
+        out.push_str(DECLARATION);
+    }
+    (out, count)
+}
+
+/// Writable data goes to the sections the kernel copies per address space.
+/// clang's `#pragma clang section` records exactly these attributes; here
+/// they are put on every writable global of a module that was compiled
+/// without the pragma.
+pub fn place_data(ir: &str) -> Result<String, String> {
+    const ATTRIBUTES: &str = "\"bss-section\"=\".nxm_pbss\" \"data-section\"=\".nxm_pdata\"";
+    let mut groups: Vec<(u64, bool)> = Vec::new();
+    for line in ir.lines() {
+        if let Some(rest) = line.strip_prefix("attributes #") {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse() {
+                groups.push((n, rest.contains("\"data-section\"=\".nxm_pdata\"")));
+            }
+        }
+    }
+    let ours = groups.iter().map(|g| g.0 + 1).max().unwrap_or(0);
+    let mut used = false;
+    let mut out = String::with_capacity(ir.len() + 4096);
+    for line in ir.split_inclusive('\n') {
+        let writable = (|| -> Result<bool, String> {
+            if !line.starts_with('@') || line.starts_with("@llvm.") {
+                return Ok(false);
+            }
+            let name_end = if line.as_bytes().get(1) == Some(&b'"') {
+                2 + line[2..].find('"').ok_or("unterminated name")? + 1
+            } else {
+                line.find(' ').unwrap_or(line.len())
+            };
+            let name = &line[..name_end];
+            let Some(rest) = line[name_end..].strip_prefix(" = ") else { return Ok(false) };
+            let mut thread_local = false;
+            for word in rest.split(' ') {
+                match word {
+                    "external" | "extern_weak" | "constant" | "alias" => return Ok(false),
+                    "ifunc" => return Err(format!("{name} is an ifunc, which needs a dynamic linker")),
+                    "global" => {
+                        if thread_local {
+                            return Err(format!("{name} is a thread-local variable, which is not supported yet"));
+                        }
+                        return Ok(true);
+                    }
+                    w if w.starts_with("thread_local") => thread_local = true,
+                    w if w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_()".contains(&b)) => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(false)
+        })()?;
+        if !writable {
+            out.push_str(line);
+            continue;
+        }
+        let body = line.trim_end_matches('\n');
+        // An attribute group, if any, is the last thing on the line.
+        let existing = body.rsplit_once(" #").and_then(|(_, n)| n.parse::<u64>().ok());
+        match existing {
+            Some(n) if groups.iter().any(|g| *g == (n, true)) => out.push_str(line),
+            Some(_) => {
+                return Err(format!(
+                    "{} already has attributes; cannot place it",
+                    body.split(' ').next().unwrap_or("")
+                ))
+            }
+            None => {
+                used = true;
+                out.push_str(body);
+                out.push_str(&format!(" #{ours}\n"));
+            }
+        }
+    }
+    if used {
+        out.push_str(&format!("attributes #{ours} = {{ {ATTRIBUTES} }}\n"));
+    }
+    Ok(out)
+}
+
+/// A module compiled as position-independent code says so in its flags, and
+/// in the kernel's relocatable link the flags decide how everything in the
+/// link is compiled. The program is at a fixed address like the rest.
+pub fn fixed_address(ir: &str) -> String {
+    let mut out = ir.to_string();
+    for level in ["PIC Level", "PIE Level"] {
+        for n in 1..=2 {
+            out = out.replace(&format!("!\"{level}\", i32 {n}}}"), &format!("!\"{level}\", i32 0}}"));
+        }
+    }
+    out
+}
+
 pub fn main(args: &[String]) -> Result<(), String> {
+    // --stock: the module comes from a package compiled as nixpkgs compiles
+    // it (source/), so what the old toolchain did at compile time is done
+    // here, on the module.
+    let (stock, args) = match args {
+        [flag, rest @ ..] if flag == "--stock" => (true, rest),
+        _ => (false, args),
+    };
     let [with, names] = args else {
-        return Err("usage: nixamura ir-program <prefix> <file of names to rename> < in.ll > out.ll".into());
+        return Err("usage: nixamura ir-program [--stock] <prefix> <file of names to rename> < in.ll > out.ll".into());
     };
     if with.is_empty() || !with.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(format!("'{with}' is not a usable prefix"));
@@ -183,6 +350,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let mut ir = String::new();
     std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
     let ir = constructors(&ir)?.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
+    let ir = if stock {
+        let (ir, count) = syscalls(&ir);
+        eprintln!("ir-program: {count} inline system calls became calls");
+        fixed_address(&place_data(&ir)?)
+    } else {
+        ir
+    };
     let ir = libcalls(&ir, &rename)?;
     let out = prefix(ir.as_bytes(), &rename, with.as_bytes())?;
     std::io::stdout().write_all(&out).map_err(|e| e.to_string())
@@ -191,6 +365,30 @@ pub fn main(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_syscalls_become_calls() {
+        let ir = "  %3 = tail call i64 asm sideeffect \"syscall\", \"={ax},{ax},{di},~{rcx},~{r11},~{memory}\"(i64 231, i64 range(i64 -8, 8) %2) #56, !dbg !1\n  call void asm sideeffect \"hlt\", \"~{memory}\"()\n  %4 = call i64 asm sideeffect \"syscall\", \"={ax},{ax},{si},~{rcx}\"(i64 1, i64 2)\n";
+        let (out, count) = syscalls(ir);
+        assert_eq!(count, 1);
+        assert!(out.contains("  %3 = tail call i64 @nxm_sys(i64 231, i64 range(i64 -8, 8) %2, i64 0, i64 0, i64 0, i64 0, i64 0) #56, !dbg !1\n"));
+        assert!(out.contains("asm sideeffect \"ud2\", \"~{memory}\"()"));
+        assert!(out.contains("\"={ax},{ax},{si},~{rcx}\"(i64 1, i64 2)"));
+        assert!(out.ends_with("declare i64 @nxm_sys(i64, i64, i64, i64, i64, i64, i64)\n"));
+    }
+
+    #[test]
+    fn writable_globals_are_placed() {
+        let ir = "@a = internal global i32 0, align 4, !dbg !3\n@b = private unnamed_addr constant [7 x i8] c\"global\\00\"\n@c = external global i32\n@d = dso_local global ptr @a #2\nattributes #2 = { \"bss-section\"=\".nxm_pbss\" \"data-section\"=\".nxm_pdata\" }\n";
+        let out = place_data(ir).unwrap();
+        assert!(out.contains("@a = internal global i32 0, align 4, !dbg !3 #3\n"));
+        assert!(out.contains("c\"global\\00\"\n"));
+        assert!(out.contains("@c = external global i32\n"));
+        assert!(out.contains("@d = dso_local global ptr @a #2\n"));
+        assert!(out.contains("attributes #3 = { \"bss-section\"=\".nxm_pbss\" \"data-section\"=\".nxm_pdata\" }\n"));
+        assert!(place_data("@t = thread_local global i32 0\n").is_err());
+        assert!(place_data("@e = global i32 0 #1\nattributes #1 = { \"x\" }\n").is_err());
+    }
 
     #[test]
     fn math_intrinsics_call_the_programs_own_functions() {

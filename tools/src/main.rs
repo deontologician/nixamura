@@ -11,6 +11,7 @@
 //!   nixamura snapshot       level 2: read what a snapshot boot recorded
 //!   nixamura measure        per-entry cost, with and without specialization
 //!   nixamura programs       find programs in source form and emit what links them in
+//!   nixamura source-programs  list a source-form closure's programs
 //!   nixamura ir-program     make a linked program module fit for the kernel's link
 //!   nixamura probe          ask a running service one question (tests)
 //!
@@ -36,7 +37,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|ir-program> ...");
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|source-programs|ir-program> ...");
         return ExitCode::from(2);
     };
     let result = match command.as_str() {
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         "measure" => measure::main(rest),
         "probe" => probe::main(rest),
         "programs" => programs::main(rest),
+        "source-programs" => programs::list_main(rest),
         "ir-program" => ir_program::main(rest),
         other => Err(format!("unknown command '{other}'")),
     };

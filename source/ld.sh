@@ -11,7 +11,10 @@
 #   .nxm_bitcode  one LLVM module: everything in this link that had bitcode
 #   .nxm_native   one relocatable object: everything that did not
 #                 (hand-written assembly, objects from other compilers)
-#   .nxm_inputs   what the second link loaded, for the record
+#
+# Both without debug information, which names the store paths of headers:
+# the sections must not give the file references it would not otherwise
+# have.
 #
 # The second link never fails the build. A file without these sections is
 # one the projection takes as machine code only.
@@ -43,20 +46,29 @@ done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# The C start files are left out: they are the dynamic loader's side of
+# starting a program, which the projection replaces. Without them nothing
+# refers to main, so it is named as the entry point to keep it.
 second=()
 skip=
+shared=
 for arg in "${args[@]}"; do
   if [ -n "$skip" ]; then skip=; continue; fi
   case "$arg" in
-    -o) skip=1 ;;
+    -o | -e | --entry) skip=1 ;;
     -Map | --Map | --dependency-file | --print-map) skip=1 ;;
-    -Map=* | --Map=* | --dependency-file=* | -M) ;;
+    -Map=* | --Map=* | --dependency-file=* | -M | --entry=*) ;;
+    */Scrt1.o | */crt1.o | */rcrt1.o | */crti.o | */crtn.o | */clang_rt.crtbegin*.o | */clang_rt.crtend*.o) ;;
+    */crtbegin*.o | */crtend*.o) ;;
+    -shared | --shared) shared=1; second+=("$arg") ;;
     *) second+=("$arg") ;;
   esac
 done
+[ -n "$shared" ] || second+=(-e main)
 "$lld" "${second[@]}" --fat-lto-objects --lto-emit-llvm --trace -o "$work/module.bc" \
   > "$work/trace" 2> "$work/log" || exit 0
 [ -s "$work/module.bc" ] || exit 0
+opt --strip-debug "$work/module.bc" -o "$work/module.stripped.bc" 2>> "$work/log" || exit 0
 
 # What had no bitcode: relocatable ELF objects without a .llvm.lto section.
 n=0
@@ -80,8 +92,8 @@ while IFS= read -r input; do
   natives+=("$object")
 done < "$work/trace"
 
-sections=(--add-section ".nxm_bitcode=$work/module.bc" --add-section ".nxm_inputs=$work/trace")
-if [ "${#natives[@]}" -gt 0 ] && "$lld" -r -o "$work/native.o" "${natives[@]}" 2>> "$work/log"; then
+sections=(--add-section ".nxm_bitcode=$work/module.stripped.bc")
+if [ "${#natives[@]}" -gt 0 ] && "$lld" -r --strip-debug -o "$work/native.o" "${natives[@]}" 2>> "$work/log"; then
   sections+=(--add-section ".nxm_native=$work/native.o")
 fi
 llvm-objcopy "${sections[@]}" "$out" "$work/out" 2>> "$work/log" && cat "$work/out" > "$out"

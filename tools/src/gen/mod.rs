@@ -158,7 +158,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
         rootfs::emit_initramfs_list(&services, &store_paths, &etc_files, &outdir, facts.get("links"), directories)?;
     let syscalls = args.syscalls.as_deref().map(read_json).transpose()?;
     let syscalls = syscalls.as_ref();
-    let bitcode_programs = crate::programs::find(&store_paths).len();
+    // Both kinds: built by the old toolchain (static, module embedded), and
+    // stock builds that the projection turns into modules.
+    let mut bitcode_programs = crate::programs::find(&store_paths).len();
+    for sp in &store_paths {
+        crate::programs::walk(std::path::Path::new(sp), &mut |p| {
+            let executable = std::fs::symlink_metadata(p)
+                .map(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0)
+                .unwrap_or(false);
+            if executable && crate::programs::stock(p) == Some(true) {
+                bitcode_programs += 1;
+            }
+        });
+    }
     let config_opts = kconfig::kernel_config(&facts, &services, syscalls, bitcode_programs)?;
     let keep = match syscalls {
         Some(syscalls) if !py::truthy(syscalls.at("open")?) => {

@@ -59,6 +59,7 @@ let
         nixamura.assume = [ "ring0" ];
       }
     ]).config.system.build.nixamura;
+  benchSource = (evalNixos [ ./tests/bench-source.nix ]).config.system.build.nixamura;
   benchBuiltin = (evalNixos [ ./tests/bench-builtin.nix ]).config.system.build.nixamura;
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
@@ -134,6 +135,8 @@ in
   bench-image = benchTest.image;
   bench-ring0-image = benchRing0.image;
   bench-builtin-image = benchBuiltin.image;
+  bench-source-image = benchSource.image;
+  bench-source-projected = benchSource.projected;
   procs-image = procsTest.image;
   inherit (nixamura)
     facts
