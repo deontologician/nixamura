@@ -277,3 +277,95 @@ pub fn main(args: &[String]) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// Why a file ties its store path to a C library other than the source-form
+/// set's (musl): its program interpreter, a library it needs, or its own
+/// name as a library. None for anything else, a file that is not ELF included.
+pub fn other_libc(path: &Path) -> Option<String> {
+    let mut head = [0u8; 20];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        f.read_exact(&mut head).ok()?;
+    }
+    if &head[..4] != b"\x7fELF" {
+        return None;
+    }
+    let elf = Elf::parse(std::fs::read(path).ok()?)?;
+    let glibc = |name: &str| {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        base == "libc.so.6" || base.starts_with("ld-linux")
+    };
+    for p in elf.phdrs.iter().filter(|p| p.kind == crate::elf::PT_INTERP) {
+        let interp = elf.cstr(p.offset as usize);
+        if !interp.rsplit('/').next().unwrap_or(interp).starts_with("ld-musl-") {
+            return Some(format!("program interpreter {interp}"));
+        }
+    }
+    let dynamic = elf.dynamic();
+    for (tag, value) in &dynamic {
+        if *tag != crate::elf::DT_NEEDED && *tag != crate::elf::DT_SONAME {
+            continue;
+        }
+        if let Some(name) = elf.dynstr(&dynamic, *value) {
+            if glibc(name) {
+                let what = if *tag == crate::elf::DT_NEEDED { "needs" } else { "is" };
+                return Some(format!("{what} {name}"));
+            }
+        }
+    }
+    None
+}
+
+/// `nixamura source-closure --store-paths <file> --out <dir>`: split a
+/// source-form closure into the store paths an image carries
+/// (`<dir>/store-paths`) and the ones it leaves out (`<dir>/foreign`, each
+/// with the file that decided it). A store path is left out when a file in
+/// it is built against another C library: such a path belongs to the
+/// machine that compiled the packages (the compiler, its libraries, the
+/// build's shell), and is in the closure only because a package kept the
+/// name of a tool it was built with. Leaving them out is the acknowledged
+/// assumption `build-platform-paths`; nothing else is left out, so a musl
+/// program without bitcode still stops the build (source-programs).
+pub fn closure_main(args: &[String]) -> Result<(), String> {
+    let mut store_paths = None;
+    let mut out = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--store-paths" => store_paths = it.next(),
+            "--out" => out = it.next(),
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    let (Some(file), Some(out)) = (store_paths, out) else {
+        return Err("usage: nixamura source-closure --store-paths <file> --out <dir>".into());
+    };
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let mut kept = String::new();
+    let mut foreign = String::new();
+    for sp in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut why: Option<String> = None;
+        walk(Path::new(sp), &mut |p| {
+            if why.is_some() {
+                return;
+            }
+            let Ok(m) = std::fs::symlink_metadata(p) else { return };
+            if !m.is_file() {
+                return;
+            }
+            if let Some(reason) = other_libc(p) {
+                why = Some(format!("{}: {reason}", p.display()));
+            }
+        });
+        match why {
+            Some(w) => foreign.push_str(&format!("{sp}\t{w}\n")),
+            None => kept.push_str(&format!("{sp}\n")),
+        }
+    }
+    let out = Path::new(out);
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(out.join("store-paths"), kept).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("foreign"), foreign).map_err(|e| e.to_string())?;
+    Ok(())
+}

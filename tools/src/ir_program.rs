@@ -638,6 +638,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         let (ir, count) = syscalls(&ir);
         eprintln!("ir-program: {count} inline system calls became calls");
         let ir = forwarders(&ir);
+        let ir = no_dependent_libraries(&ir);
+        let ir = resumes(&ir);
         weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename)
     } else {
         ir
@@ -660,6 +662,24 @@ mod tests {
         assert!(out.contains("asm sideeffect \"ud2\", \"~{memory}\"()"));
         assert!(out.contains("\"={ax},{ax},{si},~{rcx}\"(i64 1, i64 2)"));
         assert!(out.ends_with("declare i64 @nxm_sys(i64, i64, i64, i64, i64, i64, i64)\n"));
+    }
+
+    #[test]
+    fn resumes_become_calls() {
+        let ir = "define void @f() {\n  resume { ptr, i32 } %5, !dbg !7\n  resume { ptr, i32 } poison\n}\n";
+        let out = resumes(ir);
+        assert!(out.contains("  %nxm.resume.0 = extractvalue { ptr, i32 } %5, 0\n  call void @_Unwind_Resume(ptr %nxm.resume.0), !dbg !7\n  unreachable\n"));
+        assert!(out.contains("  %nxm.resume.1 = extractvalue { ptr, i32 } poison, 0\n"));
+        assert!(out.ends_with("declare void @_Unwind_Resume(ptr)\n"));
+        let defined = "define void @_Unwind_Resume(ptr %0) {\n  resume { ptr, i32 } %1\n}\n";
+        assert!(!resumes(defined).contains("declare"));
+        assert_eq!(resumes("define void @g() {\n  ret void\n}\n"), "define void @g() {\n  ret void\n}\n");
+    }
+
+    #[test]
+    fn library_requests_are_dropped() {
+        let ir = "@a = global i32 0\n!llvm.dependent-libraries = !{!0, !1}\n!0 = !{!\"dl\"}\n";
+        assert_eq!(no_dependent_libraries(ir), "@a = global i32 0\n!0 = !{!\"dl\"}\n");
     }
 
     #[test]
@@ -775,4 +795,66 @@ define internal ptr @memset(ptr %d) comdat {
         assert!(dtors.contains("@nxm_dtors = internal constant [1 x { i32, ptr, ptr }]"));
         assert!(dtors.contains("@nxm_dtors_count = internal constant i64 1\n"));
     }
+}
+
+/// A module can ask its linker for libraries (`#pragma comment(lib, "dl")`
+/// in libunwind). The program is whole already, and the kernel's link has
+/// no such libraries to find, so the request is dropped.
+fn no_dependent_libraries(ir: &str) -> String {
+    ir.lines()
+        .filter(|l| !l.starts_with("!llvm.dependent-libraries = "))
+        .flat_map(|l| [l, "\n"])
+        .collect()
+}
+
+/// A `resume` instruction (C++ code passing an exception on after its
+/// cleanup) is lowered by the code generator to a call of `_Unwind_Resume`
+/// by that plain name, which in the kernel's link names nothing: the
+/// program's own unwinder has the program's prefix by then. The lowering is
+/// done here instead, as an ordinary call that is renamed with the rest.
+fn resumes(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len());
+    let mut count = 0usize;
+    for line in ir.split_inclusive('\n') {
+        let Some(rest) = line.strip_prefix("  resume { ptr, i32 } ") else {
+            out.push_str(line);
+            continue;
+        };
+        let rest = rest.trim_end();
+        let (value, metadata) = match rest.find(", !") {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, ""),
+        };
+        out.push_str(&format!(
+            "  %nxm.resume.{count} = extractvalue {{ ptr, i32 }} {value}, 0\n  call void @_Unwind_Resume(ptr %nxm.resume.{count}){metadata}\n  unreachable\n"
+        ));
+        count += 1;
+    }
+    if count > 0 && !ir.lines().any(|l| (l.starts_with("define ") || l.starts_with("declare ")) && l.contains("@_Unwind_Resume(")) {
+        out.push_str("\ndeclare void @_Unwind_Resume(ptr)\n");
+    }
+    out
+}
+
+/// `nixamura ir-rename <prefix> <file of names> < in.ll > out.ll`: give the
+/// listed names a prefix and change nothing else. The projection uses it for
+/// the names a shared object built in for dlopen shares with its own
+/// machine-code object, which no other part of the program may see.
+pub fn rename_main(args: &[String]) -> Result<(), String> {
+    let [with, names] = args else {
+        return Err("usage: nixamura ir-rename <prefix> <file of names to rename> < in.ll > out.ll".into());
+    };
+    if with.is_empty() || !with.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!("'{with}' is not a usable prefix"));
+    }
+    let rename: HashSet<Vec<u8>> = std::fs::read_to_string(names)
+        .map_err(|e| format!("{names}: {e}"))?
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.as_bytes().to_vec())
+        .collect();
+    let mut ir = Vec::new();
+    std::io::stdin().read_to_end(&mut ir).map_err(|e| e.to_string())?;
+    let out = prefix(&ir, &rename, with.as_bytes())?;
+    std::io::stdout().write_all(&out).map_err(|e| e.to_string())
 }

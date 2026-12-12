@@ -3,7 +3,7 @@
 #   runtime.sh <out.a>
 #
 # Environment: MUSL (the C library's package), BUILTINS (compiler-rt's
-# builtins archive, machine code). On PATH: the LLVM tools.
+# builtins archive, machine code), TARGET. On PATH: the LLVM tools and clang.
 #
 # A program's module is complete before code is generated for it, but code
 # generation adds calls of its own: floor() for an llvm.floor it cannot do
@@ -53,6 +53,12 @@ fi
 
 mkdir "$work/rt"
 (cd "$work/rt" && llvm-ar x "$BUILTINS")
+# compiler-rt's helpers are compiled with stack protectors, as nixpkgs
+# compiles everything. The check itself works where they run (it reads the
+# calling program's thread block); what a failed check calls is by then a
+# name of each program's own, so the archive has its own: stop at once.
+printf 'void __stack_chk_fail(void) { __builtin_trap(); }\n' \
+  | clang --target="$TARGET" -O2 -ffreestanding -fno-stack-protector -x c -c - -o "$work/rt/nxm-stack-chk-fail.o"
 rm -f "$out"
 llvm-ar rcs "$out" $(cat "$work/members") "$work"/rt/*
 echo "runtime: $count C library members, $(ls "$work/rt" | wc -l) compiler-rt members"

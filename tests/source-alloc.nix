@@ -12,7 +12,10 @@ in
   imports = [ ./bench.nix ];
   nixamura.sourceForm = true;
   nixamura.ring0 = true;
-  nixamura.assume = [ "ring0" ];
+  nixamura.assume = [
+    "ring0"
+    "build-platform-paths"
+  ];
 
   networking.hostName = lib.mkForce "alloc";
   nixamura.services = lib.mkForce [ "alloc" ];

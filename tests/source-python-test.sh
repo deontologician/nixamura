@@ -22,6 +22,7 @@ console=$work/console.log
   -machine pc,accel=tcg -cpu max -m 2048 \
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -kernel "$image/bzImage" &
 qemu_pid=$!
 trap 'kill "$qemu_pid" 2>/dev/null || true' EXIT

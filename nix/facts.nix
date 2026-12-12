@@ -893,6 +893,15 @@ let
       + "are off, the services do not use the GS segment or the legacy vsyscall page.";
     source = "nixamura.ring0";
     guard = "none";
+  } ++ lib.optional cfg.sourceForm {
+    id = "build-platform-paths";
+    statement =
+      "Store paths of the machine that built the packages (those holding a file linked against a C "
+      + "library other than the package set's) are in the closure only because a package recorded a "
+      + "tool it was built with. The image leaves them out, and nothing in it runs, loads or reads "
+      + "them. The closure's `foreign` file lists them.";
+    source = "nixamura.sourceForm; nixamura source-closure";
+    guard = "none";
   } ++ [
     {
       id = "services";

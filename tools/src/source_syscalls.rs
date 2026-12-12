@@ -1,0 +1,403 @@
+//! Which system calls a projected program can make.
+//!
+//!   nixamura source-syscalls ir < module.ll        numbers, one a line
+//!   nixamura source-syscalls native < objdump -d   the same for machine code
+//!   nixamura source-syscalls image --projected <dir> --table <tsv> --out <json>
+//!
+//! A program of the source-form package set reaches the kernel in two ways.
+//! Its module calls `nxm_sys()` (nixamura ir-program turned the C library's
+//! inline `syscall` instructions into those calls), nearly always with a
+//! constant number once the few functions that pass a number through are
+//! taken into account. Its native object, hand-written assembly, executes
+//! `syscall` after loading the number into the accumulator. Both are read
+//! here. What cannot be read (a number computed at run time) makes the
+//! answer "open", with the place, and an image with one open program keeps
+//! every system call.
+//!
+//! This is the analysis `nixamura analyze` does on machine code, on a form
+//! where it is nearly exact: the module has already lost everything the
+//! program cannot reach.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
+
+/// Functions of the C library that make a system call whose number another
+/// function handed them through memory, where reading the code does not
+/// follow it: musl's `do_setxid` runs on every thread what `__setxid` was
+/// called with. (relay, the function whose first argument is the number.)
+/// A statement about that library, like the models in analyze.rs.
+const RELAYS: [(&str, &str); 1] = [("do_setxid", "__setxid")];
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Reach {
+    pub numbers: BTreeSet<u64>,
+    pub open: Vec<String>,
+}
+
+fn ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'$' | b'.' | b'_')
+}
+
+/// `... call <ty> @NAME(<ty> [attrs] ARG, ...`: the callee and the last
+/// word of the first argument.
+fn callee_and_first(line: &str) -> Option<(&str, &str)> {
+    let call = if line.trim_start().starts_with("call ") || line.trim_start().starts_with("tail call ") {
+        0
+    } else {
+        line.find(" call ")?
+    };
+    let at = call + line[call..].find(" @")? + 2;
+    let open = at + line[at..].find('(')?;
+    let name = &line[at..open];
+    if name.is_empty() || !name.bytes().all(ident_byte) {
+        return None;
+    }
+    let first = line[open + 1..].split([',', ')']).next()?;
+    Some((name, first.rsplit(' ').next()?))
+}
+
+fn params(define: &str, open: usize) -> Option<(Vec<String>, usize)> {
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, c) in define[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let list = &define[open + 1..close];
+    let mut out = Vec::new();
+    if !list.trim().is_empty() {
+        let mut depth = 0usize;
+        let mut start = 0;
+        let mut pieces = Vec::new();
+        for (i, c) in list.char_indices() {
+            match c {
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    pieces.push(&list[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        pieces.push(&list[start..]);
+        for (n, piece) in pieces.iter().enumerate() {
+            match piece.trim().rsplit(' ').next() {
+                Some(named) if named.starts_with('%') => out.push(named.to_string()),
+                _ => out.push(format!("%{n}")),
+            }
+        }
+    }
+    Some((out, close))
+}
+
+pub fn from_ir(ir: &str) -> Reach {
+    struct Function<'a> {
+        params: Vec<String>,
+        calls: Vec<(&'a str, &'a str)>,
+    }
+    let mut aliases: HashMap<&str, &str> = HashMap::new();
+    let mut functions: BTreeMap<&str, Function> = BTreeMap::new();
+    let mut current: Option<&str> = None;
+    for line in ir.lines() {
+        if let Some(rest) = line.strip_prefix('@') {
+            if let Some((name, value)) = rest.split_once(" = ") {
+                if value.contains(" alias ") {
+                    if let Some(target) = value.rsplit(" @").next() {
+                        aliases.insert(name, target.trim());
+                    }
+                }
+            }
+        } else if line.starts_with("define ") {
+            let Some(at) = line.find(" @") else { continue };
+            let Some(open) = line[at..].find('(').map(|i| at + i) else { continue };
+            let name = &line[at + 2..open];
+            let Some((params, _)) = params(line, open) else { continue };
+            functions.insert(name, Function { params, calls: Vec::new() });
+            current = Some(name);
+        } else if line == "}" {
+            current = None;
+        } else if let (Some(name), Some(call)) = (current, callee_and_first(line)) {
+            if let Some(function) = functions.get_mut(name) {
+                function.calls.push(call);
+            }
+        }
+    }
+    let resolve = |name: &str| -> String {
+        let mut name = name.to_string();
+        for _ in 0..8 {
+            match aliases.get(name.as_str()) {
+                Some(target) => name = target.to_string(),
+                None => break,
+            }
+        }
+        name
+    };
+    // Functions that pass a parameter of their own on as the number.
+    let mut forward: HashSet<String> = HashSet::new();
+    forward.insert("nxm_sys".to_string());
+    loop {
+        let mut grew = false;
+        for (name, function) in &functions {
+            if forward.contains(*name) {
+                continue;
+            }
+            if function.calls.iter().any(|(callee, arg)| {
+                forward.contains(&resolve(callee)) && function.params.iter().any(|p| p == arg)
+            }) {
+                forward.insert(name.to_string());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut reach = Reach::default();
+    let mut relayed: HashSet<&str> = HashSet::new();
+    for (name, function) in &functions {
+        for (callee, arg) in &function.calls {
+            let target = resolve(callee);
+            if !forward.contains(&target) {
+                continue;
+            }
+            if let Ok(number) = arg.parse::<u64>() {
+                reach.numbers.insert(number);
+            } else if forward.contains(*name) && function.params.iter().any(|p| p == arg) {
+                // Accounted for at this function's own callers.
+            } else if let Some((_, source)) = RELAYS.iter().find(|(relay, _)| name.ends_with(relay)) {
+                relayed.insert(source);
+            } else {
+                reach.open.push(format!("{name} passes a number computed at run time to {target}"));
+            }
+        }
+    }
+    // A relay makes the call some other function was given the number for.
+    for source in relayed {
+        for (name, function) in &functions {
+            for (callee, arg) in &function.calls {
+                if !resolve(callee).ends_with(source) {
+                    continue;
+                }
+                match arg.parse::<u64>() {
+                    Ok(number) => {
+                        reach.numbers.insert(number);
+                    }
+                    Err(_) => reach.open.push(format!("{name} passes a number computed at run time to {callee}")),
+                }
+            }
+        }
+    }
+    // A forwarder whose address escapes can be called with any number.
+    for line in ir.lines() {
+        if line.starts_with("define ") || line.starts_with("declare ") || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('@') && line.contains(" alias ") {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find('@') {
+            let name_end = rest[at + 1..].bytes().position(|b| !ident_byte(b)).map_or(rest.len(), |i| at + 1 + i);
+            let name = &rest[at + 1..name_end];
+            let called = rest[name_end..].starts_with('(');
+            if !called && !name.is_empty() && name != "nxm_sys" && forward.contains(&resolve(name)) {
+                reach.open.push(format!("the address of {name}, which passes a system call number on, is taken"));
+            }
+            rest = &rest[name_end..];
+        }
+    }
+    if functions.is_empty() || !ir.contains("@nxm_sys(") && ir.contains("asm sideeffect \"syscall\"") {
+        reach.open.push("the module still has inline syscall instructions".to_string());
+    }
+    reach.open.sort();
+    reach.open.dedup();
+    reach
+}
+
+/// `llvm-objdump -d --no-show-raw-insn` output, AT&T syntax. The number is
+/// followed backwards from each `syscall` in a straight line only: a label,
+/// a jump target or anything else that writes the accumulator ends it.
+pub fn from_objdump(text: &str) -> Reach {
+    fn address(word: &str) -> Option<u64> {
+        u64::from_str_radix(word.trim().trim_end_matches(':'), 16).ok()
+    }
+    let mut targets: HashSet<u64> = HashSet::new();
+    for line in text.lines() {
+        let mut fields = line.trim().split('\t');
+        let (Some(_), Some(mnemonic), Some(operands)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        if mnemonic.starts_with('j') || mnemonic.starts_with("loop") {
+            if let Some(target) = operands.split_whitespace().next().and_then(|w| u64::from_str_radix(w.trim_start_matches("0x"), 16).ok()) {
+                targets.insert(target);
+            }
+        }
+    }
+    let writes_accumulator = |mnemonic: &str, operands: &str| -> bool {
+        let destination = operands.rsplit(',').next().unwrap_or("").trim();
+        let implicit = ["call", "mul", "imul", "div", "idiv", "cpuid", "cmpxchg", "lods", "xchg", "cltq", "cwtl", "cbtw", "rdtsc", "rdmsr", "lahf", "xadd", "in", "rdrand", "rdseed", "xgetbv", "syscall", "sysenter", "int"];
+        ["%rax", "%eax", "%ax", "%al", "%ah"].contains(&destination)
+            || implicit.iter().any(|m| mnemonic.starts_with(m))
+            || (mnemonic.starts_with("pop") && operands.contains("%rax"))
+    };
+    let mut reach = Reach::default();
+    let mut symbol = String::new();
+    let mut value: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(name) = line.strip_suffix(">:").and_then(|l| l.split_once(" <")).map(|(_, n)| n) {
+            symbol = name.to_string();
+            value = None;
+            continue;
+        }
+        let mut fields = line.trim().split('\t');
+        let (Some(at), Some(mnemonic)) = (fields.next(), fields.next()) else { continue };
+        let Some(at) = address(at) else { continue };
+        let operands = fields.next().unwrap_or("").split('#').next().unwrap_or("").trim();
+        if targets.contains(&at) {
+            value = None;
+        }
+        if mnemonic == "syscall" {
+            match value {
+                Some(number) => {
+                    reach.numbers.insert(number);
+                }
+                None => reach.open.push(format!("{symbol}: a syscall instruction whose number is not a constant")),
+            }
+            value = None;
+            continue;
+        }
+        let parts: Vec<&str> = operands.split(',').map(str::trim).collect();
+        let immediate = |word: &str| -> Option<u64> {
+            let digits = word.strip_prefix('$')?;
+            match digits.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => digits.parse().ok(),
+            }
+        };
+        if mnemonic.starts_with("mov") && parts.len() == 2 && ["%eax", "%rax"].contains(&parts[1]) {
+            value = immediate(parts[0]);
+        } else if mnemonic.starts_with("mov") && parts.len() == 2 && parts[1] == "%al" {
+            value = match (value, immediate(parts[0])) {
+                (Some(old), Some(low)) => Some((old & !0xff) | (low & 0xff)),
+                _ => None,
+            };
+        } else if mnemonic.starts_with("xor") && parts.len() == 2 && parts[0] == parts[1] && ["%eax", "%rax"].contains(&parts[0]) {
+            value = Some(0);
+        } else if writes_accumulator(mnemonic, operands) || mnemonic.starts_with("ret") || mnemonic == "jmp" || mnemonic == "jmpq" {
+            value = None;
+        }
+    }
+    reach.open.sort();
+    reach.open.dedup();
+    reach
+}
+
+fn print(reach: &Reach) {
+    for reason in &reach.open {
+        println!("open {reason}");
+    }
+    for number in &reach.numbers {
+        println!("{number}");
+    }
+}
+
+pub fn main(args: &[String]) -> Result<(), String> {
+    let usage = "usage: nixamura source-syscalls <ir|native> < input, or image --projected <dir> --table <tsv> --out <json>";
+    match args {
+        [mode] if mode == "ir" || mode == "native" => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
+            print(&if mode == "ir" { from_ir(&text) } else { from_objdump(&text) });
+            Ok(())
+        }
+        [mode, rest @ ..] if mode == "image" => {
+            let mut projected = None;
+            let mut table = None;
+            let mut out = None;
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let value = it.next().ok_or(usage)?;
+                match flag.as_str() {
+                    "--projected" => projected = Some(value),
+                    "--table" => table = Some(value),
+                    "--out" => out = Some(value),
+                    _ => return Err(usage.into()),
+                }
+            }
+            let (projected, table, out) = (projected.ok_or(usage)?, table.ok_or(usage)?, out.ok_or(usage)?);
+            let table = crate::callsites::read_table(table)?;
+            let names: HashMap<i64, &str> = table.rows.iter().map(|(nr, _, name, _)| (*nr, name.as_str())).collect();
+            let index = std::fs::read_to_string(format!("{projected}/index.tsv")).map_err(|e| format!("{projected}/index.tsv: {e}"))?;
+            let mut numbers: BTreeSet<u64> = BTreeSet::new();
+            let mut dynamic = Vec::new();
+            let mut programs = 0u64;
+            for line in index.lines() {
+                let Some((path, n)) = line.split_once('\t') else { continue };
+                programs += 1;
+                let file = format!("{projected}/{n}/syscalls");
+                let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+                for entry in text.lines() {
+                    match entry.strip_prefix("open ") {
+                        Some(reason) => dynamic.push(serde_json::json!({"object": path, "reason": reason})),
+                        None => {
+                            numbers.insert(entry.parse().map_err(|_| format!("{file}: '{entry}' is not a number"))?);
+                        }
+                    }
+                }
+            }
+            let unknown: Vec<&u64> = numbers.iter().filter(|n| !names.contains_key(&(**n as i64))).collect();
+            if !unknown.is_empty() {
+                return Err(format!("system call numbers that are not in the table: {unknown:?}"));
+            }
+            let json = serde_json::json!({
+                "schema": "nixamura.syscalls/v1",
+                "source": "projected programs (tools/src/source_syscalls.rs)",
+                "open": !dynamic.is_empty(),
+                "numbers": numbers,
+                "names": numbers.iter().map(|n| names[&(*n as i64)]).collect::<Vec<_>>(),
+                "dynamic": dynamic,
+                "stats": {"objects": programs, "executables_reached": programs, "sites_reached": 0},
+            });
+            std::fs::write(out, serde_json::to_string_pretty(&json).map_err(|e| e.to_string())? + "\n").map_err(|e| format!("{out}: {e}"))
+        }
+        _ => Err(usage.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_come_from_calls_and_through_forwarders() {
+        let ir = "define i64 @tid() {\n  %1 = call i64 (i64, ...) @syscall(i64 noundef 186) #3\n  ret i64 %1\n}\ndefine i64 @syscall(i64 noundef %0, ...) {\n  %2 = call i64 @nxm_sys(i64 %0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret i64 %2\n}\ndefine internal void @p_do_setxid(ptr %0) {\n  %2 = load i64, ptr %0\n  %3 = call i64 @nxm_sys(i64 %2, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret void\n}\ndefine i32 @setuid(i32 %0) {\n  %2 = tail call i32 @p___setxid(i32 noundef 105, i32 %0, i32 0, i32 0)\n  ret i32 %2\n}\n@cp_c = internal alias i64 (i64, i64), ptr @sccp\ndefine internal i64 @sccp(i64 noundef %0, i64 noundef %1) {\n  %3 = tail call i64 @nxm_sys(i64 noundef %0, i64 %1, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret i64 %3\n}\ndefine internal i64 @cp(i64 noundef %0, i64 noundef %1) {\n  %3 = tail call i64 @cp_c(i64 noundef %0, i64 noundef %1)\n  ret i64 %3\n}\ndefine i64 @read(i32 %0) {\n  %2 = sext i32 %0 to i64\n  %3 = tail call i64 @cp(i64 noundef 0, i64 noundef %2)\n  %4 = call i64 @nxm_sys(i64 39, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret i64 %3\n}\n";
+        let reach = from_ir(ir);
+        assert_eq!(reach.numbers.iter().copied().collect::<Vec<_>>(), vec![0, 39, 105, 186]);
+        assert!(reach.open.is_empty(), "{:?}", reach.open);
+    }
+
+    #[test]
+    fn a_computed_number_or_an_escaping_forwarder_is_open() {
+        let computed = "define i64 @f(ptr %0) {\n  %2 = load i64, ptr %0\n  %3 = call i64 @nxm_sys(i64 %2, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret i64 %3\n}\n";
+        assert_eq!(from_ir(computed).open.len(), 1);
+        let escaping = "define i64 @fwd(i64 %0) {\n  %2 = call i64 @nxm_sys(i64 %0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  ret i64 %2\n}\ndefine void @g(ptr %0) {\n  store ptr @fwd, ptr %0\n  ret void\n}\n";
+        assert_eq!(from_ir(escaping).open.len(), 1);
+    }
+
+    #[test]
+    fn assembly_loads_the_number_before_syscall() {
+        let text = "0000000000000000 <__clone>:\n       0:      \txorl\t%eax, %eax\n       2:\tmovb\t$0x38, %al\n       4:\tmovq\t%rdi, %r11\n       7:\tsyscall\n       9:\ttestl\t%eax, %eax\n       b:\tjne\t0x20 <__clone+0x20>\n       d:\tmovl\t%eax, %edi\n       f:\txorl\t%eax, %eax\n      11:\tmovb\t$0x3c, %al\n      13:\tsyscall\n      20:\tretq\n\n0000000000000030 <__syscall_cp_asm>:\n      30:\tmovq\t%rsi, %rax\n      33:\tsyscall\n\n0000000000000040 <jumped>:\n      40:\tmovl\t$0x1, %eax\n      45:\tjmp\t0x47 <jumped+0x7>\n      47:\tsyscall\n";
+        let reach = from_objdump(text);
+        assert_eq!(reach.numbers.iter().copied().collect::<Vec<_>>(), vec![56, 60]);
+        assert_eq!(reach.open.len(), 2);
+    }
+}

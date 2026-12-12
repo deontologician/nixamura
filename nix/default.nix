@@ -35,7 +35,21 @@ rec {
   # store path the appliance needs is a reference of this file.
   facts = pkgs.writeText "nixamura-facts.json" (builtins.toJSON factsAttrs);
 
-  closure = pkgs.closureInfo { rootPaths = [ facts ]; };
+  closureInfo = pkgs.closureInfo { rootPaths = [ facts ]; };
+
+  # What the image carries. A source-form closure also names store paths of
+  # the machine that built the packages (a package that records the compiler
+  # it was built with refers to it, and through it to that machine's C
+  # library and shell). They are left out, under the acknowledged assumption
+  # `build-platform-paths`; `foreign` lists them, each with the file that
+  # decided it.
+  closure =
+    if !sourceForm then
+      closureInfo
+    else
+      pkgs.runCommand "nixamura-source-closure" { nativeBuildInputs = [ tools ]; } ''
+        nixamura source-closure --store-paths ${closureInfo}/store-paths --out $out
+      '';
 
   # Builders for programs in source form: one bitcode module per program,
   # which the image build links into the kernel.
@@ -65,6 +79,7 @@ rec {
             llvm.lld
           ];
           MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
+          MUSL_INCLUDE = "${lib.getDev hostPkgs.stdenv.cc.libc}/include";
           # compiler-rt is built before the standard environment that adds
           # bitcode exists, so the projection has its own copy with it.
           BUILTINS =
@@ -110,7 +125,11 @@ rec {
     else
       pkgs.runCommand "nixamura-runtime.a"
         {
-          nativeBuildInputs = [ llvm.llvm ];
+          nativeBuildInputs = [
+            llvm.llvm
+            llvm.clang-unwrapped
+          ];
+          TARGET = hostPkgs.stdenv.hostPlatform.config;
           MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
           BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
         }
@@ -152,14 +171,23 @@ rec {
 
   # Which system calls the closure's programs can make, with the arguments
   # that are constant at each call site.
-  syscalls = pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
-    nixamura analyze \
-      --syscalls ${syscallTable} \
-      --facts ${facts} \
-      --store-paths ${closure}/store-paths \
-      --jobs "$NIX_BUILD_CORES" \
-      --out $out
-  '';
+  #
+  # In a source-form closure every program is projected, and the projection
+  # reads each program's calls off its module (tools/src/source_syscalls.rs).
+  syscalls =
+    if sourceForm then
+      pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
+        nixamura source-syscalls image --projected ${projected} --table ${syscallTable} --out $out
+      ''
+    else
+      pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
+        nixamura analyze \
+          --syscalls ${syscallTable} \
+          --facts ${facts} \
+          --store-paths ${closure}/store-paths \
+          --jobs "$NIX_BUILD_CORES" \
+          --out $out
+      '';
 
   # Level 1: a kernel entry for every kind of call the closure makes with
   # constant arguments, and copies of the closure's programs whose call

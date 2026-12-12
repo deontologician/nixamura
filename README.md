@@ -378,7 +378,11 @@ becomes nixpkgs' own musl-and-LLVM cross set with two changes made in one
 place, the standard environment. The compiler wrapper adds `-flto
 -ffat-lto-objects`, so every object holds machine code and LLVM bitcode
 side by side; the linker is a wrapper (`source/ld.sh`). Package checks are
-switched off set-wide. The wrapper links as asked, so a build can run what
+switched off set-wide, and `-Wno-error` is added after each package's own
+flags. The C library and the C++ runtime (libc++, libunwind) are built
+before that standard environment exists, so the same two changes are
+applied to the compilers nixpkgs builds them with; their definitions are
+otherwise untouched. The wrapper links as asked, so a build can run what
 it builds, and then links the same inputs a second time, stopping at the
 merged LLVM module. It stores the module in a section of the output
 (`.nxm_bitcode`), and next to it the objects that had no bitcode, which is
@@ -409,6 +413,38 @@ the module for its new surroundings:
   process;
 - position-independent code becomes fixed-address code, stack protectors
   are removed, and weak references to names nothing defines become null.
+
+**`dlopen`.** What a program will load at run time is not knowable at
+build time, so the projection applies the loader's own test to every
+shared object in the closure: one whose undefined symbols the program, its
+libraries, the object's own libraries and the C library can supply could
+be loaded, and is built in. Its libraries join the program's. Its own
+names stay private, as with `RTLD_LOCAL`, down to the assembly routines it
+shares with nothing else (OpenSSL's legacy provider has its own copy of
+libcrypto's). `dlopen` (`userland/dl.c`) then looks a path up in a table
+made at build time, runs that object's constructors the first time, and
+`dlsym` reads its export table. This is how Python reaches its C extension
+modules: 89 shared objects are built into the interpreter. It is also why
+a closure that holds bash and Python gives bash a copy of every library
+that could be loaded as a bash builtin.
+
+**The closure.** A package that records the compiler it was built with
+(Python's `sysconfig` does) drags that compiler into the closure, and
+behind it the build machine's C library and shell. `nixamura
+source-closure` leaves out every store path that holds a file linked
+against another C library, and the configuration has to acknowledge that
+as `build-platform-paths`. `config.system.build.nixamura.closure` has the
+list (`foreign`), each path with the file that decided it. Nothing else is
+left out: a musl program without bitcode still stops the build.
+
+**System calls.** The call numbers a projected program can issue are read
+off its module after the rewrite (`nixamura source-syscalls`): the
+constant first argument of each `nxm_sys()` call, with musl's few
+forwarding functions inlined first so their callers' constants are
+visible, and the `syscall` instructions left in its assembly. A number
+that is computed at run time makes the whole image keep every call. The
+union over the closure's programs prunes the kernel's table exactly as
+level 0 does for ordinary binaries.
 
 A library without bitcode can only be left out, which is accepted exactly
 when nothing it defines is needed. Anything else the projection cannot do
@@ -478,17 +514,22 @@ and ring-0 columns are the same benchmark as an ordinary glibc binary.
 `checks.source-shell` (a script in which stock bash and coreutils fork,
 exec and pipe into each other, with GMP's assembly and mimalloc in the
 link), `checks.source-tls` (thread-local variables across four threads
-and a fork).
+and a fork), `checks.source-python` (stock CPython 3.13 running a script
+that imports `math`, `struct`, `zlib`, `hashlib`, `json`, `sqlite3`,
+`threading` and `socket`: every C extension module is a `dlopen` answered
+from the build-time table, with OpenSSL, SQLite and the C++ runtime in the
+link; the image keeps 218 system calls).
+
+The first three were last booted before the closure filter, the C++
+runtime rebuild and the system-call narrowing went in; only
+`source-python` has been booted on the tree as it is now.
 
 What it does not do yet:
 
-- `dlopen`. musl's static stub answers, so a program that loads plugins
-  at run time starts and then fails to load them. Python is in this
-  state: it builds and projects, and its C extension modules are not
-  reachable.
-- Libraries without bitcode are refused when used. In the set that is
-  libunwind and libc++, which come from the compiler's own bootstrap, so
-  C++ programs are out for now.
+- C++ programs link (libc++ and libunwind carry bitcode), and nothing
+  has thrown an exception in one yet: unwinding finds its tables through
+  `dl_iterate_phdr`, which describes a program that is not laid out the
+  way an executable is.
 - Constructors in a native object, `ifunc`s and default symbol versions
   stop the build.
 - The private data pages are not in any VMA. The few calls that pin user
@@ -496,8 +537,13 @@ What it does not do yet:
   into a program's static data. `fork` copies the pages eagerly, all
   programs' data at once, and the range is rounded up to 2 MiB. Every
   thread's thread-local block holds every program's variables.
-- The system-call set of such an image is not narrowed, and levels 1 and
-  2 do not apply to its calls: those analyses read machine code.
+- Levels 1 and 2 do not apply to a projected program's calls: those
+  rewrites work on machine code.
+- `dlopen` of the main program finds only the built-in objects' exports,
+  and an object is never unloaded.
+- `-Wno-error` also reaches the compile tests of `configure` scripts that
+  rely on `-Werror=...` to detect a missing declaration. No package built
+  so far was seen to go wrong from it, and none was checked for it.
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
 - One CPU.

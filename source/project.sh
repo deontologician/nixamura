@@ -2,7 +2,8 @@
 #
 #   project.sh <executable> <out directory>
 #
-# Environment: MUSL (the C library's package, for lib/libc.a), BUILTINS
+# Environment: MUSL (the C library's package, for lib/libc.a), MUSL_INCLUDE
+# (its headers), BUILTINS
 # (compiler-rt's builtins archive, built with bitcode), START
 # (userland/start.c), TARGET, and optionally ALLOCATOR (a shared library
 # whose malloc replaces the C library's), and DL (userland/dl.c) with
@@ -19,6 +20,7 @@
 #   entry      the visible symbol
 #   module.bc  the module
 #   native.o   the native object
+#   syscalls   the system call numbers it can make, or lines "open <why>"
 #
 # and a non-zero exit, with the reason, when the program cannot be taken.
 set -euo pipefail
@@ -118,7 +120,17 @@ if [ -n "${PLUGINS:-}" ] && [ -n "${DL:-}" ] && [[ $imports == *" dlopen"* ]]; t
       continue
     fi
     load_queue
-    { cat "$work/provided"; for file in "${queue[@]:${#saved_queue[@]}}"; do dynsyms --defined-only "$file"; done; } \
+    # What became one of the program's libraries on its account (new
+    # ones, and any taken earlier for dlopen alone that it links against)
+    # supplies names from here on; the candidate's own names supply
+    # nothing to anyone.
+    {
+      cat "$work/provided"
+      for file in "${loaded[@]}"; do
+        [ "$file" != "$candidate" ] || continue
+        case " ${saved_loaded[*]} " in *" $file "*) ;; *) dynsyms --defined-only "$file" ;; esac
+      done
+    } \
       | sort -u > "$work/provided.with"
     llvm-nm -D --undefined-only "$candidate" | awk '$1 == "U" { print $2 }' | sed 's/@.*//' | sort -u > "$work/needs"
     if [ -n "$(comm -23 "$work/needs" "$work/provided.with")" ]; then
@@ -146,8 +158,8 @@ if [ "${#plugins[@]}" -gt 0 ]; then
     echo '};'
     echo "const unsigned long nxm_dl_count = $n;"
   } > "$work/dl-table.c"
-  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -c "$work/dl-table.c" -o "$work/dl-table.bc"
-  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -c "$DL" -o "$work/dl.bc"
+  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -nostdlibinc -isystem "$MUSL_INCLUDE" -c "$work/dl-table.c" -o "$work/dl-table.bc"
+  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -nostdlibinc -isystem "$MUSL_INCLUDE" -c "$DL" -o "$work/dl.bc"
   plugin_inputs+=("$work/dl.bc" "$work/dl-table.bc")
   n=0
   for plugin in "${plugins[@]}"; do
@@ -200,17 +212,31 @@ EOT
       echo "const struct nxm_dl_lib nxm_dl_lib_$n = { \"$plugin\", syms, sizeof(syms) / sizeof(syms[0]) - 1,"
       echo "  nxm_dl_ctors_$n, nxm_dl_dtors_$n, &nxm_dl_ctors_${n}_count, &nxm_dl_dtors_${n}_count, &state };"
     } > "$work/plugin$n-desc.c"
-    clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -fno-builtin -w -c "$work/plugin$n-desc.c" -o "$work/plugin$n-desc.bc"
+    clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -fno-builtin -w -nostdlibinc -isystem "$MUSL_INCLUDE" -c "$work/plugin$n-desc.c" -o "$work/plugin$n-desc.bc"
     llvm-as "$work/plugin$n.ll" -o "$work/plugin$n.named.bc"
     llvm-link "$work/plugin$n.named.bc" "$work/plugin$n-desc.bc" -o "$work/plugin$n.linked.bc"
     keep_plugin=nxm_dl_lib_$n
+    cp "$work/plugin$n.linked.bc" "$work/plugin$n.private.bc"
     if llvm-objcopy --dump-section ".nxm_native=$work/plugin$n-native.o" "$plugin" /dev/null 2> /dev/null \
       && [ -s "$work/plugin$n-native.o" ]; then
-      # Machine code refers to the module by name; those names stay.
-      keep_plugin=$keep_plugin,$(llvm-nm --undefined-only "$work/plugin$n-native.o" | awk '{ print $NF }' | paste -sd,)
-      plugin_inputs+=("$work/plugin$n-native.o")
+      # The names its machine code and its module share are theirs alone
+      # (another object in the program can hold a copy of the same
+      # assembly), so on both sides they get a prefix of this object's.
+      # The module's side of them is all that stays visible.
+      llvm-nm --defined-only --extern-only "$work/plugin$n.linked.bc" | awk '{ print $NF }' | sort -u > "$work/plugin$n.module-defines"
+      llvm-nm --undefined-only "$work/plugin$n-native.o" | awk '{ print $NF }' | sort -u \
+        | comm -12 - "$work/plugin$n.module-defines" > "$work/plugin$n.native-wants"
+      { llvm-nm --defined-only --extern-only "$work/plugin$n-native.o" | awk '{ print $NF }'; cat "$work/plugin$n.native-wants"; } \
+        | sort -u > "$work/plugin$n.shared"
+      awk -v n="$n" '{ print $1, "nxm_dl" n "_" $1 }' "$work/plugin$n.shared" > "$work/plugin$n.redefine"
+      llvm-objcopy --redefine-syms="$work/plugin$n.redefine" "$work/plugin$n-native.o" "$work/plugin$n-native.private.o"
+      llvm-dis "$work/plugin$n.linked.bc" -o - | nixamura ir-rename "nxm_dl${n}_" "$work/plugin$n.shared" \
+        | llvm-as -o "$work/plugin$n.private.bc"
+      wants=$(awk -v n="$n" '{ print "nxm_dl" n "_" $1 }' "$work/plugin$n.native-wants" | paste -sd,)
+      [ -z "$wants" ] || keep_plugin=$keep_plugin,$wants
+      plugin_inputs+=("$work/plugin$n-native.private.o")
     fi
-    opt -passes=internalize -internalize-public-api-list="$keep_plugin" "$work/plugin$n.linked.bc" -o "$work/plugin$n.final.bc"
+    opt -passes=internalize -internalize-public-api-list="$keep_plugin" "$work/plugin$n.private.bc" -o "$work/plugin$n.final.bc"
     plugin_inputs+=("$work/plugin$n.final.bc")
     n=$((n + 1))
   done
@@ -269,7 +295,7 @@ if [ ! -e "$cache/done" ]; then
   : > "$cache/done"
 fi
 ld.lld -static -z muldefs --unresolved-symbols=ignore-all -e "$entry" \
-  --fat-lto-objects --lto-emit-llvm --lto-O0 --trace \
+  --fat-lto-objects --no-dependent-libraries --lto-emit-llvm --lto-O0 --trace \
   "${inputs[@]}" "${plugin_inputs[@]}" --start-lib "$cache"/libc/* "$cache/$(basename "$BUILTINS" .a)"/* --end-lib \
   -o "$work/merged.bc" > "$work/trace" \
   || die "its modules do not link"
@@ -291,6 +317,10 @@ fi
 # Then what the program cannot reach goes.
 llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$work/native.wants"
 keep=$( (echo "$entry"; cat "$work/native.wants") | paste -sd, )
+# C++ cleanup code ends in `resume`, which becomes a call of the unwinder
+# only later (nixamura ir-program), so nothing refers to it by name yet.
+resumes=$(llvm-dis -o - "$work/merged.bc" | grep -c '^  resume ' || true)
+[ "$resumes" -eq 0 ] || keep=$keep,_Unwind_Resume
 opt -passes='internalize,globaldce' -internalize-public-api-list="$keep" "$work/merged.bc" -o "$work/internal.bc"
 
 llvm-nm --defined-only "$work/internal.bc" | awk '{ print $NF }' > "$work/defined.module"
@@ -352,6 +382,12 @@ visible=$(llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print 
 [ -z "$visible" ] || die "its module defines names it shares with the rest of the image (file-level assembly?): $visible"
 
 mkdir -p "$out"
+# Which system calls it can make: read off the module's calls into the
+# kernel and off the native object's syscall instructions.
+{
+  nixamura source-syscalls ir < "$work/module.ll"
+  llvm-objdump -D --no-show-raw-insn -j .nxm_ntext "$work/native.renamed.o" | nixamura source-syscalls native
+} | sort -u > "$out/syscalls"
 printf '%s\n' "$entry" > "$out/entry"
 cp "$work/module.bc" "$out/module.bc"
 cp "$work/native.renamed.o" "$out/native.o"

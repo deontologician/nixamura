@@ -17,6 +17,26 @@
   config ? { },
 }:
 let
+  # The linker every link of the set goes through (ld.sh): `lld` with the
+  # bitcode of the link kept beside its result.
+  sourceLd =
+    native: lld:
+    native.writeTextFile {
+      name = "nixamura-source-ld";
+      executable = true;
+      text = ''
+        #!${native.runtimeShell}
+        PATH=${
+          native.lib.makeBinPath [
+            native.llvmPackages.llvm
+            native.coreutils
+            native.gnugrep
+          ]
+        }
+        lld=${lld}
+      ''
+      + builtins.readFile ./ld.sh;
+    };
   replaceCrossStdenv =
     { buildPackages, baseStdenv }:
     let
@@ -24,22 +44,7 @@ let
       # Native tools, whatever they target: the ones in the binary cache.
       native = buildPackages.buildPackages;
       stock = baseStdenv.cc.bintools.bintools;
-      ld = native.writeTextFile {
-        name = "nixamura-source-ld";
-        executable = true;
-        text = ''
-          #!${native.runtimeShell}
-          PATH=${
-            lib.makeBinPath [
-              native.llvmPackages.llvm
-              native.coreutils
-              native.gnugrep
-            ]
-          }
-          lld=${stock}/bin/${baseStdenv.cc.targetPrefix}ld.lld
-        ''
-        + builtins.readFile ./ld.sh;
-      };
+      ld = sourceLd native "${stock}/bin/${baseStdenv.cc.targetPrefix}ld.lld";
       # Under the stock name and attributes: packages decide things by them
       # (the version of lld, whether the tools are LLVM's).
       unwrapped = native.runCommand stock.name { passthru = stock.passthru or { }; } ''
@@ -53,21 +58,67 @@ let
         done
       '';
       bintools = baseStdenv.cc.bintools.override { bintools = unwrapped; };
-      cc = baseStdenv.cc.override (old: {
-        inherit bintools;
-        nixSupport = (old.nixSupport or { }) // {
-          cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
-            "-flto"
-            "-ffat-lto-objects"
-            # After the package's own flags, so it wins over a -Werror
-            # there. This set is nixpkgs' musl-and-clang cross set, where
-            # warnings fire that the package was never built to be free of
-            # (nginx: a sign comparison in musl's CMSG_NXTHDR); whether they
-            # stop a build is not this set's question.
-            "-Wno-error"
-          ];
-        };
-      });
+      # A compiler wrapper with this set's linker and bitcode in every object.
+      withBitcode =
+        extraFlags: wrapper: more:
+        wrapper.override (
+          old:
+          {
+            inherit bintools;
+            nixSupport = (old.nixSupport or { }) // {
+              cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
+                "-flto"
+                "-ffat-lto-objects"
+              ] ++ extraFlags;
+            };
+          }
+          // more old
+        );
+      # The C++ runtime (libc++, libunwind) is built by the compiler's own
+      # bootstrap, before this standard environment. Their definitions are
+      # used unchanged, with the compiler they were given wrapped the same
+      # way, so that they carry bitcode like everything else.
+      again =
+        pkg: args:
+        pkg.override (
+          {
+            stdenv = buildPackages.overrideCC pkg.stdenv (withBitcode [ ] pkg.stdenv.cc (_: { }));
+          }
+          // args
+        );
+      isUnwind = p: (p.pname or "") == "libunwind";
+      cc = withBitcode
+        [
+          # After the package's own flags, so it wins over a -Werror
+          # there. This set is nixpkgs' musl-and-clang cross set, where
+          # warnings fire that the package was never built to be free of
+          # (nginx: a sign comparison in musl's CMSG_NXTHDR); whether they
+          # stop a build is not this set's question.
+          "-Wno-error"
+        ]
+        baseStdenv.cc
+        (
+          old:
+          let
+            stockUnwind = lib.findFirst isUnwind null (old.extraPackages or [ ]);
+            libunwind = again stockUnwind { };
+            libcxx = again old.libcxx { inherit libunwind; };
+          in
+          lib.optionalAttrs (stockUnwind != null && (old.libcxx or null) != null) {
+            inherit libcxx;
+            extraPackages = map (p: if isUnwind p then libunwind else p) old.extraPackages;
+            nixSupport = (old.nixSupport or { }) // {
+              cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
+                "-flto"
+                "-ffat-lto-objects"
+                "-Wno-error"
+              ];
+              cc-ldflags = map (builtins.replaceStrings [ "${stockUnwind}" ] [ "${libunwind}" ]) (
+                old.nixSupport.cc-ldflags or [ ]
+              );
+            };
+          }
+        );
     in
     buildPackages.stdenvAdapters.addAttrsToDerivation {
       doCheck = false;
@@ -84,6 +135,18 @@ let
           export CFLAGS="-flto -ffat-lto-objects"
           export LDFLAGS="-fno-lto -fno-fat-lto-objects"
         '';
+        # The one program the C library's package installs (iconv) is linked
+        # before the standard environment with this set's linker exists, so
+        # it is pointed at that linker here.
+        postInstall =
+          let
+            cc = prev.musl.stdenv.cc;
+            ld = sourceLd final.pkgsBuildBuild "${cc.bintools.bintools}/bin/${cc.targetPrefix}ld.lld";
+            from = "-o $bin/bin/iconv";
+            post = old.postInstall or "";
+          in
+          assert final.lib.hasInfix from post;
+          builtins.replaceStrings [ from ] [ "-flto -ffat-lto-objects --ld-path=${ld} ${from}" ] post;
       });
     })
   ];

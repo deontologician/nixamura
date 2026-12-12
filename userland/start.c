@@ -22,6 +22,11 @@ struct nxm_ctor {
 	void (*fn)(void);
 	void *data;
 };
+/* What the compiler's start files give each executable and shared object:
+ * the handle C++ code passes to __cxa_atexit for its static destructors.
+ * One program is one object here, so there is one. */
+void *__dso_handle = &__dso_handle;
+
 extern const struct nxm_ctor nxm_ctors[], nxm_dtors[];
 extern const unsigned long nxm_ctors_count, nxm_dtors_count;
 
