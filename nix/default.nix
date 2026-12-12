@@ -83,6 +83,7 @@ rec {
           START = ../userland/start.c;
           DL = ../userland/dl.c;
           TARGET = hostPkgs.stdenv.hostPlatform.config;
+          SYSCALLS = syscallTable;
         }
         ''
           set -o pipefail
@@ -542,7 +543,7 @@ rec {
           nixamura programs ${
             lib.optionalString (projected != null) "--projected ${projected}"
           } --out "$TMPDIR/programs"
-          cp "$TMPDIR"/programs/programs.c "$TMPDIR"/programs/programs.mk kernel/nixamura/
+          cp "$TMPDIR"/programs/programs.c "$TMPDIR"/programs/programs.mk "$TMPDIR"/programs/sites.h kernel/nixamura/
           rm -f kernel/nixamura/runtime.a
           ${lib.optionalString (runtime != null) "cp ${runtime} kernel/nixamura/runtime.a"}
           find "$TMPDIR/programs" -maxdepth 1 -name '*.o_shipped' -exec cp {} kernel/nixamura/ \;

@@ -42,6 +42,19 @@ DECLARE_PER_CPU(u8, nxm_kmode);
 #include <asm/syscalls_64.h>
 #undef __SYSCALL
 
+/*
+ * The handler of each call, inlined where this is used: into the entries
+ * of call sites that pass constants (sites.h), which hand it a frame with
+ * those constants in place for the compiler to follow into the handler.
+ */
+#define __SYSCALL(nr, sym)							\
+	static __always_inline long nxm_h_##nr(const struct pt_regs *r)	\
+	{									\
+		[[clang::always_inline]] return __x64_##sym(r);			\
+	}
+#include <asm/syscalls_64.h>
+#undef __SYSCALL
+
 /* One entry per system call, taking its arguments as a C function does. */
 #define __SYSCALL(nr, sym)							\
 	static long nxm_e_##nr(long a1, long a2, long a3, long a4, long a5,	\
@@ -124,29 +137,13 @@ static __always_inline bool nxm_is_restart(long ret)
 	       ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK;
 }
 
-__visible __attribute__((always_inline))
-long nxm_sys(long n, long a1, long a2, long a3, long a4, long a5, long a6)
+/* Call `entry`, the kernel's side of call `n`, on the kernel stack. */
+static __always_inline long nxm_direct(long n, nxm_entry_t entry, long a1,
+				       long a2, long a3, long a4, long a5,
+				       long a6)
 {
-	nxm_entry_t entry;
 	unsigned long top;
 	long ret;
-
-	/*
-	 * No __builtin_constant_p(n) here: this file is compiled before the
-	 * link inlines it into a caller, and the answer would be fixed at
-	 * "no". A switch folds whenever the caller's number turns out to be
-	 * constant, and is a table lookup where it does not.
-	 */
-	if (nxm_needs_frame(n))
-		return nxm_trap(n, a1, a2, a3, a4, a5, a6);
-
-	switch (n) {
-#define __SYSCALL(nr, sym) case nr: entry = nxm_e_##nr; break;
-#include <asm/syscalls_64.h>
-#undef __SYSCALL
-	default:
-		return -ENOSYS;
-	}
 
 	if (unlikely(READ_ONCE(current_thread_info()->syscall_work)))
 		return nxm_trap(n, a1, a2, a3, a4, a5, a6);
@@ -189,3 +186,43 @@ long nxm_sys(long n, long a1, long a2, long a3, long a4, long a5, long a6)
 		return nxm_work(n, a1, a2, a3, a4, a5, a6, ret);
 	return ret;
 }
+
+__visible __attribute__((always_inline))
+long nxm_sys(long n, long a1, long a2, long a3, long a4, long a5, long a6)
+{
+	nxm_entry_t entry;
+
+	/*
+	 * No __builtin_constant_p(n) here: this file is compiled before the
+	 * link inlines it into a caller, and the answer would be fixed at
+	 * "no". A switch folds whenever the caller's number turns out to be
+	 * constant, and is a table lookup where it does not.
+	 */
+	if (nxm_needs_frame(n))
+		return nxm_trap(n, a1, a2, a3, a4, a5, a6);
+
+	switch (n) {
+#define __SYSCALL(nr, sym) case nr: entry = nxm_e_##nr; break;
+#include <asm/syscalls_64.h>
+#undef __SYSCALL
+	default:
+		return -ENOSYS;
+	}
+	return nxm_direct(n, entry, a1, a2, a3, a4, a5, a6);
+}
+
+/*
+ * A call site that passes constants has an entry of its own (sites.h, from
+ * `nixamura programs`), which comes here with the function that runs the
+ * handler with those constants.
+ */
+static __always_inline long nxm_site(long n, nxm_entry_t entry, long a1,
+				     long a2, long a3, long a4, long a5,
+				     long a6)
+{
+	if (nxm_needs_frame(n))
+		return nxm_trap(n, a1, a2, a3, a4, a5, a6);
+	return nxm_direct(n, entry, a1, a2, a3, a4, a5, a6);
+}
+
+#include "sites.h"

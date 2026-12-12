@@ -42,7 +42,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|source-programs|source-closure|ir-program|ir-rename|ir-versions|source-syscalls> ...");
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|source-programs|source-closure|ir-program|ir-rename|ir-versions|ir-sites|source-syscalls> ...");
         return ExitCode::from(2);
     };
     let result = match command.as_str() {
@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         "ir-program" => ir_program::main(rest),
         "ir-rename" => ir_program::rename_main(rest),
         "ir-versions" => ir_program::versions_main(rest),
+        "ir-sites" => ir_program::sites_main(rest),
         "source-syscalls" => source_syscalls::main(rest),
         other => Err(format!("unknown command '{other}'")),
     };

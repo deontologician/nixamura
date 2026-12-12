@@ -5,7 +5,8 @@
 # Environment: MUSL (the C library's package, for lib/libc.a), MUSL_INCLUDE
 # (its headers), BUILTINS
 # (compiler-rt's builtins archive, built with bitcode), START
-# (userland/start.c), TARGET, and optionally ALLOCATOR (a shared library
+# (userland/start.c), TARGET, SYSCALLS (the kernel's calls with their argument
+# counts, from nixamura syscall-table), and optionally ALLOCATOR (a shared library
 # whose malloc replaces the C library's), and DL (userland/dl.c) with
 # PLUGINS (a file listing the closure's shared objects) for dlopen.
 # On PATH: clang, the LLVM tools, ld.lld, nixamura.
@@ -21,6 +22,7 @@
 #   module.bc  the module
 #   native.o   the native object
 #   syscalls   the system call numbers it can make, or lines "open <why>"
+#   sites      the call-site entries its module names (nixamura ir-sites)
 #
 # and a non-zero exit, with the reason, when the program cannot be taken.
 set -euo pipefail
@@ -334,8 +336,14 @@ llvm-nm --defined-only "$work/internal.bc" | awk '{ print $NF }' > "$work/define
 llvm-nm --defined-only "$work/native.o" | awk '$2 != "t" && $2 != "d" && $2 != "r" && $2 != "b" { print $NF }' > "$work/defined.native"
 cat "$work/defined.module" "$work/defined.native" | grep -vx "$entry" | sort -u > "$work/own"
 
+# ir-program marks the C library's functions that pass a system call number
+# through to be inlined; once they are, each call into the kernel shows its
+# number and constant arguments, and those that have any get an entry of
+# their own (ir-sites).
 llvm-dis -o - "$work/internal.bc" \
-  | nixamura ir-program "$prefix" "$work/own" > "$work/module.ll"
+  | nixamura ir-program "$prefix" "$work/own" \
+  | opt -passes=always-inline -S \
+  | nixamura ir-sites --table "$SYSCALLS" --list "$work/sites" > "$work/module.ll"
 llvm-as "$work/module.ll" -o "$work/module.bc"
 
 # The same names in the native object.
@@ -378,6 +386,7 @@ llvm-objcopy "${renames[@]}" "$work/native.named.o" "$work/native.renamed.o"
   llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print $NF }'
   llvm-nm --defined-only --extern-only "$work/native.renamed.o" | awk '{ print $NF }'
   echo nxm_sys
+  cat "$work/sites"
 } | sort -u > "$work/provided"
 missing=$(comm -23 "$work/undefined" "$work/provided" | tr '\n' ' ')
 [ -z "$missing" ] || die "nothing defines: $missing(shared libraries without bitcode: ${unused[*]:-none})"
@@ -396,6 +405,7 @@ mkdir -p "$out"
   llvm-objdump -D --no-show-raw-insn -j .nxm_ntext "$work/native.renamed.o" | nixamura source-syscalls native
 } | sort -u > "$out/syscalls"
 printf '%s\n' "$entry" > "$out/entry"
+cp "$work/sites" "$out/sites"
 cp "$work/module.bc" "$out/module.bc"
 cp "$work/native.renamed.o" "$out/native.o"
 [ "${#unused[@]}" -eq 0 ] || echo "project: $exe: left out, unused and without bitcode: ${unused[*]}" >&2

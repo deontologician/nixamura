@@ -168,6 +168,11 @@ pub fn from_ir(ir: &str) -> Reach {
     for (name, function) in &functions {
         for (callee, arg) in &function.calls {
             let target = resolve(callee);
+            // A call site's own entry carries the number in its name.
+            if let Some((number, _)) = crate::ir_program::parse_site(&target) {
+                reach.numbers.insert(number);
+                continue;
+            }
             if !forward.contains(&target) {
                 continue;
             }

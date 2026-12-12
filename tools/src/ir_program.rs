@@ -24,7 +24,7 @@
 //! module: the code keeps its four-byte wchar_t, and no wide string crosses
 //! into the kernel.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 
 fn ident_byte(b: u8) -> bool {
@@ -234,6 +234,132 @@ pub fn syscalls(ir: &str) -> (String, usize) {
         out.push_str(DECLARATION);
     }
     (out, count)
+}
+
+/// A call site's own kernel entry, by name: `nxm_s<number>` and then, for
+/// each of the six arguments, `_d` where the value is only known at run time
+/// and `_c<hex>` where the site passes that constant. The name is all the
+/// kernel's side needs to generate the entry (programs.rs).
+pub fn parse_site(name: &str) -> Option<(u64, [Option<u64>; 6])> {
+    let rest = name.strip_prefix("nxm_s")?;
+    let mut parts = rest.split('_');
+    let number = parts.next()?.parse().ok()?;
+    let mut args = [None; 6];
+    for slot in &mut args {
+        let part = parts.next()?;
+        *slot = match part.split_at_checked(1)? {
+            ("d", "") => None,
+            ("c", hex) => Some(u64::from_str_radix(hex, 16).ok()?),
+            _ => return None,
+        };
+    }
+    parts.next().is_none().then_some((number, args))
+}
+
+/// Calls to nxm_sys() whose number and at least one argument the call
+/// takes are literal constants go to an entry of their own, named after the
+/// constants (parse_site). The kernel generates that entry with the
+/// constants compiled into a private copy of the handler. `arity` says how
+/// many arguments each call takes: a constant in a position the call does
+/// not read (the zeros a C library pads with) specializes nothing. The
+/// arguments stay in the call; the entry ignores the ones it has as
+/// constants. Returns the text and the entries it names.
+pub fn sites(ir: &str, arity: &HashMap<u64, u32>) -> (String, BTreeSet<String>) {
+    const CALL: &str = " @nxm_sys(";
+    let mut out = String::with_capacity(ir.len());
+    let mut names = BTreeSet::new();
+    for line in ir.split_inclusive('\n') {
+        let rewritten = (|| {
+            if line.starts_with("declare") {
+                return None;
+            }
+            let at = line.find(CALL)?;
+            let open = at + CALL.len() - 1;
+            let mut depth = 0;
+            let mut args = Vec::new();
+            let mut start = open + 1;
+            let mut close = None;
+            for (i, b) in line.bytes().enumerate().skip(open) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            args.push(line[start..i].trim());
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    b',' if depth == 1 => {
+                        args.push(line[start..i].trim());
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            let close = close?;
+            if args.len() != 7 {
+                return None;
+            }
+            let literal = |a: &str| -> Option<i64> { a.strip_prefix("i64 ")?.parse().ok() };
+            let number = u64::try_from(literal(args[0])?).ok()?;
+            let count = *arity.get(&number)? as usize;
+            let mut name = format!("nxm_s{number}");
+            let mut any = false;
+            for (i, a) in args[1..].iter().enumerate() {
+                match literal(a).filter(|_| i < count) {
+                    Some(v) => {
+                        any = true;
+                        name.push_str(&format!("_c{:x}", v as u64));
+                    }
+                    None => name.push_str("_d"),
+                }
+            }
+            if !any {
+                return None;
+            }
+            let new = format!("{} @{name}({}{}", &line[..at], args[1..].join(", "), &line[close..]);
+            names.insert(name);
+            Some(new)
+        })();
+        match rewritten {
+            Some(new) => out.push_str(&new),
+            None => out.push_str(line),
+        }
+    }
+    for name in &names {
+        out.push_str(&format!("declare i64 @{name}(i64, i64, i64, i64, i64, i64)\n"));
+    }
+    (out, names)
+}
+
+/// `nixamura ir-sites --table <syscalls.tsv> --list <file>`: stdin to
+/// stdout, and the entries named, one a line, to the list.
+pub fn sites_main(args: &[String]) -> Result<(), String> {
+    let [t, table, l, list] = args else {
+        return Err("usage: nixamura ir-sites --table <syscalls.tsv> --list <file> < module.ll".into());
+    };
+    if t != "--table" || l != "--list" {
+        return Err("usage: nixamura ir-sites --table <syscalls.tsv> --list <file> < module.ll".into());
+    }
+    let text = std::fs::read_to_string(table).map_err(|e| format!("{table}: {e}"))?;
+    let mut arity = HashMap::new();
+    for line in text.lines() {
+        let mut f = line.split('\t');
+        if let (Some(Ok(nr)), Some(Ok(count))) = (f.next().map(str::parse::<u64>), f.next().map(str::parse::<u32>)) {
+            arity.insert(nr, count);
+        }
+    }
+    if arity.is_empty() {
+        return Err(format!("{table}: no system calls"));
+    }
+    let mut ir = String::new();
+    std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
+    let (out, names) = sites(&ir, &arity);
+    eprintln!("ir-sites: {} call-site entries", names.len());
+    let listed: String = names.iter().map(|n| format!("{n}\n")).collect();
+    std::fs::write(list, listed).map_err(|e| format!("{list}: {e}"))?;
+    std::io::stdout().write_all(out.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Writable data goes to the sections the kernel copies per address space.
@@ -711,6 +837,27 @@ pub fn main(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_arguments_name_a_site() {
+        let arity: HashMap<u64, u32> = [(72, 3), (0, 3), (39, 0)].into_iter().collect();
+        let ir = "declare i64 @nxm_sys(i64, i64, i64, i64, i64, i64, i64)\n\
+                  \x20 %a = call i64 @nxm_sys(i64 72, i64 range(i64 0, 9) %fd, i64 4, i64 -1, i64 0, i64 0, i64 0) #1, !dbg !2\n\
+                  \x20 %b = call i64 @nxm_sys(i64 0, i64 %fd, i64 %p, i64 %n, i64 0, i64 0, i64 0)\n\
+                  \x20 %c = call i64 @nxm_sys(i64 %n, i64 1, i64 2, i64 3, i64 0, i64 0, i64 0)\n\
+                  \x20 %d = call i64 @nxm_sys(i64 39, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n";
+        let (out, names) = sites(ir, &arity);
+        let name = "nxm_s72_d_c4_cffffffffffffffff_d_d_d";
+        assert_eq!(names.iter().collect::<Vec<_>>(), [name]);
+        assert!(out.contains(&format!("  %a = call i64 @{name}(i64 range(i64 0, 9) %fd, i64 4, i64 -1, i64 0, i64 0, i64 0) #1, !dbg !2\n")));
+        assert!(out.contains("%b = call i64 @nxm_sys(i64 0, i64 %fd"));
+        assert!(out.contains("%c = call i64 @nxm_sys(i64 %n"));
+        assert!(out.contains("%d = call i64 @nxm_sys(i64 39"));
+        assert!(out.ends_with(&format!("declare i64 @{name}(i64, i64, i64, i64, i64, i64)\n")));
+        assert_eq!(parse_site(name), Some((72, [None, Some(4), Some(u64::MAX), None, None, None])));
+        assert_eq!(parse_site("nxm_sys"), None);
+        assert_eq!(parse_site("nxm_s1_d_d"), None);
+    }
 
     #[test]
     fn inline_syscalls_become_calls() {

@@ -471,6 +471,27 @@ space only. Calls that need the caller's saved registers (`clone`,
 delivers signals or reschedules after a call, still go through the
 `syscall` instruction.
 
+**Call sites.** A call that passes constants gets a kernel entry of its
+own. After musl's forwarding functions are inlined, `nixamura ir-sites`
+looks at every `nxm_sys()` call in the module: where the number and at
+least one argument the call actually takes are literal constants, the call
+is renamed after them (`nxm_s72_d_c2_c1_d_d_d` is `fcntl(fd, F_SETFD,
+FD_CLOEXEC)`). `nixamura programs` collects those names over the closure
+and generates, for each, a function that runs on the kernel stack with the
+handler inlined and the constants in place of the arguments
+(`kernel/nixamura/sites.h`); the compiler folds what follows from them. In
+the image of the small test program that `fcntl` entry is: look the
+descriptor up, `set_close_on_exec(fd, 1)`, release it, with the handler's
+dispatch on the command gone. Programs that pass the same constants share
+an entry.
+
+This sees the constants that are in the module when it is projected: the
+program's own link has inlined the C library's wrappers where it chose to,
+and no further. A wrapper it kept (musl's `fcntl()` is variadic and cannot
+be inlined into callers) is one call site with a run-time argument.
+Addresses are not taken as constants, so a fixed path does not yet reach
+the handler; and what each entry saves has not been measured.
+
 A program's code and constants sit in the kernel image and are shared.
 Its writable data cannot be: two processes of one program each need their
 own. The kernel's linker script gathers that data into one range, what the
@@ -544,8 +565,10 @@ What it does not do yet:
   into a program's static data. `fork` copies the pages eagerly, all
   programs' data at once, and the range is rounded up to 2 MiB. Every
   thread's thread-local block holds every program's variables.
-- Levels 1 and 2 do not apply to a projected program's calls: those
-  rewrites work on machine code.
+- Levels 1 and 2 as built for ordinary binaries do not apply to a
+  projected program's calls: those rewrites work on machine code. Its call
+  sites with constant arguments get their own entries (above); fixed paths
+  and level 2's recipes by kind of descriptor have no counterpart yet.
 - `dlopen` of the main program finds only the built-in objects' exports,
   and an object is never unloaded.
 - `-Wno-error` also reaches the compile tests of `configure` scripts that
