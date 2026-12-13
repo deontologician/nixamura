@@ -627,16 +627,31 @@ The small images keep 167 system calls, the appliance keeps 223. The full
 check set, `nix flake check` and the ELF-form corpus have not been rerun
 on this tree.
 
-Stock modules in source form (`nix-build -A smoke-source.<name>`), each as
-nixpkgs ships it and with every program of its closure linked into the
-kernel: memcached, lighttpd, dnsmasq (111 programs), haproxy and chrony
-boot and pass the same protocol probe as in ELF form. unbound and openssh
-pull in all of systemd (233 and 241 programs, about 875 copies of 435
-files); linking that with the kernel as one module took 12 GB and was
-killed on the 15 GB machine this was developed on. With
-`separatePlugins` (below) unbound builds, boots and answers its probe
-(`smoke-source-separate.unbound`); the others of that size are untested.
-The Go services of the corpus are refused, as every Go program is.
+Stock modules in source form, each as nixpkgs ships it and with every
+program of its closure linked into the kernel. All pass the same protocol
+probe as in ELF form.
+
+| Module | Programs in the closure | Built with |
+| --- | --- | --- |
+| memcached | 15 | `smoke-source` |
+| lighttpd | 16 | `smoke-source` |
+| haproxy | 17 | `smoke-source` |
+| chrony | 18 | `smoke-source` |
+| dnsmasq | 111 | `smoke-source` |
+| unbound | 233 | `smoke-source-separate` |
+| tor | 237 | `smoke-source-separate` |
+| mosquitto | 232 | `smoke-source-separate` |
+
+The last three pull in all of systemd (about 875 copies of 435 files).
+Linking that with the kernel as one module took 12 GB and was killed on
+the 15 GB machine this was developed on, hence `separatePlugins` (below).
+
+Not passing: openssh failed its link once (its build asks for retpolines;
+fixed since, not rerun to the end); mariadb has not finished building.
+vsftpd does not compile for musl with clang in nixpkgs itself, and the
+knot module does not evaluate for a cross package set; neither gets as far
+as the projection, and neither is patched here. The Go services of the
+corpus are refused, as every Go program is.
 
 ### Closures too large to link whole
 
@@ -647,7 +662,7 @@ and linked in as such. It is still part of the image and still loaded from
 the build-time table; what it loses is the inlining of kernel handlers
 into its code, so its system calls are function calls into the kernel.
 For unbound's closure that is 559 of 875 copies, and the kernel's link
-then peaks near 4 GB. Off by default: for the Python check it would move
+then peaks near 4 GB. The image is large: tor's kernel has 178 MB of text. Off by default: for the Python check it would move
 every C extension module out of the link.
 
 What it does not do yet:
@@ -675,6 +690,8 @@ What it does not do yet:
 - A library without bitcode that a program names is left out when nothing
   binds to it (libunwind under a C program); its constructors, if it had
   any, do not run.
+- Retpolines a package asks for are dropped from its code, and stack
+  protectors are compiled out.
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
 - One CPU.
