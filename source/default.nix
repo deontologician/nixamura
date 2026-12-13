@@ -39,6 +39,25 @@ let
       ''
       + builtins.readFile ./ld.sh;
     };
+  # The compiler every compile of the set goes through (cc.sh): clang, with
+  # debug information kept out of the bitcode an object carries.
+  sourceCc =
+    native: cc:
+    native.runCommand "nixamura-source-cc" { } (
+      ''
+        mkdir -p $out/bin
+      ''
+      + native.lib.concatMapStrings (name: ''
+        cat > $out/bin/${name} <<'NXM_EOF'
+        #!${native.runtimeShell}
+        real=${cc}/bin/${name}
+        llvm=${native.llvmPackages.llvm}/bin
+        coreutils=${native.coreutils}/bin
+        NXM_EOF
+        cat ${./cc.sh} >> $out/bin/${name}
+        chmod +x $out/bin/${name}
+      '') [ "clang" "clang++" ]
+    );
   replaceCrossStdenv =
     { buildPackages, baseStdenv }:
     let
@@ -67,6 +86,14 @@ let
           old:
           {
             inherit bintools;
+            # The wrapper scripts call cc.sh where they called clang.
+            extraBuildCommands = (old.extraBuildCommands or "") + ''
+              for w in $out/bin/*; do
+                if [ -f "$w" ] && [ ! -L "$w" ]; then
+                  sed -i 's|${old.cc}/bin/clang|${sourceCc native old.cc}/bin/clang|g' "$w"
+                fi
+              done
+            '';
             nixSupport = (old.nixSupport or { }) // {
               cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
                 "-flto"
