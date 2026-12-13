@@ -633,7 +633,8 @@ kernel: memcached, lighttpd, dnsmasq (111 programs), haproxy and chrony
 boot and pass the same protocol probe as in ELF form. unbound and openssh
 pull in all of systemd (233 and 241 programs, about 875 copies of 435
 files); linking that with the kernel as one module took 12 GB and was
-killed on the 15 GB machine this was developed on. SEPARATE_PLACEHOLDER
+killed on the 15 GB machine this was developed on. With
+`separatePlugins` (below) the same closures have not finished a boot yet.
 The Go services of the corpus are refused, as every Go program is.
 
 ### Closures too large to link whole
