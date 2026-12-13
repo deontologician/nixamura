@@ -34,6 +34,11 @@ fn ident_byte(b: u8) -> bool {
 /// Rewrite `@name`, `@"name"`, `$name` and `$"name"` for every name in
 /// `rename`. Quoted strings and comments are copied through untouched.
 pub fn prefix(ir: &[u8], rename: &HashSet<Vec<u8>>, with: &[u8]) -> Result<Vec<u8>, String> {
+    rename_by(ir, &|name| rename.contains(name).then(|| [with, name].concat()))
+}
+
+/// The same with the new name of each name given by `to` (None: unchanged).
+pub fn rename_by(ir: &[u8], to: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(ir.len() + ir.len() / 8);
     let mut i = 0;
     while i < ir.len() {
@@ -71,10 +76,10 @@ pub fn prefix(ir: &[u8], rename: &HashSet<Vec<u8>>, with: &[u8]) -> Result<Vec<u
                 if quoted {
                     out.push(b'"');
                 }
-                if rename.contains(name) {
-                    out.extend_from_slice(with);
+                match to(name) {
+                    Some(new) => out.extend_from_slice(&new),
+                    None => out.extend_from_slice(name),
                 }
-                out.extend_from_slice(name);
                 if quoted {
                     out.push(b'"');
                 }
@@ -319,6 +324,12 @@ pub fn section_bounds(ir: &str) -> Result<(String, Vec<String>), String> {
 /// Replace `@llvm.global_ctors` and `@llvm.global_dtors` by `@nxm_ctors`
 /// and `@nxm_dtors` with their lengths, which start.c declares.
 pub fn constructors(ir: &str) -> Result<String, String> {
+    constructors_as(ir, "internal")
+}
+
+/// The same with the arrays given another linkage: `hidden` for a module
+/// whose constructors another module of the image runs.
+pub fn constructors_as(ir: &str, linkage: &str) -> Result<String, String> {
     const LISTS: [(&str, &str); 2] = [("@llvm.global_ctors", "nxm_ctors"), ("@llvm.global_dtors", "nxm_dtors")];
     let mut out = String::with_capacity(ir.len() + 512);
     let mut counts: [Option<u64>; 2] = [None, None];
@@ -336,7 +347,7 @@ pub fn constructors(ir: &str) -> Result<String, String> {
                 return Err(format!("{llvm} has an unexpected element type"));
             }
             counts[which] = Some(n);
-            out.push_str(&format!("@{name} = internal constant ["));
+            out.push_str(&format!("@{name} = {linkage} constant ["));
             out.push_str(rest);
             continue 'lines;
         }
@@ -344,9 +355,9 @@ pub fn constructors(ir: &str) -> Result<String, String> {
     }
     for (which, (_, name)) in LISTS.iter().enumerate() {
         if counts[which].is_none() {
-            out.push_str(&format!("@{name} = internal constant [0 x {{ i32, ptr, ptr }}] zeroinitializer\n"));
+            out.push_str(&format!("@{name} = {linkage} constant [0 x {{ i32, ptr, ptr }}] zeroinitializer\n"));
         }
-        out.push_str(&format!("@{name}_count = internal constant i64 {}\n", counts[which].unwrap_or(0)));
+        out.push_str(&format!("@{name}_count = {linkage} constant i64 {}\n", counts[which].unwrap_or(0)));
     }
     Ok(out)
 }
@@ -663,6 +674,56 @@ pub fn place_data(ir: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The text of a line of module-level assembly, without the indentation
+/// the source gave it.
+fn module_asm(line: &str) -> Option<&str> {
+    let mut text = line.strip_prefix("module asm \"")?.strip_suffix('"')?;
+    loop {
+        let trimmed = text.trim_start();
+        match trimmed.strip_prefix("\\09") {
+            Some(rest) => text = rest,
+            None => return Some(trimmed),
+        }
+    }
+}
+
+/// The default versions a module declares: (name, the function behind it).
+pub fn default_versions(ir: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in ir.lines() {
+        let Some(rest) = module_asm(line).and_then(|text| text.strip_prefix(".symver ")) else { continue };
+        let Some((implementation, versioned)) = rest.split_once(',') else { continue };
+        if let Some((name, _)) = versioned.trim().split_once("@@") {
+            out.push((name.to_string(), implementation.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// The names a module defines: functions, variables and aliases.
+pub fn defined_names(ir: &str) -> HashSet<Vec<u8>> {
+    let mut out = HashSet::new();
+    for line in ir.lines() {
+        let at = if line.starts_with("define ") {
+            line.find(" @").map(|i| i + 1)
+        } else if line.starts_with('@') && !line.contains(" = external ") && !line.contains(" = extern_weak ") {
+            Some(0)
+        } else {
+            None
+        };
+        let Some(at) = at else { continue };
+        let rest = &line[at + 1..];
+        let name = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or(""),
+            None => &rest[..rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len())],
+        };
+        if !name.is_empty() {
+            out.insert(name.as_bytes().to_vec());
+        }
+    }
+    out
+}
+
 /// Symbol versions are a contract with the dynamic loader. A library gives
 /// an old name to one of its functions with `.symver impl, name@VERSION`,
 /// for programs linked long ago; a program linked today never binds to it,
@@ -679,18 +740,7 @@ pub fn place_data(ir: &str) -> Result<String, String> {
 /// its two lines go too: they would otherwise refer, from assembly that no
 /// rename reaches, to a function that is about to be renamed.
 pub fn symbol_versions(ir: &str) -> Result<String, String> {
-    // The text of a line of module-level assembly, without the indentation
-    // the source gave it.
-    fn asm(line: &str) -> Option<&str> {
-        let mut text = line.strip_prefix("module asm \"")?.strip_suffix('"')?;
-        loop {
-            let trimmed = text.trim_start();
-            match trimmed.strip_prefix("\\09") {
-                Some(rest) => text = rest,
-                None => return Some(trimmed),
-            }
-        }
-    }
+    let asm = module_asm;
     // name -> the function that is its default version.
     let mut defaults: Vec<(String, String)> = Vec::new();
     // Implementations of old versions.
@@ -1073,7 +1123,95 @@ pub fn fixed_address(ir: &str) -> String {
     out
 }
 
+/// `nixamura ir-program prepare [--aliases <file>] [--labels <file>] < in.ll > out.ll`
+///
+/// One file's module (an executable's or a shared library's, as its own
+/// link left it), made fit for the kernel's link in every respect but its
+/// names. `--aliases` gets a line `<name> <function>` for each default
+/// symbol version, `--labels` the labels its inline assembly defines.
+///
+/// `nixamura ir-program bind --map <file> --prefix <prefix> < in.ll > out.ll`
+///
+/// The names. The map has a line `<name> <new name>` for each name the
+/// module defines and each it takes from another module of the image, and
+/// `<name> 0` for a weak reference nothing satisfies, which becomes null.
+/// Labels in inline assembly get the prefix.
 pub fn main(args: &[String]) -> Result<(), String> {
+    let usage = "usage: nixamura ir-program prepare [--aliases <file>] [--labels <file>] | bind --map <file> --prefix <prefix>, < in.ll > out.ll";
+    let (mode, rest) = args.split_first().ok_or(usage)?;
+    if mode != "prepare" && mode != "bind" {
+        // The one-module-per-program form, until the projection stops using it.
+        return main_whole_program(args);
+    }
+    let mut opt: HashMap<&str, &str> = HashMap::new();
+    for pair in rest.chunks(2) {
+        match pair {
+            [k, v] => opt.insert(k.as_str(), v.as_str()),
+            _ => return Err(usage.into()),
+        };
+    }
+    let mut ir = String::new();
+    std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
+    let out = match mode.as_str() {
+        "prepare" => {
+            if let Some(file) = opt.get("--aliases") {
+                let text: String = default_versions(&ir).iter().map(|(n, f)| format!("{n} {f}\n")).collect();
+                std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))?;
+            }
+            let ir = constructors_as(&ir, "hidden")?.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
+            // The module comes from packages compiled as nixpkgs compiles
+            // anything, for an ordinary process; the rest makes it fit the
+            // kernel's link.
+            let (ir, count) = syscalls(&ir);
+            eprintln!("ir-program: {count} inline system calls became calls");
+            let ir = forwarders(&ir);
+            let ir = no_dependent_libraries(&ir);
+            let ir = resumes(&ir);
+            let (ir, _) = section_bounds(&ir)?;
+            let ir = no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?));
+            let ir = libcalls(&ir, &defined_names(&ir))?;
+            let ir = dso_handle(&ir);
+            let (_, labels) = asm_labels(&ir, "");
+            match opt.get("--labels") {
+                Some(file) => {
+                    let text: String = labels.iter().map(|l| format!("{l}\n")).collect();
+                    std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))?;
+                }
+                None if !labels.is_empty() => {
+                    return Err(format!("assembly in the module defines {}, and no file was given to list them in", labels.join(" ")));
+                }
+                None => {}
+            }
+            ir.into_bytes()
+        }
+        "bind" => {
+            let with = opt.get("--prefix").copied().ok_or(usage)?;
+            if with.is_empty() || !with.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(format!("'{with}' is not a usable prefix"));
+            }
+            let file = opt.get("--map").copied().ok_or(usage)?;
+            let mut map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+            let mut bound: HashSet<Vec<u8>> = HashSet::new();
+            for line in std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?.lines() {
+                let Some((name, new)) = line.split_once(' ') else { continue };
+                if new != "0" {
+                    bound.insert(name.as_bytes().to_vec());
+                    map.insert(name.as_bytes().to_vec(), new.as_bytes().to_vec());
+                }
+            }
+            let ir = weak_undefined(&ir, &bound);
+            let (ir, labels) = asm_labels(&ir, with);
+            for label in labels {
+                map.insert(label.clone().into_bytes(), format!("{with}{label}").into_bytes());
+            }
+            rename_by(ir.as_bytes(), &|name| map.get(name).cloned())?
+        }
+        _ => return Err(usage.into()),
+    };
+    std::io::stdout().write_all(&out).map_err(|e| e.to_string())
+}
+
+fn main_whole_program(args: &[String]) -> Result<(), String> {
     let (with, names, labels_out) = match args {
         [with, names] => (with, names, None),
         [with, names, labels] => (with, names, Some(labels)),
@@ -1120,6 +1258,25 @@ pub fn main(args: &[String]) -> Result<(), String> {
     rename.extend(labels.into_iter().map(String::into_bytes));
     let out = prefix(ir.as_bytes(), &rename, with.as_bytes())?;
     std::io::stdout().write_all(&out).map_err(|e| e.to_string())
+}
+
+/// What the compiler's start files give each executable and shared object:
+/// the handle C++ code passes to __cxa_atexit for its static destructors.
+/// There are no start files here, so a module that uses it gets its own.
+fn dso_handle(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len() + 64);
+    let mut declared = false;
+    for line in ir.split_inclusive('\n') {
+        if line.starts_with("@__dso_handle = external ") || line.starts_with("@__dso_handle = extern_weak ") {
+            declared = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    if declared {
+        out.push_str("@__dso_handle = hidden constant ptr null\n");
+    }
+    out
 }
 
 #[cfg(test)]

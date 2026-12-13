@@ -38,13 +38,16 @@ struct Function {
     calls: Vec<Call>,
 }
 
+/// What the analysis keeps of one module.
 #[derive(Default)]
-struct Module {
+pub struct Module {
     functions: HashMap<String, Function>,
     internal: HashSet<String>,
     strings: HashMap<String, String>,
     aliases: HashMap<String, String>,
-    text: String,
+    /// Names used as a value: anywhere but as the callee of a call, on a
+    /// declaration, or as the name a line defines.
+    taken: HashSet<String>,
 }
 
 fn ident_byte(b: u8) -> bool {
@@ -125,7 +128,7 @@ fn c_string(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn parse(text: String) -> Module {
+pub fn parse(text: &str) -> Module {
     let mut module = Module::default();
     let mut current: Option<String> = None;
     for line in text.lines() {
@@ -175,7 +178,25 @@ fn parse(text: String) -> Module {
                 .push(Call { callee: line[at..at + len].to_string(), args: split_top(list).iter().map(|a| last_word(a)).collect() });
         }
     }
-    module.text = text;
+    for line in text.lines() {
+        if line.starts_with("declare ") || line.starts_with(';') {
+            continue;
+        }
+        let body = if line.starts_with("define ") { "" } else { line };
+        let mut rest = body;
+        while let Some(at) = rest.find('@') {
+            let end = rest[at + 1..].bytes().position(|b| !ident_byte(b)).map_or(rest.len(), |i| at + 1 + i);
+            let name = &rest[at + 1..end];
+            let called = rest[end..].starts_with('(');
+            let defines = line.starts_with('@') && std::ptr::eq(rest, body) && at == 0;
+            if !called && !defines && !name.is_empty() {
+                module.taken.insert(name.to_string());
+            }
+            rest = &rest[end..];
+        }
+    }
+    // Only functions that call something matter from here on.
+    module.functions.retain(|_, f| !f.calls.is_empty());
     module
 }
 
@@ -186,7 +207,12 @@ pub struct Targets {
 }
 
 pub fn analyze(texts: Vec<String>) -> Targets {
-    let modules: Vec<Module> = texts.into_iter().map(parse).collect();
+    let modules: Vec<Module> = texts.iter().map(|t| parse(t)).collect();
+    analyze_parsed(&modules.iter().collect::<Vec<_>>())
+}
+
+/// The same over modules already read (`parse`).
+pub fn analyze_parsed(modules: &[&Module]) -> Targets {
     let resolve = |m: usize, name: &str| -> Id {
         let module = &modules[m];
         let mut name = name.to_string();
@@ -238,24 +264,10 @@ pub fn analyze(texts: Vec<String>) -> Targets {
     }
     // dlopen, or a function that hands its argument to it, used as a value.
     for (m, module) in modules.iter().enumerate() {
-        for line in module.text.lines() {
-            if line.starts_with("declare ") || line.starts_with(';') {
-                continue;
-            }
-            let body = if line.starts_with("define ") { "" } else { line };
-            let mut rest = body;
-            while let Some(at) = rest.find('@') {
-                let end = rest[at + 1..].bytes().position(|b| !ident_byte(b)).map_or(rest.len(), |i| at + 1 + i);
-                let name = &rest[at + 1..end];
-                let called = rest[end..].starts_with('(');
-                let defines = line.starts_with('@') && std::ptr::eq(rest, body) && at == 0;
-                if !called && !defines && !name.is_empty() {
-                    let id = resolve(m, name);
-                    if sinks.iter().any(|(sink, _)| *sink == id) {
-                        out.open.insert(format!("the address of {name}, which loads a shared object, is taken"));
-                    }
-                }
-                rest = &rest[end..];
+        for name in &module.taken {
+            let id = resolve(m, name);
+            if sinks.iter().any(|(sink, _)| *sink == id) {
+                out.open.insert(format!("the address of {name}, which loads a shared object, is taken"));
             }
         }
     }
