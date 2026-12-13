@@ -671,18 +671,57 @@ pub fn place_data(ir: &str) -> Result<String, String> {
 /// A default version (`@@`) defines the name programs do bind to: every
 /// reference to that name becomes a reference to the function, and the
 /// name's declaration goes.
+///
+/// The implementation behind an old version is often not a function of its
+/// own but a second name for the current one, given in assembly as well
+/// (elfutils: `.globl _compat.V.f`, `_compat.V.f = _new.f`, `.symver
+/// _compat.V.f, f@V`). With the directive gone nothing uses that name, and
+/// its two lines go too: they would otherwise refer, from assembly that no
+/// rename reaches, to a function that is about to be renamed.
 pub fn symbol_versions(ir: &str) -> Result<String, String> {
-    // name -> the function that is its default version.
-    let mut defaults: Vec<(String, String)> = Vec::new();
-    for line in ir.lines() {
-        let Some(rest) = line.strip_prefix("module asm \".symver ") else { continue };
-        let Some((implementation, versioned)) = rest.trim_end_matches('"').split_once(',') else {
-            return Err(format!("a symbol version that was not understood: {line}"));
-        };
-        if let Some((name, _)) = versioned.trim().split_once("@@") {
-            defaults.push((name.to_string(), implementation.trim().to_string()));
+    // The text of a line of module-level assembly, without the indentation
+    // the source gave it.
+    fn asm(line: &str) -> Option<&str> {
+        let mut text = line.strip_prefix("module asm \"")?.strip_suffix('"')?;
+        loop {
+            let trimmed = text.trim_start();
+            match trimmed.strip_prefix("\\09") {
+                Some(rest) => text = rest,
+                None => return Some(trimmed),
+            }
         }
     }
+    // name -> the function that is its default version.
+    let mut defaults: Vec<(String, String)> = Vec::new();
+    // Implementations of old versions.
+    let mut old: HashSet<&str> = HashSet::new();
+    for line in ir.lines() {
+        let Some(rest) = asm(line).and_then(|text| text.strip_prefix(".symver ")) else { continue };
+        let Some((implementation, versioned)) = rest.split_once(',') else {
+            return Err(format!("a symbol version that was not understood: {line}"));
+        };
+        match versioned.trim().split_once("@@") {
+            Some((name, _)) => defaults.push((name.to_string(), implementation.trim().to_string())),
+            None => {
+                old.insert(implementation.trim());
+            }
+        }
+    }
+    // A name that is the default version of something is never dropped.
+    for (_, implementation) in &defaults {
+        old.remove(implementation.as_str());
+    }
+    // What a line of assembly defines or exports, if it is one of the two
+    // forms above.
+    let alias_of = |text: &str| -> Option<String> {
+        if let Some(name) = text.strip_prefix(".globl ") {
+            return Some(name.trim().to_string());
+        }
+        let (name, value) = text.split_once('=')?;
+        let name = name.trim();
+        let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| ident_byte(b));
+        (plain(name) && plain(value.trim())).then(|| name.to_string())
+    };
     let is_named = |line: &str, name: &str| {
         line.find('@').is_some_and(|at| {
             let rest = &line[at + 1..];
@@ -700,8 +739,13 @@ pub fn symbol_versions(ir: &str) -> Result<String, String> {
     }
     let mut out = String::with_capacity(ir.len());
     for line in ir.split_inclusive('\n') {
-        if line.starts_with("module asm \".symver ") {
-            continue;
+        if let Some(text) = asm(line.trim_end_matches('\n')) {
+            if text.starts_with(".symver ") {
+                continue;
+            }
+            if alias_of(text).is_some_and(|name| old.contains(name.as_str())) {
+                continue;
+            }
         }
         // The declaration of a name that is now another function's.
         let declares = line.starts_with("declare ") || (line.starts_with('@') && line.contains(" = external "));
@@ -1217,6 +1261,12 @@ mod tests {
         assert!(out.contains("declare void @f2()\n") && out.contains("call void @f2()"));
         assert!(out.contains("c\"@f\\00\""));
         assert!(symbol_versions("module asm \".symver a, b@@V\"\ndefine void @b() {\n}\n").is_err());
+        // elfutils: an old version whose implementation is an assembly
+        // alias of the current function.
+        let ir = "module asm \".symver _new.f, f@@V_2\"\nmodule asm \".globl _compat.V_1.f\"\nmodule asm \"\\09_compat.V_1.f = _new.f\"\nmodule asm \"\\09.symver _compat.V_1.f,f@V_1\"\nmodule asm \".globl keep\"\ndeclare i32 @f()\ndefine i32 @_new.f() {\n  ret i32 0\n}\ndefine i32 @g() {\n  %1 = call i32 @f()\n  ret i32 %1\n}\n";
+        let out = symbol_versions(ir).unwrap();
+        assert!(!out.contains("_compat") && !out.contains("symver") && out.contains(".globl keep"), "{out}");
+        assert!(out.contains("call i32 @_new.f()") && !out.contains("declare i32 @f("), "{out}");
     }
 
     #[test]

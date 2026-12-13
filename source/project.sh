@@ -58,7 +58,7 @@ own_names() {
   llvm-nm --defined-only --extern-only "$bc" | awk '{ print $NF }' | sort -u > "$bc.defines"
   # Both sides of a symbol version are named in assembly, which a rename
   # of the module would not reach.
-  llvm-dis -o - "$bc" | sed -n 's/^module asm "[[:space:]]*\.symver[[:space:]]*\([^,[:space:]]*\)[[:space:]]*,[[:space:]]*\([^@[:space:]]*\)@.*/\1\n\2/p' \
+  llvm-dis -o - "$bc" | sed -n 's/^module asm "\(\\09\|[[:space:]]\)*\.symver[[:space:]]*\([^,[:space:]]*\)[[:space:]]*,[[:space:]]*\([^@[:space:]]*\)@.*/\2\n\3/p' \
     | sort -u > "$bc.versioned"
   : > "$bc.wants"
   : > "$bc.shared"
@@ -456,7 +456,7 @@ keep=$( (echo "$entry"; cat "$work/native.wants") | paste -sd, )
 # A library with symbol versions (libxcrypt) says which of its functions is
 # the default for a name in a line of assembly, which the loader would act
 # on. Callers are pointed at that function here, while it is still there.
-if llvm-dis -o - "$work/merged.bc" | grep -c '^module asm "\.symver ' > /dev/null; then
+if llvm-dis -o - "$work/merged.bc" | grep -c '^module asm "\(\\09\|[[:space:]]\)*\.symver ' > /dev/null; then
   llvm-dis -o - "$work/merged.bc" | nixamura ir-versions | llvm-as -o "$work/merged.versions.bc"
   mv "$work/merged.versions.bc" "$work/merged.bc"
 fi
