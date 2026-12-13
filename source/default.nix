@@ -42,7 +42,7 @@ let
   # The compiler every compile of the set goes through (cc.sh): clang, with
   # debug information kept out of the bitcode an object carries.
   sourceCc =
-    native: cc:
+    native: arch: cc:
     native.runCommand "nixamura-source-cc" { } (
       ''
         mkdir -p $out/bin
@@ -51,6 +51,7 @@ let
         cat > $out/bin/${name} <<'NXM_EOF'
         #!${native.runtimeShell}
         real=${cc}/bin/${name}
+        arch=${arch}
         llvm=${native.llvmPackages.llvm}/bin
         coreutils=${native.coreutils}/bin
         NXM_EOF
@@ -64,8 +65,12 @@ let
       inherit (buildPackages) lib;
       # Native tools, whatever they target: the ones in the binary cache.
       native = buildPackages.buildPackages;
-      stock = baseStdenv.cc.bintools.bintools;
-      ld = sourceLd native "${stock}/bin/${baseStdenv.cc.targetPrefix}ld.lld";
+      # nixpkgs' own compiler for this platform. Not `baseStdenv.cc`: that
+      # is `buildPackages.llvmPackages.clang`, which the overlay at the end
+      # of this file points at this set's compiler.
+      stockCc = buildPackages.llvmPackages.nixamuraStockClang;
+      stock = stockCc.bintools.bintools;
+      ld = sourceLd native "${stock}/bin/${stockCc.targetPrefix}ld.lld";
       # Under the stock name and attributes: packages decide things by them
       # (the version of lld, whether the tools are LLVM's).
       unwrapped = native.runCommand stock.name { passthru = stock.passthru or { }; } ''
@@ -74,11 +79,11 @@ let
           ln -s "$tool" $out/bin/
         done
         for name in ld ld.lld; do
-          rm -f $out/bin/${baseStdenv.cc.targetPrefix}$name
-          ln -s ${ld} $out/bin/${baseStdenv.cc.targetPrefix}$name
+          rm -f $out/bin/${stockCc.targetPrefix}$name
+          ln -s ${ld} $out/bin/${stockCc.targetPrefix}$name
         done
       '';
-      bintools = baseStdenv.cc.bintools.override { bintools = unwrapped; };
+      bintools = stockCc.bintools.override { bintools = unwrapped; };
       # A compiler wrapper with this set's linker and bitcode in every object.
       withBitcode =
         extraFlags: wrapper: more:
@@ -90,7 +95,7 @@ let
             extraBuildCommands = (old.extraBuildCommands or "") + ''
               for w in $out/bin/*; do
                 if [ -f "$w" ] && [ ! -L "$w" ]; then
-                  sed -i 's|${old.cc}/bin/clang|${sourceCc native old.cc}/bin/clang|g' "$w"
+                  sed -i 's|${old.cc}/bin/clang|${sourceCc native baseStdenv.hostPlatform.parsed.cpu.name old.cc}/bin/clang|g' "$w"
                 fi
               done
             '';
@@ -127,7 +132,7 @@ let
           # believes clang has the symver attribute).
           "-Wno-error=sign-compare"
         ]
-        baseStdenv.cc
+        stockCc
         (
           old:
           let
@@ -211,7 +216,31 @@ import nixpkgs {
     useLLVM = true;
     linker = "lld";
   };
-  overlays = [ ];
+  overlays = [
+    # In the package set that builds for the musl one, `llvmPackages.clang`
+    # is the compiler for it: nixpkgs' cross standard environment takes its
+    # compiler from there, and so does a package that wants "clang for the
+    # host" by name (systemd, for its BPF programs, puts it on PATH, where
+    # it has the same name as the standard environment's compiler and comes
+    # first). It has to be this set's compiler, or such a package is
+    # compiled without bitcode and linked by the stock linker.
+    (
+      final: prev:
+      if
+        prev.stdenv.targetPlatform != prev.stdenv.hostPlatform
+        && prev.stdenv.targetPlatform.isMusl
+        && (prev.stdenv.targetPlatform.useLLVM or false)
+      then
+        {
+          llvmPackages = prev.llvmPackages // {
+            nixamuraStockClang = prev.llvmPackages.clang;
+            clang = final.targetPackages.stdenv.cc;
+          };
+        }
+      else
+        { }
+    )
+  ];
   config = config // {
     inherit replaceCrossStdenv;
   };
