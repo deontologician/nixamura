@@ -625,8 +625,8 @@ does; first response 7.9 s after QEMU starts under emulation.
 All six pass on the current design, where each file is projected once.
 The small images keep 167 system calls, the appliance keeps 223. The full
 check set (`nix-build -A checks`: 18 QEMU checks and the tools' unit
-tests) and `nix flake check path:.` pass on this tree. The ELF-form corpus
-(`smoke`) has not been rerun since the projection was redesigned.
+tests) and `nix flake check path:.` pass on this tree, and so do all 21
+modules of the ELF-form corpus (`smoke`).
 
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All pass the same protocol
