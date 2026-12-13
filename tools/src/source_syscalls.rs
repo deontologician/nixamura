@@ -28,6 +28,17 @@ use std::io::Read;
 /// A statement about that library, like the models in analyze.rs.
 const RELAYS: [(&str, &str); 1] = [("do_setxid", "__setxid")];
 
+/// A function's name as its library wrote it. The image holds several
+/// copies of a library, each under its own prefix, and where two copies'
+/// local functions meet in one module the linker numbers the later ones
+/// (`do_setxid.18761`). Callers match on the end of this.
+fn written(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((base, digits)) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub struct Reach {
     pub numbers: BTreeSet<u64>,
@@ -180,7 +191,7 @@ pub fn from_ir(ir: &str) -> Reach {
                 reach.numbers.insert(number);
             } else if forward.contains(*name) && function.params.iter().any(|p| p == arg) {
                 // Accounted for at this function's own callers.
-            } else if let Some((_, source)) = RELAYS.iter().find(|(relay, _)| name.ends_with(relay)) {
+            } else if let Some((_, source)) = RELAYS.iter().find(|(relay, _)| written(name).ends_with(relay)) {
                 relayed.insert(source);
             } else {
                 reach.open.push(format!("{name} passes a number computed at run time to {target}"));
@@ -191,7 +202,7 @@ pub fn from_ir(ir: &str) -> Reach {
     for source in relayed {
         for (name, function) in &functions {
             for (callee, arg) in &function.calls {
-                if !resolve(callee).ends_with(source) {
+                if !written(&resolve(callee)).ends_with(source) {
                     continue;
                 }
                 match arg.parse::<u64>() {
@@ -402,6 +413,16 @@ pub fn main(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relay_is_followed_in_every_copy_of_the_library() {
+        let ir = "define internal void @do_setxid.18761(ptr %0) {\n  %2 = load i64, ptr %0\n  %3 = call i64 (i64, ...) @nxm_sys(i64 %2)\n  ret void\n}\n\
+                  define i32 @nxu7_setuid(i32 %0) {\n  %2 = call i32 @nxu7___setxid(i32 105, i32 %0, i32 0, i32 0)\n  ret i32 %2\n}\n\
+                  define i32 @nxu7___setxid(i32 %0, i32 %1, i32 %2, i32 %3) {\n  ret i32 0\n}\n";
+        let reach = from_ir(ir);
+        assert_eq!(reach.open, Vec::<String>::new());
+        assert!(reach.numbers.contains(&105));
+    }
 
     #[test]
     fn assembly_left_in_the_module_is_read() {
