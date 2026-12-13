@@ -2,33 +2,84 @@
 /*
  * Where a program linked into the image starts. The kernel's loader
  * (kernel/nixamura/builtin.c) enters NXM_ENTRY with the stack a statically
- * linked program expects: argc, argv, envp, auxv. NXM_ENTRY is the only
- * name the program's module leaves visible.
- */
-int main(int, char **, char **);
-int __libc_start_main(int (*)(int, char **, char **), int, char **,
-		      void (*)(void), void (*)(void), void (*)(void));
-
-int atexit(void (*)(void));
-
-/*
- * The module's constructors and destructors. `nixamura ir-program` turns
- * the module's llvm.global_ctors and llvm.global_dtors into these arrays;
- * left as they were, the lists would join the kernel's own constructors and
- * run once, at boot, for nobody.
+ * linked program expects: argc, argv, envp, auxv.
+ *
+ * This is compiled once per program, with a header that says what the
+ * dynamic loader would have worked out when the program started (nixamura
+ * source-bind): the files it is linked against, in the order their
+ * constructors run, where its main() and the C library's start are, and
+ * the shared objects it can dlopen. The files themselves are shared with
+ * every other program of the image that binds their names the same way.
  */
 struct nxm_ctor {
 	int priority;
 	void (*fn)(void);
 	void *data;
 };
-/* What the compiler's start files give each executable and shared object:
- * the handle C++ code passes to __cxa_atexit for its static destructors.
- * One program is one object here, so there is one. */
-void *__dso_handle = &__dso_handle;
 
-extern const struct nxm_ctor nxm_ctors[], nxm_dtors[];
-extern const unsigned long nxm_ctors_count, nxm_dtors_count;
+/* A file's constructors and destructors, and whether they have run in this
+ * process. `nixamura ir-program` generates one into each file's module
+ * from its llvm.global_ctors and llvm.global_dtors; left as they were, the
+ * lists would join the kernel's own constructors and run once, at boot,
+ * for nobody. */
+struct nxm_unit {
+	const struct nxm_ctor *ctors, *dtors;
+	const unsigned long *ctor_count, *dtor_count;
+	int *state;
+};
+
+int NXM_MAIN(int, char **, char **);
+int NXM_LIBC_START_MAIN(int (*)(int, char **, char **), int, char **,
+			void (*)(void), void (*)(void), void (*)(void));
+int NXM_ATEXIT(void (*)(void));
+
+#define U(unit) extern const struct nxm_unit unit;
+NXM_UNITS
+#undef U
+#define U(unit) &unit,
+static const struct nxm_unit *const nxm_units[] = { NXM_UNITS };
+#undef U
+#define NXM_COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+#ifdef NXM_DL_SET
+struct nxm_dl;
+struct nxm_dl_lib {
+	const struct nxm_dl *dl;
+	const struct nxm_unit *const *units;
+	unsigned long unit_count;
+};
+struct nxm_dl_name {
+	const char *name;
+	unsigned long lib;
+};
+struct nxm_dl_table {
+	const struct nxm_dl_lib *libs;
+	unsigned long lib_count;
+	const struct nxm_dl_name *names;
+	unsigned long name_count;
+};
+void NXM_DL_SET(const struct nxm_dl_table *);
+
+#define U(unit) extern const struct nxm_unit unit;
+NXM_DL_UNITS
+#undef U
+#define U(unit) &unit,
+static const struct nxm_unit *const nxm_dl_units[] = { NXM_DL_UNITS 0 };
+#undef U
+#define L(lib, first, count) extern const struct nxm_dl lib;
+NXM_DL_LIBS
+#undef L
+#define L(lib, first, count) { &lib, nxm_dl_units + first, count },
+static const struct nxm_dl_lib nxm_dl_libs[] = { NXM_DL_LIBS { 0, 0, 0 } };
+#undef L
+#define N(name, lib) { name, lib },
+static const struct nxm_dl_name nxm_dl_names[] = { NXM_DL_NAMES { 0, 0 } };
+#undef N
+static const struct nxm_dl_table nxm_dl_table = {
+	nxm_dl_libs, NXM_COUNT(nxm_dl_libs) - 1,
+	nxm_dl_names, NXM_COUNT(nxm_dl_names) - 1,
+};
+#endif
 
 /* Lowest priority number first, in list order within one number. */
 static void nxm_run(const struct nxm_ctor *list, unsigned long count)
@@ -54,26 +105,41 @@ static void nxm_run(const struct nxm_ctor *list, unsigned long count)
 
 static void nxm_run_dtors(void)
 {
-	nxm_run(nxm_dtors, nxm_dtors_count);
+	unsigned long i;
+
+	for (i = NXM_COUNT(nxm_units); i-- > 0;)
+		if (*nxm_units[i]->state == 2) {
+			*nxm_units[i]->state = 3;
+			nxm_run(nxm_units[i]->dtors, *nxm_units[i]->dtor_count);
+		}
 }
 
 static int nxm_main(int argc, char **argv, char **envp)
 {
-	if (nxm_dtors_count)
-		atexit(nxm_run_dtors);
-	nxm_run(nxm_ctors, nxm_ctors_count);
-	return main(argc, argv, envp);
+	unsigned long i;
+
+#ifdef NXM_DL_SET
+	NXM_DL_SET(&nxm_dl_table);
+#endif
+	NXM_ATEXIT(nxm_run_dtors);
+	/* Each file after the ones it names, as the loader starts them. */
+	for (i = 0; i < NXM_COUNT(nxm_units); i++) {
+		*nxm_units[i]->state = 1;
+		nxm_run(nxm_units[i]->ctors, *nxm_units[i]->ctor_count);
+		*nxm_units[i]->state = 2;
+	}
+	return NXM_MAIN(argc, argv, envp);
 }
 
-__attribute__((used)) void nxm_start_c(long *p)
+__attribute__((used)) static void nxm_start_c(long *p)
 {
-	__libc_start_main(nxm_main, (int)p[0], (char **)(p + 1), 0, 0, 0);
+	NXM_LIBC_START_MAIN(nxm_main, (int)p[0], (char **)(p + 1), 0, 0, 0);
 }
 
 __attribute__((naked)) void NXM_ENTRY(void)
 {
-	/* The callee is an operand, not text, so that renaming the module's
-	 * symbols (nixamura ir-program) reaches it. */
+	/* The callee is an operand, not text, so that it stays a reference
+	 * the compiler can see. */
 	__asm__("xor %%ebp, %%ebp; mov %%rsp, %%rdi; and $-16, %%rsp; call %P0; ud2"
 		: : "i"(nxm_start_c));
 }

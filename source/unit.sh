@@ -1,0 +1,295 @@
+# Project one file of a source-form closure: an executable or a shared
+# library, once, whatever number of programs use it.
+#
+#   unit.sh file <ELF file> <out directory>
+#   unit.sh archive <name> <archive> <out directory> <shared library> <support archive> <file of names>
+#   unit.sh module <name> <module> <out directory> <exported name>...
+#
+# Environment: TARGET, SYSCALLS (the kernel's calls with their argument
+# counts, from nixamura syscall-table), and for a file SUPPORT (a directory
+# with the members of compiler-rt's builtins archive and `defines`, a line
+# `<name> <member>` for each name they define). On PATH: the LLVM tools,
+# ld.lld, nixamura.
+#
+# A file is one a stock package build produced; source/ld.sh left in it the
+# bitcode of its link (.nxm_bitcode) and the objects that had none
+# (.nxm_native). Here its module is made fit for the kernel's link in
+# everything but its names (nixamura ir-program prepare), and what a dynamic
+# loader would read from the file is written down for the step that plays
+# the loader at build time (nixamura source-bind):
+#
+#   path      the file
+#   module.bc the module; native.o the machine code, if any
+#   defs      names visible outside the module or the machine code, each
+#             with where it is defined (M or N) and what it is
+#   undef     names it needs from elsewhere: "U name", or "W name" if weak
+#   exports   the names other files may bind to
+#   aliases   "name function" where a default symbol version stands for one
+#   preempt   exported names it reaches through the loader itself, so that
+#             another file's definition can take their place
+#   needed    the libraries it names, as files; runpath, where it looks
+#   entry     for an executable, the symbol its start code gets
+#   sites     the call-site entries its module names (nixamura ir-sites)
+#   opaque    present, and little else, for a file without bitcode
+#
+# An archive is the C library. The image gets one copy of it for all
+# programs, made of the members that define the names listed (every name
+# some file of the image needs) and of what those need in turn, from it and
+# from the support archive (compiler-rt's helpers): what a static link of
+# all the image's files at once would take. That matters beyond size. The C
+# library is written for it: an image in which nothing cancels a thread
+# gets no cancellation points, and its blocking system calls are then
+# ordinary calls with a constant number. The shared library says which of
+# its names files may bind to and which can be replaced. A module is one
+# compiled for the image (userland/dl.c).
+set -euo pipefail
+export LC_ALL=C
+
+kind=$1
+shift
+case "$kind" in
+  file) file=$1 out=$2 name=$(realpath "$1") ;;
+  archive) name=$1 archive=$2 out=$3 shared=$4 support=$5 roots=$6 ;;
+  module) name=$1 module=$2 out=$3; shift 3 ;;
+  *) echo "unit: unknown kind $kind" >&2; exit 2 ;;
+esac
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+die() { echo "unit: $name: $*" >&2; exit 1; }
+mkdir -p "$out"
+printf '%s\n' "$name" > "$out/path"
+: > "$out/needed"
+: > "$out/runpath"
+: > "$out/preempt"
+: > "$out/aliases"
+
+names() { awk '{ print $NF }' | sed 's/@.*//' | sort -u; }
+dynamic() { llvm-readelf -d "$1" | sed -n "s/.*($2).*\[\(.*\)\]/\1/p"; }
+# The names a shared object's own code reaches through the loader.
+preemptible() {
+  llvm-readelf -r --wide "$1" 2> /dev/null | awk 'NF >= 5 && $3 ~ /^R_/ { print $5 }' | sed 's/@.*//' | sort -u \
+    | comm -12 - <(llvm-nm -D --defined-only "$1" 2> /dev/null | names)
+}
+
+native=
+extra=
+dl=()
+case "$kind" in
+  file)
+    runpath=$(dynamic "$file" RUNPATH)
+    [ -n "$runpath" ] || runpath=$(dynamic "$file" RPATH)
+    printf '%s\n' "$runpath" | tr ':' '\n' | sed '/^$/d' > "$out/runpath"
+    while IFS= read -r needed; do
+      [ -n "$needed" ] || continue
+      case "$needed" in libc.so | libc.musl-*.so.1 | ld-musl-*.so.1) continue ;; esac
+      found=
+      while IFS= read -r dir; do
+        if [ -f "$dir/$needed" ]; then found=$(realpath "$dir/$needed"); break; fi
+      done < "$out/runpath"
+      [ -n "$found" ] || die "it names $needed, which is not on its RUNPATH"
+      printf '%s\n' "$found" >> "$out/needed"
+    done < <(dynamic "$file" NEEDED)
+    llvm-nm -D --defined-only "$file" 2> /dev/null | names > "$work/dynsym"
+    if ! llvm-objcopy --dump-section ".nxm_bitcode=$work/unit.bc" "$file" /dev/null 2> /dev/null || [ ! -s "$work/unit.bc" ]; then
+      # Nothing can be taken from it. Whether that matters is decided
+      # where something binds to it.
+      cp "$work/dynsym" "$out/exports"
+      llvm-nm -D --undefined-only "$file" 2> /dev/null | awk '{ print ($1 == "U" ? "U" : "W"), $NF }' | sed 's/@.*//' > "$out/undef"
+      : > "$out/defs"
+      : > "$out/opaque"
+      exit 0
+    fi
+    if llvm-objcopy --dump-section ".nxm_native=$work/native.o" "$file" /dev/null 2> /dev/null && [ -s "$work/native.o" ]; then
+      native=$work/native.o
+    fi
+    preemptible "$file" > "$out/preempt"
+    # compiler-rt's helpers. Every file was linked against the archive and
+    # got its own copy of the members it needed, which source/ld.sh did not
+    # keep: they come from the same archive built with bitcode. What is
+    # still undefined picks the members, until nothing more is, as in the
+    # file's own link.
+    : > "$work/support.taken"
+    while :; do
+      {
+        llvm-nm --undefined-only "$work/unit.bc"
+        [ -z "$native" ] || llvm-nm --undefined-only "$native"
+        while IFS= read -r member; do llvm-nm --undefined-only "$SUPPORT/$member"; done < "$work/support.taken"
+      } 2> /dev/null | awk 'NF == 2 && $1 == "U" { print $2 }' | sort -u > "$work/support.undefined"
+      join "$work/support.undefined" "$SUPPORT/defines" | awk '{ print $2 }' | sort -u \
+        | comm -23 - "$work/support.taken" > "$work/support.new"
+      [ -s "$work/support.new" ] || break
+      sort -u -o "$work/support.taken" "$work/support.taken" "$work/support.new"
+    done
+    if [ -s "$work/support.taken" ]; then
+      modules=("$work/unit.bc")
+      objects=()
+      [ -z "$native" ] || objects+=("$native")
+      while IFS= read -r member; do
+        if llvm-objcopy --dump-section ".llvm.lto=$work/$member.bc" "$SUPPORT/$member" /dev/null 2> /dev/null && [ -s "$work/$member.bc" ]; then
+          modules+=("$work/$member.bc")
+        else
+          objects+=("$SUPPORT/$member")
+        fi
+      done < "$work/support.taken"
+      llvm-link "${modules[@]}" -o "$work/unit.linked.bc" || die "compiler-rt's helpers do not link with its module"
+      mv "$work/unit.linked.bc" "$work/unit.bc"
+      if [ "${#objects[@]}" -gt 0 ]; then
+        ld.lld -r -d -o "$work/native.linked.o" "${objects[@]}"
+        native=$work/native.linked.o
+      fi
+    fi
+    interp=$(llvm-readelf -l "$file" | grep -c INTERP || true)
+    if [ -n "$(dynamic "$file" SONAME)" ] || [ "$interp" -eq 0 ]; then
+      dl=(--dl-path "$name" --dl-exports "$work/dl-exports")
+    else
+      extra=main
+      hash=$(sha256sum < "$file" | cut -c1-32)
+      base=$(basename "$file" | tr -c 'A-Za-z0-9_\n' '_' | cut -c1-40)
+      printf 'nxm_prog_%s_%s\n' "$hash" "$base" > "$out/entry"
+    fi
+    ;;
+  archive)
+    # The archives go in as their members (--start-lib): an archive may
+    # hold two members of one name (the C library has clone.lo twice, one
+    # C and one assembly), and the link's trace has to say which it took.
+    # Of the members taken, the module of each that has one, and the rest
+    # as machine code.
+    mkdir "$work/libc" "$work/support" "$work/tmp" "$work/members"
+    unpack() {
+      llvm-ar t "$1" | awk '{ seen[$0]++; print seen[$0], $0 }' | while read -r nth member; do
+        (cd "$work/tmp" && llvm-ar xN "$nth" "$1" "$member")
+        mv "$work/tmp/$member" "$2/$nth-$member"
+      done
+    }
+    unpack "$archive" "$work/libc"
+    unpack "$support" "$work/support"
+    sed 's/^/--undefined=/' "$roots" > "$work/roots.args"
+    ld.lld -static -z muldefs --unresolved-symbols=ignore-all --fat-lto-objects --no-dependent-libraries \
+      --lto-emit-llvm --lto-O0 --trace "@$work/roots.args" \
+      --start-lib "$work"/libc/* "$work"/support/* --end-lib -o "$work/link.bc" > "$work/trace" 2> "$work/link.log" \
+      || { cat "$work/link.log" >&2; die "the members of $archive do not link"; }
+    while IFS= read -r member; do
+      case "$member" in "$work"/libc/* | "$work"/support/*) cp "$member" "$work/members/$(basename "$(dirname "$member")")-$(basename "$member")" ;; esac
+    done < "$work/trace"
+    modules=()
+    objects=()
+    for member in "$work"/members/*; do
+      if llvm-objcopy --dump-section ".llvm.lto=$member.bc" "$member" /dev/null 2> /dev/null && [ -s "$member.bc" ]; then
+        modules+=("$member.bc")
+      else
+        objects+=("$member")
+      fi
+    done
+    [ "${#modules[@]}" -gt 0 ] || die "$archive has no member with bitcode"
+    llvm-link "${modules[@]}" -o "$work/unit.bc" || die "the modules of $archive do not link"
+    if [ "${#objects[@]}" -gt 0 ]; then
+      ld.lld -r -d -o "$work/native.o" "${objects[@]}"
+      native=$work/native.o
+    fi
+    llvm-nm -D --defined-only "$shared" | names > "$work/dynsym"
+    preemptible "$shared" > "$out/preempt"
+    ;;
+  module)
+    cp "$module" "$work/unit.bc"
+    printf '%s\n' "$@" | sort -u > "$work/given"
+    ;;
+esac
+
+# A file's names that are not in its dynamic symbol table are its own: its
+# link bound every use of them inside the file, and the loader never lets
+# another file's definition stand in. So the module is reduced to what the
+# file exports, to the two sides of its symbol versions, which are named in
+# assembly, and to what its machine code refers to.
+llvm-nm --defined-only --extern-only "$work/unit.bc" | names > "$work/defines"
+llvm-dis -o "$work/unit.ll" "$work/unit.bc"
+sed -n 's/^module asm "\(\\09\|[[:space:]]\)*\.symver[[:space:]]*\([^,[:space:]]*\)[[:space:]]*,[[:space:]]*\([^@[:space:]]*\)@.*/\2\n\3/p' \
+  "$work/unit.ll" | sort -u > "$work/versioned"
+: > "$work/wants"
+if [ -n "$native" ]; then
+  llvm-nm --undefined-only "$native" | names | comm -12 - "$work/defines" > "$work/wants"
+fi
+if [ -e "$work/dynsym" ]; then
+  { cat "$work/dynsym" "$work/versioned" "$work/wants"; [ -z "$extra" ] || echo "$extra"; } | sort -u > "$work/keep"
+  opt -passes=internalize -internalize-public-api-file="$work/keep" "$work/unit.bc" -S -o "$work/unit.ll"
+fi
+
+# What dlsym can find in it: the exported names that are really defined
+# (the start files' _init and _fini are in the dynamic symbols too, and
+# were never part of the module).
+if [ "${#dl[@]}" -gt 0 ]; then
+  {
+    cat "$work/defines"
+    [ -z "$native" ] || llvm-nm --defined-only --extern-only "$native" | names
+  } | sort -u | comm -12 - "$work/dynsym" | grep -x '[A-Za-z_][A-Za-z0-9_.$]*' > "$work/dl-exports" || true
+fi
+
+# ir-program marks the C library's functions that pass a system call number
+# through to be inlined; once they are, each call into the kernel shows its
+# number and constant arguments, and those that have any get an entry of
+# their own (ir-sites).
+nixamura ir-program prepare --unit "${dl[@]}" --aliases "$out/aliases" --labels "$work/labels" --kinds "$work/kinds" \
+  < "$work/unit.ll" 2> "$work/prepare.log" \
+  | opt -passes=always-inline -S \
+  | nixamura ir-sites --table "$SYSCALLS" --list "$out/sites" \
+  | llvm-as -o "$out/module.bc" \
+  || { cat "$work/prepare.log" >&2; die "its module could not be prepared"; }
+grep -v '^ir-program: ' "$work/prepare.log" >&2 || true
+sort -u -o "$work/labels" "$work/labels"
+
+# Its machine code goes where the module's does. Writable data to the
+# ranges that are copied per address space. Code to a section of its own
+# that is not flagged executable: the kernel's linker script puts it in the
+# text, and objtool, which checks the kernel's code after the link, does
+# not try to hold hand-written assembly to the kernel's rules.
+if [ -n "$native" ]; then
+  renames=()
+  while read -r section type flags; do
+    case "$section" in .nxm_*) continue ;; esac
+    case "$type:$flags" in
+      PROGBITS:*X*) renames+=(--rename-section "$section=.nxm_ntext,alloc,load,readonly,contents") ;;
+      # Thread-local sections keep their names: the kernel's linker script
+      # gathers them into the image's thread-local segment.
+      PROGBITS:*T* | NOBITS:*T*) ;;
+      PROGBITS:*W*) renames+=(--rename-section "$section=.nxm_pdata,alloc,load,data,contents") ;;
+      NOBITS:*W*) renames+=(--rename-section "$section=.nxm_pbss") ;;
+      INIT_ARRAY:* | FINI_ARRAY:* | PREINIT_ARRAY:*) die "its native code has constructors ($section)" ;;
+    esac
+  done < <(llvm-readelf -S --wide "$native" | awk '
+    /^ *\[ *[0-9]+\] \./ {
+      sub(/^ *\[ *[0-9]+\] /, "")
+      flags = $7
+      if (flags ~ /^[0-9]+$/) flags = "-"
+      print $1, $2, flags
+    }')
+  if [ "${#renames[@]}" -gt 0 ]; then
+    llvm-objcopy "${renames[@]}" "$native" "$out/native.o"
+  else
+    cp "$native" "$out/native.o"
+  fi
+fi
+
+# The names, as the module and the machine code now have them.
+llvm-nm --defined-only --extern-only "$out/module.bc" | names > "$work/defs.module"
+: > "$work/defs.native"
+: > "$work/undef.native"
+if [ -n "$native" ]; then
+  llvm-nm --defined-only --extern-only "$out/native.o" | names > "$work/defs.native"
+  llvm-nm --undefined-only "$out/native.o" | awk '{ print ($1 == "U" ? "U" : "W"), $NF }' | sed 's/@.*//' > "$work/undef.native"
+fi
+{
+  join -a 1 -e glob -o 0,2.2 "$work/defs.module" <(sort "$work/kinds") | awk '{ print $1, "M", $2 }'
+  comm -23 "$work/defs.native" "$work/defs.module" | awk '{ print $1, "N", "native" }'
+} | sort -u > "$out/defs"
+awk '{ print $1 }' "$out/defs" | sort -u > "$work/defs.all"
+{
+  llvm-nm --undefined-only "$out/module.bc" | awk '{ print ($1 == "U" ? "U" : "W"), $NF }'
+  cat "$work/undef.native"
+} | sort -k2,2 -k1,1 | awk '!seen[$2]++' | sort -k2,2 \
+  | join -1 2 -v 1 - "$work/defs.all" -o 1.1,1.2 \
+  | join -1 2 -v 1 - "$work/labels" -o 1.1,1.2 > "$out/undef"
+if [ -e "$work/dynsym" ]; then
+  { cat "$work/defs.all"; awk '{ print $1 }' "$out/aliases"; } | sort -u | comm -12 - "$work/dynsym" > "$out/exports"
+else
+  comm -12 "$work/defs.all" "$work/given" > "$out/exports"
+fi
+sort -u -o "$out/preempt" "$out/preempt"

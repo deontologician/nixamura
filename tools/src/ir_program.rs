@@ -34,11 +34,12 @@ fn ident_byte(b: u8) -> bool {
 /// Rewrite `@name`, `@"name"`, `$name` and `$"name"` for every name in
 /// `rename`. Quoted strings and comments are copied through untouched.
 pub fn prefix(ir: &[u8], rename: &HashSet<Vec<u8>>, with: &[u8]) -> Result<Vec<u8>, String> {
-    rename_by(ir, &|name| rename.contains(name).then(|| [with, name].concat()))
+    rename_by(ir, &|_, name| rename.contains(name).then(|| [with, name].concat()))
 }
 
-/// The same with the new name of each name given by `to` (None: unchanged).
-pub fn rename_by(ir: &[u8], to: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+/// The same with the new name of each name given by `to` (None: unchanged),
+/// which is told whether it is a symbol (`@`) or a comdat (`$`).
+pub fn rename_by(ir: &[u8], to: &dyn Fn(u8, &[u8]) -> Option<Vec<u8>>) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(ir.len() + ir.len() / 8);
     let mut i = 0;
     while i < ir.len() {
@@ -76,7 +77,7 @@ pub fn rename_by(ir: &[u8], to: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Result<Vec
                 if quoted {
                     out.push(b'"');
                 }
-                match to(name) {
+                match to(b, name) {
                     Some(new) => out.extend_from_slice(&new),
                     None => out.extend_from_slice(name),
                 }
@@ -700,13 +701,74 @@ pub fn default_versions(ir: &str) -> Vec<(String, String)> {
     out
 }
 
-/// The names a module defines: functions, variables and aliases.
-pub fn defined_names(ir: &str) -> HashSet<Vec<u8>> {
-    let mut out = HashSet::new();
+/// The names a module defines, each with what it is: `func`, `glob` or
+/// `alias`.
+pub fn definitions(ir: &str) -> HashMap<Vec<u8>, &'static str> {
+    let mut out = HashMap::new();
     for line in ir.lines() {
-        let at = if line.starts_with("define ") {
-            line.find(" @").map(|i| i + 1)
+        let (at, kind) = if line.starts_with("define ") {
+            (line.find(" @").map(|i| i + 1), "func")
         } else if line.starts_with('@') && !line.contains(" = external ") && !line.contains(" = extern_weak ") {
+            let alias = line.split(" = ").nth(1).is_some_and(|rest| {
+                rest.split(' ').take_while(|w| *w != "global" && *w != "constant").any(|w| w == "alias" || w == "ifunc")
+            });
+            (Some(0), if alias { "alias" } else { "glob" })
+        } else {
+            (None, "")
+        };
+        let Some(at) = at else { continue };
+        let rest = &line[at + 1..];
+        let name = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or(""),
+            None => &rest[..rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len())],
+        };
+        if !name.is_empty() {
+            out.insert(name.as_bytes().to_vec(), kind);
+        }
+    }
+    out
+}
+
+/// The names a module defines.
+pub fn defined_names(ir: &str) -> HashSet<Vec<u8>> {
+    definitions(ir).into_keys().collect()
+}
+
+/// What stands for a file of the closure at run time: its constructors and
+/// destructors, and whether they have run in this process. The program's
+/// start code runs them for the files the program is linked against, and
+/// dlopen for the ones it opens (userland/start.c, userland/dl.c).
+fn unit_descriptor(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len() + 256);
+    out.push_str(ir);
+    out.push_str("@nxm_unit_state = internal global i32 0\n");
+    out.push_str(
+        "@nxm_unit = hidden constant { ptr, ptr, ptr, ptr, ptr } { ptr @nxm_ctors, ptr @nxm_dtors, ptr @nxm_ctors_count, ptr @nxm_dtors_count, ptr @nxm_unit_state }\n",
+    );
+    out
+}
+
+/// What dlsym reads for a shared object: its path and the address of each
+/// name it exports. A name that is the default version of a function is
+/// that function (symbol_versions takes the name itself away).
+fn dl_descriptor(ir: &str, path: &str, exports: &[String]) -> String {
+    let versions: HashMap<String, String> = default_versions(ir).into_iter().collect();
+    let c_string = |text: &str| {
+        let mut out = String::new();
+        for b in text.bytes() {
+            if b.is_ascii_alphanumeric() || b"_./-+ ".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("\\{b:02X}"));
+            }
+        }
+        (format!("c\"{out}\\00\""), text.len() + 1)
+    };
+    let mut known: HashSet<&str> = HashSet::new();
+    for line in ir.lines() {
+        let at = if line.starts_with("define ") || line.starts_with("declare ") {
+            line.find(" @").map(|i| i + 1)
+        } else if line.starts_with('@') {
             Some(0)
         } else {
             None
@@ -717,10 +779,32 @@ pub fn defined_names(ir: &str) -> HashSet<Vec<u8>> {
             Some(quoted) => quoted.split('"').next().unwrap_or(""),
             None => &rest[..rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len())],
         };
-        if !name.is_empty() {
-            out.insert(name.as_bytes().to_vec());
-        }
+        known.insert(name);
     }
+    let mut out = String::with_capacity(ir.len() + exports.len() * 160);
+    out.push_str(ir);
+    let mut rows = Vec::new();
+    for (i, exported) in exports.iter().enumerate() {
+        let name = versions.get(exported).unwrap_or(exported);
+        if !known.contains(name.as_str()) {
+            // Defined in the object's machine code.
+            out.push_str(&format!("@\"{name}\" = external global i8\n"));
+        }
+        let (text, len) = c_string(exported);
+        out.push_str(&format!("@nxm_dl_name_{i} = internal constant [{len} x i8] {text}\n"));
+        rows.push(format!("{{ ptr, ptr }} {{ ptr @nxm_dl_name_{i}, ptr @\"{name}\" }}"));
+    }
+    let (text, len) = c_string(path);
+    out.push_str(&format!("@nxm_dl_path = internal constant [{len} x i8] {text}\n"));
+    out.push_str(&format!(
+        "@nxm_dl_syms = internal constant [{} x {{ ptr, ptr }}] [{}]\n",
+        rows.len(),
+        rows.join(", ")
+    ));
+    out.push_str(&format!(
+        "@nxm_dl = hidden constant {{ ptr, ptr, i64 }} {{ ptr @nxm_dl_path, ptr @nxm_dl_syms, i64 {} }}\n",
+        rows.len()
+    ));
     out
 }
 
@@ -1123,32 +1207,41 @@ pub fn fixed_address(ir: &str) -> String {
     out
 }
 
-/// `nixamura ir-program prepare [--aliases <file>] [--labels <file>] < in.ll > out.ll`
+/// `nixamura ir-program prepare [--unit] [--dl-path <path> --dl-exports <file>]
+///     [--aliases <file>] [--labels <file>] [--kinds <file>] < in.ll > out.ll`
 ///
 /// One file's module (an executable's or a shared library's, as its own
 /// link left it), made fit for the kernel's link in every respect but its
-/// names. `--aliases` gets a line `<name> <function>` for each default
-/// symbol version, `--labels` the labels its inline assembly defines.
+/// names. `--unit` adds the descriptor of its constructors (`nxm_unit`),
+/// `--dl-path` the table dlsym reads (`nxm_dl`) for the names listed.
+/// `--aliases` gets a line `<name> <function>` for each default symbol
+/// version, `--labels` the labels its inline assembly defines, `--kinds` a
+/// line `<name> func|glob|alias` for each definition.
 ///
 /// `nixamura ir-program bind --map <file> --prefix <prefix> < in.ll > out.ll`
 ///
 /// The names. The map has a line `<name> <new name>` for each name the
 /// module defines and each it takes from another module of the image, and
 /// `<name> 0` for a weak reference nothing satisfies, which becomes null.
-/// Labels in inline assembly get the prefix.
+/// Labels in inline assembly get the prefix, and `--labels` lists them.
+/// `--undefine` names a file of lines `<kind> <name>`: definitions of the
+/// module that another module's take the place of (undefine()).
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura ir-program prepare [--aliases <file>] [--labels <file>] | bind --map <file> --prefix <prefix>, < in.ll > out.ll";
+    let usage = "usage: nixamura ir-program prepare [--unit] [--dl-path <path> --dl-exports <file>] [--aliases <file>] [--labels <file>] [--kinds <file>] | bind --map <file> --prefix <prefix> [--labels <file>] [--undefine <file>], < in.ll > out.ll";
     let (mode, rest) = args.split_first().ok_or(usage)?;
     if mode != "prepare" && mode != "bind" {
         // The one-module-per-program form, until the projection stops using it.
         return main_whole_program(args);
     }
     let mut opt: HashMap<&str, &str> = HashMap::new();
-    for pair in rest.chunks(2) {
-        match pair {
-            [k, v] => opt.insert(k.as_str(), v.as_str()),
-            _ => return Err(usage.into()),
-        };
+    let mut flags: HashSet<&str> = HashSet::new();
+    let mut it = rest.iter();
+    while let Some(k) = it.next() {
+        if k == "--unit" {
+            flags.insert(k.as_str());
+        } else {
+            opt.insert(k.as_str(), it.next().ok_or(usage)?.as_str());
+        }
     }
     let mut ir = String::new();
     std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
@@ -1158,7 +1251,16 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 let text: String = default_versions(&ir).iter().map(|(n, f)| format!("{n} {f}\n")).collect();
                 std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))?;
             }
-            let ir = constructors_as(&ir, "hidden")?.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
+            let mut ir = constructors(&ir)?.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
+            if flags.contains("--unit") {
+                ir = unit_descriptor(&ir);
+            }
+            if let Some(path) = opt.get("--dl-path") {
+                let file = opt.get("--dl-exports").copied().ok_or(usage)?;
+                let exports: Vec<String> =
+                    std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?.lines().map(str::to_string).collect();
+                ir = dl_descriptor(&ir, path, &exports);
+            }
             // The module comes from packages compiled as nixpkgs compiles
             // anything, for an ordinary process; the rest makes it fit the
             // kernel's link.
@@ -1171,6 +1273,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let ir = no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?));
             let ir = libcalls(&ir, &defined_names(&ir))?;
             let ir = dso_handle(&ir);
+            if let Some(file) = opt.get("--kinds") {
+                let mut lines: Vec<String> = definitions(&ir)
+                    .into_iter()
+                    .map(|(name, kind)| format!("{} {kind}\n", String::from_utf8_lossy(&name)))
+                    .collect();
+                lines.sort();
+                std::fs::write(file, lines.concat()).map_err(|e| format!("{file}: {e}"))?;
+            }
             let (_, labels) = asm_labels(&ir, "");
             match opt.get("--labels") {
                 Some(file) => {
@@ -1199,12 +1309,35 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     map.insert(name.as_bytes().to_vec(), new.as_bytes().to_vec());
                 }
             }
+            let mut gone: HashSet<String> = HashSet::new();
+            if let Some(file) = opt.get("--undefine") {
+                for line in std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?.lines() {
+                    if let Some((_, name)) = line.split_once(' ') {
+                        gone.insert(name.to_string());
+                    }
+                }
+            }
+            let ir = undefine(&ir, &gone, with);
             let ir = weak_undefined(&ir, &bound);
             let (ir, labels) = asm_labels(&ir, with);
+            if let Some(file) = opt.get("--labels") {
+                let text: String = labels.iter().map(|l| format!("{with}{l}\n")).collect();
+                std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))?;
+            }
             for label in labels {
                 map.insert(label.clone().into_bytes(), format!("{with}{label}").into_bytes());
             }
-            rename_by(ir.as_bytes(), &|name| map.get(name).cloned())?
+            // A comdat tells a linker that of the groups with its name
+            // in the modules it links, one is enough. Here every copy of
+            // a file is bound for good and each needs its own: comdats
+            // get the prefix whatever they are named after.
+            rename_by(ir.as_bytes(), &|sigil, name| {
+                if sigil == b'$' {
+                    (!name.is_empty()).then(|| [with.as_bytes(), name].concat())
+                } else {
+                    map.get(name).cloned()
+                }
+            })?
         }
         _ => return Err(usage.into()),
     };
@@ -1260,6 +1393,95 @@ fn main_whole_program(args: &[String]) -> Result<(), String> {
     std::io::stdout().write_all(&out).map_err(|e| e.to_string())
 }
 
+/// A file's own definition of a name gives way when a file ahead of it in
+/// the loader's search order defines the name too (the C library's malloc,
+/// with an allocator in front of it): every use of the name, in this file
+/// as in any other, is of that other definition. Here the definition gets
+/// a name of its own, `<with>own.<name>`, which nothing uses, so that the
+/// rename that follows sends the uses elsewhere, and the name itself is
+/// declared. (The declaration's type is beside the point: a use says what
+/// it takes the name to be, and the link puts the real definition in.) An
+/// alias of the name is another name for the same code, and stays with it.
+pub fn undefine(ir: &str, names: &HashSet<String>, with: &str) -> String {
+    if names.is_empty() {
+        return ir.to_string();
+    }
+    // The name at `at` (after its sigil), with its quotes, if it is one of them.
+    let token = |text: &str| -> Option<(usize, String)> {
+        let (name, len) = match text.strip_prefix('"') {
+            Some(rest) => {
+                let end = rest.find('"')?;
+                (&rest[..end], end + 2)
+            }
+            None => {
+                let end = text.bytes().position(|b| !ident_byte(b)).unwrap_or(text.len());
+                (&text[..end], end)
+            }
+        };
+        names.contains(name).then(|| (len, format!("\"{with}own.{name}\"")))
+    };
+    let mut out = String::with_capacity(ir.len() + 1024);
+    let mut declarations = String::new();
+    let mut declare = |line: &str, name: &str, function: bool| {
+        let name = name.trim_matches('"');
+        if function {
+            declarations.push_str(&format!("declare void @\"{name}\"()\n"));
+        } else {
+            let tls = line.split(' ').find(|w| w.starts_with("thread_local")).map(|w| format!("{w} ")).unwrap_or_default();
+            declarations.push_str(&format!("@\"{name}\" = external {tls}global i8\n"));
+        }
+    };
+    for line in ir.split_inclusive('\n') {
+        let mut line = line.to_string();
+        // Its comdat, wherever it is named.
+        if line.starts_with('$') || line.contains("comdat($") {
+            let mut rebuilt = String::with_capacity(line.len() + 32);
+            let mut rest = line.as_str();
+            while let Some(at) = rest.find('$') {
+                rebuilt.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+                if let Some((len, new)) = token(rest) {
+                    rebuilt.push_str(&new);
+                    rest = &rest[len..];
+                }
+            }
+            rebuilt.push_str(rest);
+            line = rebuilt;
+        }
+        if line.starts_with("define ") {
+            if let Some(at) = line.find(" @") {
+                if let Some((len, new)) = token(&line[at + 2..]) {
+                    declare(&line, &line[at + 2..at + 2 + len], true);
+                    line.replace_range(at + 2..at + 2 + len, &new);
+                }
+            }
+        } else if line.starts_with('@') {
+            let alias = line.split(" = ").nth(1).is_some_and(|rest| {
+                rest.split(' ').take_while(|w| *w != "global" && *w != "constant").any(|w| w == "alias" || w == "ifunc")
+            });
+            if let Some((len, new)) = token(&line[1..]) {
+                // An alias says what it is an alias of: `alias <type>, ptr @x`.
+                let function = alias
+                    && line.split(" alias ").nth(1).or(line.split(" ifunc ").nth(1)).is_some_and(|t| {
+                        t.split(", ptr @").next().is_some_and(|ty| ty.contains('('))
+                    });
+                declare(&line, &line[1..1 + len], function);
+                line.replace_range(1..1 + len, &new);
+            }
+            if alias {
+                if let Some(at) = line.rfind("ptr @") {
+                    if let Some((len, new)) = token(&line[at + 5..]) {
+                        line.replace_range(at + 5..at + 5 + len, &new);
+                    }
+                }
+            }
+        }
+        out.push_str(&line);
+    }
+    out.push_str(&declarations);
+    out
+}
+
 /// What the compiler's start files give each executable and shared object:
 /// the handle C++ code passes to __cxa_atexit for its static destructors.
 /// There are no start files here, so a module that uses it gets its own.
@@ -1282,6 +1504,21 @@ fn dso_handle(ir: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_definition_another_file_replaces_gets_out_of_the_way() {
+        let ir = "$malloc = comdat any\n@malloc = weak alias ptr (i64), ptr @default_malloc\n@other = alias ptr (i64), ptr @calloc\ndefine ptr @calloc(i64 %n) comdat {\n  %p = call ptr @malloc(i64 %n)\n  ret ptr %p\n}\n";
+        let names: HashSet<String> = ["malloc", "calloc"].iter().map(|s| s.to_string()).collect();
+        let out = undefine(ir, &names, "nxu3_");
+        assert!(out.contains("$\"nxu3_own.malloc\" = comdat any"));
+        assert!(out.contains("@\"nxu3_own.malloc\" = weak alias ptr (i64), ptr @default_malloc"));
+        assert!(out.contains("@other = alias ptr (i64), ptr @\"nxu3_own.calloc\""));
+        assert!(out.contains("define ptr @\"nxu3_own.calloc\"(i64 %n) comdat {"));
+        assert!(out.contains("call ptr @malloc(i64 %n)"));
+        assert!(out.contains("declare void @\"malloc\"()"));
+        assert!(out.contains("declare void @\"calloc\"()"));
+    }
+
 
     #[test]
     fn labels_defined_in_assembly_get_the_prefix() {

@@ -8,5 +8,6 @@
   nixamura.assume = [
     "ring0"
     "build-platform-paths"
+    "dlopen-order"
   ];
 }

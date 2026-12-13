@@ -369,18 +369,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let index = std::fs::read_to_string(format!("{projected}/index.tsv")).map_err(|e| format!("{projected}/index.tsv: {e}"))?;
             let mut numbers: BTreeSet<u64> = BTreeSet::new();
             let mut dynamic = Vec::new();
-            let mut programs = 0u64;
-            for line in index.lines() {
-                let Some((path, n)) = line.split_once('\t') else { continue };
-                programs += 1;
-                let file = format!("{projected}/{n}/syscalls");
-                let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
-                for entry in text.lines() {
-                    match entry.strip_prefix("open ") {
-                        Some(reason) => dynamic.push(serde_json::json!({"object": path, "reason": reason})),
-                        None => {
-                            numbers.insert(entry.parse().map_err(|_| format!("{file}: '{entry}' is not a number"))?);
-                        }
+            let programs = index.lines().filter(|l| l.contains('\t')).count() as u64;
+            let file = format!("{projected}/syscalls");
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+            for entry in text.lines() {
+                match entry.strip_prefix("open ") {
+                    Some(reason) => dynamic.push(serde_json::json!({"object": "the programs linked into the image", "reason": reason})),
+                    None => {
+                        numbers.insert(entry.parse().map_err(|_| format!("{file}: '{entry}' is not a number"))?);
                     }
                 }
             }

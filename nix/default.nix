@@ -51,10 +51,10 @@ rec {
         nixamura source-closure --store-paths ${closureInfo}/store-paths --out $out
       '';
 
-  # A closure from the source-form package set: each of its programs,
-  # merged with the libraries it names and the C library into one module
-  # for the kernel's link (../source/project.sh). A program in the closure
-  # that carries no bitcode fails this build.
+  # A closure from the source-form package set, projected onto the kernel's
+  # link (../source/project.sh): each program and shared library once, the
+  # dynamic loader's work done at build time, and all of it as one module.
+  # A program in the closure that carries no bitcode fails this build.
   projected =
     if !sourceForm then
       null
@@ -80,6 +80,7 @@ rec {
               });
             in
             "${rt}/lib/linux/libclang_rt.builtins-x86_64.a";
+          UNIT = ../source/unit.sh;
           START = ../userland/start.c;
           DL = ../userland/dl.c;
           TARGET = hostPkgs.stdenv.hostPlatform.config;
@@ -87,24 +88,9 @@ rec {
         }
         ''
           set -o pipefail
-          mkdir -p $out
-          : > $out/index.tsv
-          n=0
-          nixamura source-programs --store-paths ${closure}/store-paths > programs
-          export LIBC_CACHE=$PWD/libc-cache
-          # Every shared object of the closure: what a program that calls
-          # dlopen could be asked to load.
-          while IFS= read -r path; do
-            find "$path" -type f -name '*.so*'
-          done < ${closure}/store-paths | sort > plugins
-          export PLUGINS=$PWD/plugins
           ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
-          while IFS= read -r program; do
-            bash ${../source/project.sh} "$program" "$out/$n" 2>&1 | { grep -v '^ir-program: ' || true; }
-            printf '%s\t%s\n' "$program" "$n" >> $out/index.tsv
-            n=$((n + 1))
-          done < programs
-          echo "projected $n programs"
+          export JOBS=$NIX_BUILD_CORES
+          bash ${../source/project.sh} ${closure}/store-paths $out
         '';
 
   # Routines that generated code calls by name, one copy for the image

@@ -15,6 +15,7 @@ in
   nixamura.assume = [
     "ring0"
     "build-platform-paths"
+    "dlopen-order"
   ];
   systemd.services.procs = {
     description = "Fork and exit, again and again";

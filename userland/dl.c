@@ -2,15 +2,20 @@
 /*
  * dlopen for a program linked into the image.
  *
- * Nothing is loaded at run time. The projection (source/project.sh) found
- * the shared objects of the closure this program could load, merged each
- * into the program's module with its names kept to itself, and wrote a
- * table of them: path, exported symbols, constructors. dlopen looks the
- * path up and runs the constructors the first time; dlsym reads the table.
+ * Nothing is loaded at run time. When the image was built, the loader's
+ * work was done for every shared object of the closure this program could
+ * open (nixamura source-bind): each is in the image, with the libraries
+ * only it names, its names bound as they would be on opening it. What is
+ * left for run time is in a table the program's start code hands over
+ * (userland/start.c): dlopen looks the path up and runs constructors the
+ * first time, dlsym reads the object's exported names.
+ *
+ * This file is one of the image's shared files, like the C library: one
+ * copy of the code, and the variables below once per process.
  *
  * The handle for the program itself (dlopen(NULL), RTLD_DEFAULT) finds what
- * loaded objects export, not the program's own symbols: there is no table
- * of those.
+ * opened objects export, not the program's own symbols: there is no table
+ * of those. A handle finds the object's own names, not its libraries'.
  */
 #include <limits.h>
 #include <stdlib.h>
@@ -22,36 +27,56 @@ struct nxm_ctor {
 	void *data;
 };
 
-struct nxm_dl_sym {
-	const char *name;
-	void *addr;
-};
-
-struct nxm_dl_lib {
-	const char *path;
-	const struct nxm_dl_sym *syms;
-	unsigned long sym_count;
+/* A file of the closure: generated into its module (nixamura ir-program). */
+struct nxm_unit {
 	const struct nxm_ctor *ctors, *dtors;
 	const unsigned long *ctor_count, *dtor_count;
 	int *state;
 };
 
-extern const struct nxm_dl_lib *const nxm_dl_libs[];
-extern const unsigned long nxm_dl_count;
+struct nxm_dl_sym {
+	const char *name;
+	void *addr;
+};
 
-/*
- * File names without a directory that the program's code asks for, each
- * with the object the loader's search would have found for it.
- */
+/* What a shared object exports: generated into its module as well. */
+struct nxm_dl {
+	const char *path;
+	const struct nxm_dl_sym *syms;
+	unsigned long sym_count;
+};
+
+/* An object this program can open: the libraries only it names, in the
+ * order to start them, and itself last. */
+struct nxm_dl_lib {
+	const struct nxm_dl *dl;
+	const struct nxm_unit *const *units;
+	unsigned long unit_count;
+};
+
+/* File names without a directory that the program's code asks for, each
+ * with the object the loader's search would have found for it. */
 struct nxm_dl_name {
 	const char *name;
-	const struct nxm_dl_lib *lib;
+	unsigned long lib;
 };
-extern const struct nxm_dl_name nxm_dl_names[];
-extern const unsigned long nxm_dl_name_count;
 
+struct nxm_dl_table {
+	const struct nxm_dl_lib *libs;
+	unsigned long lib_count;
+	const struct nxm_dl_name *names;
+	unsigned long name_count;
+};
+
+static const struct nxm_dl_table *nxm_dl_table;
 static const char *nxm_dl_error;
 static char nxm_dl_self;
+
+__attribute__((visibility("hidden")))
+void nxm_dl_set(const struct nxm_dl_table *table)
+{
+	nxm_dl_table = table;
+}
 
 /* Lowest priority number first, in list order within one number. */
 static void nxm_dl_run(const struct nxm_ctor *list, unsigned long count)
@@ -75,26 +100,41 @@ static void nxm_dl_run(const struct nxm_ctor *list, unsigned long count)
 	}
 }
 
+static int nxm_dl_opened(const struct nxm_dl_lib *lib)
+{
+	return *lib->units[lib->unit_count - 1]->state;
+}
+
 static void nxm_dl_exit(void)
 {
-	unsigned long i;
+	const struct nxm_dl_table *t = nxm_dl_table;
+	unsigned long i, j;
 
-	for (i = nxm_dl_count; i-- > 0;)
-		if (*nxm_dl_libs[i]->state == 2)
-			nxm_dl_run(nxm_dl_libs[i]->dtors, *nxm_dl_libs[i]->dtor_count);
+	for (i = t->lib_count; i-- > 0;)
+		for (j = t->libs[i].unit_count; j-- > 0;) {
+			const struct nxm_unit *unit = t->libs[i].units[j];
+
+			if (*unit->state == 2) {
+				*unit->state = 3;
+				nxm_dl_run(unit->dtors, *unit->dtor_count);
+			}
+		}
 }
 
 static const struct nxm_dl_lib *nxm_dl_find(const char *path)
 {
+	const struct nxm_dl_table *t = nxm_dl_table;
 	unsigned long i;
 
-	for (i = 0; i < nxm_dl_count; i++)
-		if (!strcmp(nxm_dl_libs[i]->path, path))
-			return nxm_dl_libs[i];
+	if (!t)
+		return 0;
+	for (i = 0; i < t->lib_count; i++)
+		if (!strcmp(t->libs[i].dl->path, path))
+			return &t->libs[i];
 	if (!strchr(path, '/'))
-		for (i = 0; i < nxm_dl_name_count; i++)
-			if (!strcmp(nxm_dl_names[i].name, path))
-				return nxm_dl_names[i].lib;
+		for (i = 0; i < t->name_count; i++)
+			if (!strcmp(t->names[i].name, path))
+				return &t->libs[t->names[i].lib];
 	return 0;
 }
 
@@ -103,6 +143,7 @@ void *dlopen(const char *file, int mode)
 	static int registered;
 	const struct nxm_dl_lib *lib;
 	char resolved[PATH_MAX];
+	unsigned long i;
 
 	(void)mode;
 	if (!file)
@@ -114,14 +155,18 @@ void *dlopen(const char *file, int mode)
 		nxm_dl_error = "the image was not built with this shared object";
 		return 0;
 	}
-	if (!*lib->state) {
-		*lib->state = 1;
-		if (!registered) {
-			registered = 1;
-			atexit(nxm_dl_exit);
+	if (!registered) {
+		registered = 1;
+		atexit(nxm_dl_exit);
+	}
+	for (i = 0; i < lib->unit_count; i++) {
+		const struct nxm_unit *unit = lib->units[i];
+
+		if (!*unit->state) {
+			*unit->state = 1;
+			nxm_dl_run(unit->ctors, *unit->ctor_count);
+			*unit->state = 2;
 		}
-		nxm_dl_run(lib->ctors, *lib->ctor_count);
-		*lib->state = 2;
 	}
 	return (void *)lib;
 }
@@ -130,22 +175,23 @@ static void *nxm_dl_lookup(const struct nxm_dl_lib *lib, const char *name)
 {
 	unsigned long i;
 
-	for (i = 0; i < lib->sym_count; i++)
-		if (!strcmp(lib->syms[i].name, name))
-			return lib->syms[i].addr;
+	for (i = 0; i < lib->dl->sym_count; i++)
+		if (!strcmp(lib->dl->syms[i].name, name))
+			return lib->dl->syms[i].addr;
 	return 0;
 }
 
 void *dlsym(void *restrict handle, const char *restrict name)
 {
+	const struct nxm_dl_table *t = nxm_dl_table;
 	void *addr = 0;
 	unsigned long i;
 
 	/* RTLD_DEFAULT is 0, RTLD_NEXT is -1. */
 	if (!handle || handle == (void *)-1 || handle == &nxm_dl_self) {
-		for (i = 0; i < nxm_dl_count && !addr; i++)
-			if (*nxm_dl_libs[i]->state)
-				addr = nxm_dl_lookup(nxm_dl_libs[i], name);
+		for (i = 0; t && i < t->lib_count && !addr; i++)
+			if (nxm_dl_opened(&t->libs[i]))
+				addr = nxm_dl_lookup(&t->libs[i], name);
 	} else {
 		addr = nxm_dl_lookup(handle, name);
 	}

@@ -3,14 +3,15 @@
 //!   nixamura programs --projected <dir> --out <dir>
 //!
 //! `<dir>` is what the image build made of the closure's programs
-//! (source/project.sh): an index of paths, and for each program the name of
-//! its entry point, its module and its native object. In an image the
-//! module is linked into the kernel and a stub is left at the program's
-//! path. This writes what that takes:
+//! (source/project.sh): an index of paths with the name of each program's
+//! entry point, and one module and one native object for all of them. In
+//! an image those are linked into the kernel and a stub is left at each
+//! program's path. This writes what that takes:
 //!
 //!   programs.c     the table the kernel's loader looks programs up in
 //!   programs.mk    the objects to add to the link
-//!   <n>.o_shipped  each distinct module and native object
+//!   userland.o_shipped, userland_native.o_shipped
+//!                  the module and the native object
 //!   stubs/<n>      what goes into the root filesystem at the program's path
 //!   replace.tsv    original path -> stub, for `nixamura mkcpio`
 
@@ -28,9 +29,13 @@ pub struct Program {
     pub path: String,
     /// The entry symbol without its `nxm_prog_` prefix.
     pub name: String,
+}
+
+pub struct Projected {
+    pub programs: Vec<Program>,
     pub module: Vec<u8>,
-    pub native: Option<Vec<u8>>,
-    /// The call-site entries its module names.
+    pub native: Vec<u8>,
+    /// The call-site entries the module names.
     pub sites: Vec<String>,
 }
 
@@ -121,34 +126,32 @@ pub fn list_main(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Programs the projection prepared (source/project.sh): `<dir>/index.tsv`
-/// has a line `<path>\t<subdirectory>` for each, and the subdirectory holds
-/// `entry`, `module.bc` and `native.o`.
-pub fn projected(dir: &str) -> Result<Vec<Program>, String> {
+/// What the projection made of a closure (source/project.sh):
+/// `<dir>/index.tsv` has a line `<path>\t<entry symbol>` for each program,
+/// and `<dir>` holds `module.bc`, `native.o` and `sites`.
+pub fn projected(dir: &str) -> Result<Projected, String> {
     let read = |p: String| std::fs::read(&p).map_err(|e| format!("{p}: {e}"));
     let index = String::from_utf8(read(format!("{dir}/index.tsv"))?).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
+    let mut programs = Vec::new();
     for line in index.lines().filter(|l| !l.is_empty()) {
-        let (path, sub) = line.split_once('\t').ok_or_else(|| format!("{dir}/index.tsv: bad line {line:?}"))?;
-        let entry = String::from_utf8(read(format!("{dir}/{sub}/entry"))?).map_err(|e| e.to_string())?;
+        let (path, entry) = line.split_once('\t').ok_or_else(|| format!("{dir}/index.tsv: bad line {line:?}"))?;
         let name = entry
             .trim()
             .strip_prefix(ENTRY_PREFIX)
-            .ok_or_else(|| format!("{dir}/{sub}/entry: not an entry name"))?
+            .ok_or_else(|| format!("{dir}/index.tsv: {entry} is not an entry name"))?
             .to_string();
-        out.push(Program {
-            path: path.to_string(),
-            name,
-            module: read(format!("{dir}/{sub}/module.bc"))?,
-            native: Some(read(format!("{dir}/{sub}/native.o"))?),
-            sites: std::fs::read_to_string(format!("{dir}/{sub}/sites"))
-                .map_err(|e| format!("{dir}/{sub}/sites: {e}"))?
-                .lines()
-                .map(str::to_string)
-                .collect(),
-        });
+        programs.push(Program { path: path.to_string(), name });
     }
-    Ok(out)
+    Ok(Projected {
+        programs,
+        module: read(format!("{dir}/module.bc"))?,
+        native: read(format!("{dir}/native.o"))?,
+        sites: String::from_utf8(read(format!("{dir}/sites"))?)
+            .map_err(|e| e.to_string())?
+            .lines()
+            .map(str::to_string)
+            .collect(),
+    })
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
@@ -166,30 +169,27 @@ pub fn main(args: &[String]) -> Result<(), String> {
 
     // Without --projected the image has no linked-in programs, and the
     // table is empty.
-    let programs = match opt.get("--projected") {
-        Some(dir) => projected(dir)?,
-        None => Vec::new(),
+    let projected = match opt.get("--projected") {
+        Some(dir) => Some(projected(dir)?),
+        None => None,
     };
     let mut objects: Vec<String> = Vec::new();
-    let mut natives: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
     // The same executable at two paths is one program with two stubs.
     let mut linked: BTreeMap<&str, ()> = BTreeMap::new();
     let mut table = String::new();
     let mut decls = String::new();
     let mut tsv = String::new();
+    let none = Vec::new();
+    let programs = projected.as_ref().map_or(&none, |p| &p.programs);
+    if let Some(p) = &projected {
+        write(format!("{out}/userland.o_shipped"), &p.module)?;
+        write(format!("{out}/userland_native.o_shipped"), &p.native)?;
+        objects.extend(["userland.o".to_string(), "userland_native.o".to_string()]);
+    }
     for (i, p) in programs.iter().enumerate() {
         if linked.insert(p.name.as_str(), ()).is_none() {
-            write(format!("{out}/program_{i}.o_shipped"), &p.module)?;
-            objects.push(format!("program_{i}.o"));
             writeln!(decls, "void {ENTRY_PREFIX}{}(void);", p.name).unwrap();
             writeln!(table, "\t{{ \"{}\", {ENTRY_PREFIX}{} }},\t/* {} */", p.name, p.name, p.path).unwrap();
-        }
-        if let Some(native) = &p.native {
-            if natives.insert(native.clone(), ()).is_none() {
-                let n = natives.len() - 1;
-                write(format!("{out}/native_{n}.o_shipped"), native)?;
-                objects.push(format!("native_{n}.o"));
-            }
         }
         let mut stub = STUB_MAGIC.to_vec();
         stub.extend_from_slice(p.name.as_bytes());
@@ -213,15 +213,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
         format!("obj-$(CONFIG_NIXAMURA_BUILTIN) += {}\n", objects.join(" "))
     };
     write(format!("{out}/programs.mk"), mk.as_bytes())?;
-    let sites: BTreeSet<&str> = programs.iter().flat_map(|p| p.sites.iter().map(String::as_str)).collect();
+    let sites: BTreeSet<&str> = projected.iter().flat_map(|p| p.sites.iter().map(String::as_str)).collect();
     write(format!("{out}/sites.h"), sites_header(&sites)?.as_bytes())?;
     write(format!("{out}/replace.tsv"), tsv.as_bytes())?;
-    eprintln!(
-        "programs: {} linked into the image at {} paths, {} native objects",
-        linked.len(),
-        programs.len(),
-        natives.len()
-    );
+    eprintln!("programs: {} linked into the image at {} paths", linked.len(), programs.len());
     Ok(())
 }
 

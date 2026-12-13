@@ -902,6 +902,17 @@ let
       + "them. The closure's `foreign` file lists them.";
     source = "nixamura.sourceForm; nixamura source-closure";
     guard = "none";
+  } ++ lib.optional cfg.sourceForm {
+    id = "dlopen-order";
+    statement =
+      "A dynamic loader binds the names of a library when the library is first loaded, so for a "
+      + "library that several of the shared objects a program can dlopen bring along, the bindings can "
+      + "depend on which of them a process opens first. The image is built before any process runs: "
+      + "such a library is bound as it would be if the first of those objects, in the order the build "
+      + "considers them (the ones the program names, then by path), were opened first. The build log "
+      + "of the projection names each library for which another order would bind differently.";
+    source = "nixamura.sourceForm; nixamura source-bind";
+    guard = "none";
   } ++ [
     {
       id = "services";
