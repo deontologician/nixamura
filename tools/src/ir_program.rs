@@ -1177,6 +1177,26 @@ pub fn no_stack_protector(ir: &str) -> String {
     out
 }
 
+/// The optimizer turns a loop that measures a wide string into a call to
+/// `wcslen`, by that plain name, which nothing in the image defines: each
+/// copy of the C library has its own under its prefix. It takes the width
+/// of a wide character from the module's flag, which says two bytes here
+/// (see the wchar_t flag above), so the loops it finds are over 16-bit
+/// strings. The kernel's own code is built with this substitution off; so
+/// is the programs', through every attribute group.
+pub fn no_wide_strlen(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        match line.strip_prefix("attributes #").and_then(|rest| rest.split_once(" = { ")) {
+            Some((n, rest)) if !rest.contains("\"no-builtin-wcslen\"") => {
+                out.push_str(&format!("attributes #{n} = {{ \"no-builtin-wcslen\" {rest}"));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// A module compiled as position-independent code says so in its flags, and
 /// in the kernel's relocatable link the flags decide how everything in the
 /// link is compiled. The program is at a fixed address like the rest.
@@ -1252,7 +1272,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let ir = no_dependent_libraries(&ir);
             let ir = resumes(&ir);
             let (ir, _) = section_bounds(&ir)?;
-            let ir = no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?));
+            let ir = no_wide_strlen(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)));
             let ir = libcalls(&ir, &defined_names(&ir))?;
             let ir = dso_handle(&ir);
             if let Some(file) = opt.get("--kinds") {
@@ -1621,6 +1641,14 @@ mod tests {
         assert!(out.contains("@llvm.sqrt.f64"));
         let absent = "  %a = call double @llvm.log10.f64(double %x)\n";
         assert_eq!(libcalls(absent, &defined).unwrap(), absent);
+    }
+
+    #[test]
+    fn wide_string_loops_stay_loops() {
+        let ir = "define void @f() #0 {\n  ret void\n}\nattributes #0 = { nounwind }\nattributes #1 = { \"no-builtin-wcslen\" }\n";
+        let out = no_wide_strlen(ir);
+        assert!(out.contains("attributes #0 = { \"no-builtin-wcslen\" nounwind }\n"));
+        assert!(out.contains("attributes #1 = { \"no-builtin-wcslen\" }\n"));
     }
 
     #[test]

@@ -205,7 +205,9 @@ mkdir -p "$out"
 # image can link with the kernel (nixamura.separatePlugins).
 if [ -n "${SEPARATE:-}" ]; then
   cold_one() {
-    opt -O2 "$1/module.bc" -o "$1/cold.bc"
+    # wcslen: see no_wide_strlen in the tools; a function without an
+    # attribute group is not covered there.
+    opt -O2 --disable-builtin=wcslen "$1/module.bc" -o "$1/cold.bc"
     llc -O2 -filetype=obj --code-model=kernel --relocation-model=static "$1/cold.bc" -o "$1/cold.raw.o"
     bash "$UNIT" object "$1/cold.raw.o" "$1/cold.o"
     : > "$1/cold.bc"; : > "$1/cold.raw.o"
