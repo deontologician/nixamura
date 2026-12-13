@@ -625,8 +625,28 @@ does; first response 7.9 s after QEMU starts under emulation.
 All six pass on the current design, where each file is projected once.
 The small images keep 167 system calls, the appliance keeps 223. The full
 check set, `nix flake check` and the ELF-form corpus have not been rerun
-on this tree, and no module of the stock-module corpus has booted in
-source form.
+on this tree.
+
+Stock modules in source form (`nix-build -A smoke-source.<name>`), each as
+nixpkgs ships it and with every program of its closure linked into the
+kernel: memcached, lighttpd, dnsmasq (111 programs), haproxy and chrony
+boot and pass the same protocol probe as in ELF form. unbound and openssh
+pull in all of systemd (233 and 241 programs, about 875 copies of 435
+files); linking that with the kernel as one module took 12 GB and was
+killed on the 15 GB machine this was developed on. SEPARATE_PLACEHOLDER
+The Go services of the corpus are refused, as every Go program is.
+
+### Closures too large to link whole
+
+`nixamura.separatePlugins = true` gives the kernel's link only the copies
+of files that some program starts with. A copy that programs reach only
+through `dlopen` is compiled to machine code in the projection, on its own,
+and linked in as such. It is still part of the image and still loaded from
+the build-time table; what it loses is the inlining of kernel handlers
+into its code, so its system calls are function calls into the kernel.
+For unbound's closure that is 559 of 875 copies, and the kernel's link
+then peaks near 4 GB. Off by default: for the Python check it would move
+every C extension module out of the link.
 
 What it does not do yet:
 
@@ -646,8 +666,10 @@ What it does not do yet:
   projected program's calls: those rewrites work on machine code. Its call
   sites with constant arguments get their own entries (above); fixed paths
   and level 2's recipes by kind of descriptor have no counterpart yet.
-- `dlopen` of the main program finds only the built-in objects' exports,
-  and an object is never unloaded.
+- The handle of the main program (`dlopen(NULL)`, `RTLD_DEFAULT`) finds
+  the names the program's own file exports and those of opened objects,
+  not those of the libraries it was linked against. An object is never
+  unloaded.
 - A library without bitcode that a program names is left out when nothing
   binds to it (libunwind under a C program); its constructors, if it had
   any, do not run.
