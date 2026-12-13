@@ -616,18 +616,17 @@ and a fork), `checks.source-python` (stock CPython 3.13 running a script
 that imports `math`, `struct`, `zlib`, `hashlib`, `json`, `sqlite3`,
 `threading` and `socket`: every C extension module is a `dlopen` answered
 from the build-time table, with OpenSSL, SQLite and the C++ runtime in the
-link; the image keeps 218 system calls), and `checks.appliance-source`:
+link; the image keeps 230 system calls), and `checks.appliance-source`:
 the example appliance itself (`appliance/configuration.nix`, unchanged)
 with nginx, CPython, bash and every other program of its closure linked
 into the kernel. It answers byte for byte as the stock NixOS baseline
-does; first response 8.0 s after QEMU starts under emulation.
+does; first response 7.9 s after QEMU starts under emulation.
 
-Since the projection moved to one copy of each file (see above), `source`,
-`procs`, `source-shell`, `source-tls` and `source-python` have passed
-again; `appliance-source` has not been rerun to the end yet, and the two
-figures above (218 system calls, 8.0 s) were measured before that change.
-The full check set, `nix flake check` and the ELF-form corpus have not
-been rerun on this tree either.
+All six pass on the current design, where each file is projected once.
+The small images keep 167 system calls, the appliance keeps 223. The full
+check set, `nix flake check` and the ELF-form corpus have not been rerun
+on this tree, and no module of the stock-module corpus has booted in
+source form.
 
 What it does not do yet:
 
