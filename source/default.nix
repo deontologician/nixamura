@@ -68,7 +68,9 @@ let
       # nixpkgs' own compiler for this platform. Not `baseStdenv.cc`: that
       # is `buildPackages.llvmPackages.clang`, which the overlay at the end
       # of this file points at this set's compiler.
-      stockCc = buildPackages.llvmPackages.nixamuraStockClang;
+      # (Where that overlay does not apply, a variant of the set such as
+      # the static one, `baseStdenv.cc` is the stock compiler.)
+      stockCc = buildPackages.llvmPackages.nixamuraStockClang or baseStdenv.cc;
       stock = stockCc.bintools.bintools;
       ld = sourceLd native "${stock}/bin/${stockCc.targetPrefix}ld.lld";
       # Under the stock name and attributes: packages decide things by them
