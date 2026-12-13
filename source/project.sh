@@ -57,7 +57,17 @@ export work UNIT
 
 # 1. The files: every program, every shared object (what a program that
 # calls dlopen could be asked to load), and whatever those name.
-nixamura source-programs --store-paths "$paths" > "$work/programs"
+# With CARRY set, a program the projection cannot take (one without
+# bitcode, or statically linked) is listed in $out/carried and stays an
+# ordinary executable in the image; otherwise it stops the build.
+mkdir -p "$out"
+if [ -n "${CARRY:-}" ]; then
+  nixamura source-programs --store-paths "$paths" --carried "$out/carried" > "$work/programs"
+  sed 's/^/project: carried as machine code: /' "$out/carried" >&2
+else
+  nixamura source-programs --store-paths "$paths" > "$work/programs"
+  : > "$out/carried"
+fi
 musl=$(realpath "$MUSL")
 while IFS= read -r path; do
   find "$path" -type f -name '*.so*'
@@ -245,4 +255,5 @@ if [ -n "${SEPARATE:-}" ]; then
 else
   cp "$work/module.bc" "$out/module.bc"
 fi
-cp "$work/native.o" "$out/native.o"
+# Names the kernel's symbol table cannot hold (a Go program's) are replaced.
+nixamura elf-names "$work/native.o" "$out/native.o"

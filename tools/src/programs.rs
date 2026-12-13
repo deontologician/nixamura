@@ -92,16 +92,18 @@ pub fn stock(path: &Path) -> Option<bool> {
     None
 }
 
-/// `nixamura source-programs --store-paths <file>`: the closure's
-/// dynamically linked executables, one path per line. Every one of them has
-/// to carry bitcode: a closure in source form has no other kind.
+/// `nixamura source-programs --store-paths <file> [--carried <file>]`: the
+/// closure's dynamically linked executables that carry bitcode, one path
+/// per line. Any other executable stops the build, unless `--carried`
+/// names a file to list them in: those stay ordinary files in the image
+/// and run as machine code (nixamura.machineCodePrograms).
 pub fn list_main(args: &[String]) -> Result<(), String> {
-    let [flag, file] = args else {
-        return Err("usage: nixamura source-programs --store-paths <file>".into());
+    let usage = "usage: nixamura source-programs --store-paths <file> [--carried <file>]";
+    let (file, carried) = match args {
+        [flag, file] if flag == "--store-paths" => (file, None),
+        [flag, file, c, carried] if flag == "--store-paths" && c == "--carried" => (file, Some(carried)),
+        _ => return Err(usage.into()),
     };
-    if flag != "--store-paths" {
-        return Err(format!("unknown option {flag}"));
-    }
     let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let mut without = Vec::new();
     for sp in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -117,9 +119,13 @@ pub fn list_main(args: &[String]) -> Result<(), String> {
             }
         });
     }
+    if let Some(carried) = carried {
+        let text: String = without.iter().map(|p| format!("{p}\n")).collect();
+        return std::fs::write(carried, text).map_err(|e| format!("{carried}: {e}"));
+    }
     if !without.is_empty() {
         return Err(format!(
-            "these programs in the closure cannot be linked into the image: they carry no bitcode, or are statically linked, so they were not linked by the source-form package set's linker:\n  {}",
+            "these programs in the closure cannot be linked into the image: they carry no bitcode, or are statically linked, so they were not linked by the source-form package set's linker (nixamura.machineCodePrograms carries such programs as ordinary executables):\n  {}",
             without.join("\n  ")
         ));
     }

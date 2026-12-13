@@ -91,6 +91,7 @@ rec {
           ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
           export JOBS=$NIX_BUILD_CORES
           ${lib.optionalString config.nixamura.separatePlugins "export SEPARATE=1"}
+          ${lib.optionalString config.nixamura.machineCodePrograms "export CARRY=1"}
           bash ${../source/project.sh} ${closure}/store-paths $out
         '';
 
@@ -154,7 +155,19 @@ rec {
   syscalls =
     if sourceForm then
       pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
-        nixamura source-syscalls image --projected ${projected} --table ${syscallTable} --out $out
+        # Programs carried as machine code make the calls their files
+        # make: the ELF analysis of the closure is added for them.
+        also=
+        if [ -s ${projected}/carried ]; then
+          nixamura analyze \
+            --syscalls ${syscallTable} \
+            --facts ${facts} \
+            --store-paths ${closure}/store-paths \
+            --jobs "$NIX_BUILD_CORES" \
+            --out elf.json
+          also="--also elf.json"
+        fi
+        nixamura source-syscalls image --projected ${projected} --table ${syscallTable} $also --out $out
       ''
     else
       pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
@@ -575,6 +588,18 @@ rec {
       tls_align=$(llvm-readelf -l --wide vmlinux | awk '$1 == "TLS" { print $NF }')
       if [ -n "$tls_align" ] && [ $((tls_align)) -ne 64 ]; then
         echo "nixamura: the thread-local segment is aligned to $tls_align, not the 64 the loader assumes" >&2
+        exit 1
+      fi
+      # A section the linker script does not name is placed past the end
+      # of the image, where nothing of it is loaded. The unwind tables
+      # (.eh_frame) are left there: nothing in the image reads them, which
+      # is why a C++ exception cannot be thrown through linked-in code.
+      end=$(awk '$3 == "_end" { print $1 }' System.map)
+      stray=$(llvm-readelf -S --wide vmlinux | awk -v end="$end" '
+        /^ *\[ *[0-9]+\]/ { sub(/^ *\[ *[0-9]+\] /, ""); if ($7 ~ /A/ && $3 >= end && $5 != "000000" && $1 != ".eh_frame") n[c++] = $1 }
+        END { for (i = 0; i < c && i < 5; i++) print n[i] }')
+      if [ -n "$stray" ]; then
+        echo "nixamura: sections of the closure's programs that the image has no place for:" $stray >&2
         exit 1
       fi
       cp arch/x86/boot/bzImage $out/bzImage

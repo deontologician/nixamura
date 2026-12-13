@@ -352,7 +352,7 @@ fn print(reach: &Reach) {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-syscalls <ir|native> < input, or image --projected <dir> --table <tsv> --out <json>";
+    let usage = "usage: nixamura source-syscalls <ir|native> < input, or image --projected <dir> --table <tsv> [--also <json>] --out <json>";
     match args {
         [mode] if mode == "ir" || mode == "native" => {
             let mut text = String::new();
@@ -364,6 +364,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let mut projected = None;
             let mut table = None;
             let mut out = None;
+            let mut also = None;
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let value = it.next().ok_or(usage)?;
@@ -371,6 +372,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     "--projected" => projected = Some(value),
                     "--table" => table = Some(value),
                     "--out" => out = Some(value),
+                    "--also" => also = Some(value),
                     _ => return Err(usage.into()),
                 }
             }
@@ -391,13 +393,28 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            // Programs carried as machine code: what the analysis of the
+            // closure's ELF files found (tools/src/analyze.rs) is added.
+            let mut source = "projected programs (tools/src/source_syscalls.rs)".to_string();
+            if let Some(also) = also {
+                let text = std::fs::read_to_string(also).map_err(|e| format!("{also}: {e}"))?;
+                let elf: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{also}: {e}"))?;
+                for n in elf["numbers"].as_array().into_iter().flatten() {
+                    numbers.insert(n.as_u64().ok_or_else(|| format!("{also}: a number is not one"))?);
+                }
+                dynamic.extend(elf["dynamic"].as_array().into_iter().flatten().cloned());
+                if elf["open"].as_bool().unwrap_or(true) && dynamic.is_empty() {
+                    dynamic.push(serde_json::json!({"object": "the closure's ELF files", "reason": "their analysis is open"}));
+                }
+                source += " and the closure's ELF files (tools/src/analyze.rs)";
+            }
             let unknown: Vec<&u64> = numbers.iter().filter(|n| !names.contains_key(&(**n as i64))).collect();
             if !unknown.is_empty() {
                 return Err(format!("system call numbers that are not in the table: {unknown:?}"));
             }
             let json = serde_json::json!({
                 "schema": "nixamura.syscalls/v1",
-                "source": "projected programs (tools/src/source_syscalls.rs)",
+                "source": source,
                 "open": !dynamic.is_empty(),
                 "numbers": numbers,
                 "names": numbers.iter().map(|n| names[&(*n as i64)]).collect::<Vec<_>>(),

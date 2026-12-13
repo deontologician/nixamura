@@ -143,7 +143,7 @@ signal delivery and restarts behave as they do for any other call.
  }
  
  SECTIONS
-@@ -147,6 +150,24 @@
+@@ -147,6 +150,32 @@
  		ALIGN_ENTRY_TEXT_END
  
  		TEXT_TEXT
@@ -164,11 +164,19 @@ signal delivery and restarts behave as they do for any other call.
 +		 * holds without such programs.
 +		 */
 +		*(.got)
++		/*
++		 * Read-only tables of that machine code under names of its
++		 * compiler's own, and the tables that describe the landing
++		 * pads of C++ code. Left to the linker, a section this script
++		 * does not name lands past the end of the image.
++		 */
++		*(.nxm_rodata)
++		*(.gcc_except_table .gcc_except_table.*)
 +#endif
  		SCHED_TEXT
  		LOCK_TEXT
  		KPROBES_TEXT
-@@ -197,10 +209,45 @@
+@@ -197,10 +217,45 @@
  		/* rarely changed data like cpu maps */
  		READ_MOSTLY_DATA(INTERNODE_CACHE_BYTES)
  

@@ -902,6 +902,16 @@ let
       + "them. The closure's `foreign` file lists them.";
     source = "nixamura.sourceForm; nixamura source-closure";
     guard = "none";
+  } ++ lib.optional (cfg.sourceForm && cfg.machineCodePrograms) {
+    id = "machine-code-programs";
+    statement =
+      "Programs of the closure that carry no LLVM bitcode of their link (the output of a compiler "
+      + "other than the package set's C and C++ compiler, or a statically linked program) are not "
+      + "linked into the kernel image. They stay executable files, run in ring 0 as the machine "
+      + "code their package built, and are specialized only as far as the image's set of system "
+      + "calls. The projection's `carried` file lists them.";
+    source = "nixamura.machineCodePrograms; nixamura source-programs";
+    guard = "none";
   } ++ lib.optional cfg.sourceForm {
     id = "dlopen-order";
     statement =

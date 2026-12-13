@@ -136,6 +136,16 @@ let
       nixamura.level = 0;
     }
   ];
+  # And with the programs that have no bitcode (Go's, static ones) kept as
+  # ordinary executables next to the linked-in ones.
+  smoke-source-carried = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.machineCodePrograms = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   smokeWith = extra: builtins.mapAttrs (
     name: spec:
     let
@@ -203,7 +213,7 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
-  inherit smoke smoke-source smoke-source-separate;
+  inherit smoke smoke-source smoke-source-separate smoke-source-carried;
   fixed-test = fixedTest;
   deep-test = deepTest;
   redis-test = redisTest;

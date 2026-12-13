@@ -67,6 +67,22 @@
       '';
     };
 
+    machineCodePrograms = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With sourceForm: keep the programs the projection cannot take as
+        ordinary executables in the image, where without this they fail the
+        build. Those are programs without bitcode: what a compiler other
+        than the package set's C and C++ compiler produced (Go, Rust
+        without LLVM bitcode, hand-written assembly) and statically linked
+        programs. They run in ring 0 as machine code that the kernel loads,
+        make system calls through the system-call instruction, and nothing
+        of the kernel is inlined into them. Stated by the assumption
+        `machine-code-programs`.
+      '';
+    };
+
     separatePlugins = lib.mkOption {
       type = lib.types.bool;
       default = false;
