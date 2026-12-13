@@ -1177,6 +1177,30 @@ pub fn no_stack_protector(ir: &str) -> String {
     out
 }
 
+/// A package may ask for retpolines (OpenSSH's configure does, where the
+/// compiler has them). The compiler then emits its thunks next to the
+/// program's code, in the kernel's text, where the kernel's own check of
+/// its code (objtool) refuses them; the kernel brings its own thunks and
+/// decides at boot whether to use them. The programs' indirect calls are
+/// compiled as plain ones: a speculation mitigation a ring-0 image gives
+/// up along with the boundary it guarded.
+pub fn no_retpolines(ir: &str) -> String {
+    const FEATURES: [&str; 3] = ["+retpoline-indirect-calls", "+retpoline-indirect-branches", "+retpoline-external-thunk"];
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        if (line.starts_with("attributes #") || line.starts_with("define ")) && line.contains("+retpoline-") {
+            let mut line = line.to_string();
+            for feature in FEATURES {
+                line = line.replace(&format!("{feature},"), "").replace(&format!(",{feature}"), "").replace(feature, "");
+            }
+            out.push_str(&line);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// The optimizer turns a loop that measures a wide string into a call to
 /// `wcslen`, by that plain name, which nothing in the image defines: each
 /// copy of the C library has its own under its prefix. It takes the width
@@ -1272,6 +1296,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let ir = no_dependent_libraries(&ir);
             let ir = resumes(&ir);
             let (ir, _) = section_bounds(&ir)?;
+            let ir = no_retpolines(&ir);
             let ir = no_wide_strlen(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)));
             let ir = libcalls(&ir, &defined_names(&ir))?;
             let ir = dso_handle(&ir);
@@ -1641,6 +1666,14 @@ mod tests {
         assert!(out.contains("@llvm.sqrt.f64"));
         let absent = "  %a = call double @llvm.log10.f64(double %x)\n";
         assert_eq!(libcalls(absent, &defined).unwrap(), absent);
+    }
+
+    #[test]
+    fn retpolines_are_not_asked_for() {
+        let ir = "attributes #0 = { \"target-features\"=\"+cx8,+retpoline-indirect-branches,+retpoline-indirect-calls,+sse2\" }\nattributes #1 = { \"target-features\"=\"+retpoline-indirect-calls\" }\n";
+        let out = no_retpolines(ir);
+        assert!(out.contains("attributes #0 = { \"target-features\"=\"+cx8,+sse2\" }\n"));
+        assert!(out.contains("attributes #1 = { \"target-features\"=\"\" }\n"));
     }
 
     #[test]
