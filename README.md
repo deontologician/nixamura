@@ -303,7 +303,7 @@ nix-build -A image          # the specialized image: result/bzImage
 $(nix-build -A run)/bin/nixamura-run   # boot it; then: curl http://127.0.0.1:8080/
 nix-build -A residual       # just the generated source, to read
 nix-build -A baseline-vm    # the same appliance as stock NixOS, for comparison
-nix-build -A checks         # tool unit tests plus six QEMU boot tests
+nix-build -A checks         # tool unit tests plus 18 QEMU boot tests
 ```
 
 The flake equivalents are `nix build path:.#image`, `nix flake check path:.`
@@ -624,8 +624,9 @@ does; first response 7.9 s after QEMU starts under emulation.
 
 All six pass on the current design, where each file is projected once.
 The small images keep 167 system calls, the appliance keeps 223. The full
-check set, `nix flake check` and the ELF-form corpus have not been rerun
-on this tree.
+check set (`nix-build -A checks`: 18 QEMU checks and the tools' unit
+tests) and `nix flake check path:.` pass on this tree. The ELF-form corpus
+(`smoke`) has not been rerun since the projection was redesigned.
 
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All pass the same protocol
