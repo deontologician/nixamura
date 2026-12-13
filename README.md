@@ -650,8 +650,12 @@ the 15 GB machine this was developed on, hence `separatePlugins` (below).
 
 Not reaching the projection, because nixpkgs does not build them in its
 musl and LLVM package set: vsftpd and mariadb fail to compile (a missing
-header each, in their own sources), and the knot module does not evaluate
-for a cross package set. None of these is patched here. The Go services of the
+header each, in their own sources), redis links `-lstdc++` where that set
+has libc++, and the knot module does not evaluate for a cross package set.
+None of these is patched here: the packages are taken as nixpkgs builds
+them, and that set is less exercised than the default one. PostgreSQL's
+musl build needs a patch from a host this development environment could
+not reach, so it is untried (`nix-build -A source-tests.postgresql`). The Go services of the
 corpus are refused, as every Go program is.
 
 ### Closures too large to link whole

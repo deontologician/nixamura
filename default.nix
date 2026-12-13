@@ -72,6 +72,31 @@ let
   deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
   redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
   postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
+  # The same two stock modules with every program of their closures in
+  # source form.
+  inSourceForm =
+    { lib, ... }:
+    {
+      nixamura.sourceForm = true;
+      nixamura.separatePlugins = true;
+      nixamura.ring0 = true;
+      nixamura.level = lib.mkForce 0;
+      nixamura.assume = [
+        "ring0"
+        "build-platform-paths"
+        "dlopen-order"
+      ];
+    };
+  redisSource =
+    (evalNixos [
+      ./tests/redis.nix
+      inSourceForm
+    ]).config.system.build.nixamura;
+  postgresqlSource =
+    (evalNixos [
+      ./tests/postgresql.nix
+      inSourceForm
+    ]).config.system.build.nixamura;
 
   # Stock modules for the smoke corpus. Each is evaluated twice: once to
   # learn which assumptions it needs, then with all of them acknowledged.
@@ -183,6 +208,21 @@ in
   deep-test = deepTest;
   redis-test = redisTest;
   postgresql-test = postgresqlTest;
+  # Not among the checks until they pass.
+  source-tests = {
+    redis = pkgs.runCommand "nixamura-redis-source-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.redis
+      ];
+    } "bash ${./tests/redis-test.sh} ${redisSource.image}/bzImage | tee $out";
+    postgresql = pkgs.runCommand "nixamura-postgresql-source-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.postgresql
+      ];
+    } "bash ${./tests/postgresql-test.sh} ${postgresqlSource.image}/bzImage | tee $out";
+  };
 
   checks = {
     # The image answers exactly as the stock NixOS baseline does.
