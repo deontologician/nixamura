@@ -641,16 +641,16 @@ probe as in ELF form.
 | unbound | 233 | `smoke-source-separate` |
 | tor | 237 | `smoke-source-separate` |
 | mosquitto | 232 | `smoke-source-separate` |
+| openssh | 241 | `smoke-source-separate` |
 
-The last three pull in all of systemd (about 875 copies of 435 files).
+The last four pull in all of systemd (about 875 copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
 the 15 GB machine this was developed on, hence `separatePlugins` (below).
 
-Not passing: openssh failed its link once (its build asks for retpolines;
-fixed since, not rerun to the end); mariadb has not finished building.
-vsftpd does not compile for musl with clang in nixpkgs itself, and the
-knot module does not evaluate for a cross package set; neither gets as far
-as the projection, and neither is patched here. The Go services of the
+Not reaching the projection, because nixpkgs does not build them in its
+musl and LLVM package set: vsftpd and mariadb fail to compile (a missing
+header each, in their own sources), and the knot module does not evaluate
+for a cross package set. None of these is patched here. The Go services of the
 corpus are refused, as every Go program is.
 
 ### Closures too large to link whole
