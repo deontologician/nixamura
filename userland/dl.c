@@ -13,9 +13,10 @@
  * This file is one of the image's shared files, like the C library: one
  * copy of the code, and the variables below once per process.
  *
- * The handle for the program itself (dlopen(NULL), RTLD_DEFAULT) finds what
- * opened objects export, not the program's own symbols: there is no table
- * of those. A handle finds the object's own names, not its libraries'.
+ * The handle for the program itself (dlopen(NULL), RTLD_DEFAULT) finds the
+ * names the program's own file exports, then what opened objects export.
+ * It does not find the names of the libraries the program was linked
+ * against. A handle finds the object's own names, not its libraries'.
  */
 #include <limits.h>
 #include <stdlib.h>
@@ -62,6 +63,7 @@ struct nxm_dl_name {
 };
 
 struct nxm_dl_table {
+	const struct nxm_dl *self;
 	const struct nxm_dl_lib *libs;
 	unsigned long lib_count;
 	const struct nxm_dl_name *names;
@@ -171,13 +173,13 @@ void *dlopen(const char *file, int mode)
 	return (void *)lib;
 }
 
-static void *nxm_dl_lookup(const struct nxm_dl_lib *lib, const char *name)
+static void *nxm_dl_lookup(const struct nxm_dl *dl, const char *name)
 {
 	unsigned long i;
 
-	for (i = 0; i < lib->dl->sym_count; i++)
-		if (!strcmp(lib->dl->syms[i].name, name))
-			return lib->dl->syms[i].addr;
+	for (i = 0; i < dl->sym_count; i++)
+		if (!strcmp(dl->syms[i].name, name))
+			return dl->syms[i].addr;
 	return 0;
 }
 
@@ -189,11 +191,13 @@ void *dlsym(void *restrict handle, const char *restrict name)
 
 	/* RTLD_DEFAULT is 0, RTLD_NEXT is -1. */
 	if (!handle || handle == (void *)-1 || handle == &nxm_dl_self) {
+		if (t)
+			addr = nxm_dl_lookup(t->self, name);
 		for (i = 0; t && i < t->lib_count && !addr; i++)
 			if (nxm_dl_opened(&t->libs[i]))
-				addr = nxm_dl_lookup(&t->libs[i], name);
+				addr = nxm_dl_lookup(t->libs[i].dl, name);
 	} else {
-		addr = nxm_dl_lookup(handle, name);
+		addr = nxm_dl_lookup(((const struct nxm_dl_lib *)handle)->dl, name);
 	}
 	if (!addr)
 		nxm_dl_error = "symbol not found";

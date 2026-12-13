@@ -150,9 +150,10 @@ case "$kind" in
       fi
     fi
     interp=$(llvm-readelf -l "$file" | grep -c INTERP || true)
-    if [ -n "$(dynamic "$file" SONAME)" ] || [ "$interp" -eq 0 ]; then
-      dl=(--dl-path "$name" --dl-exports "$work/dl-exports")
-    else
+    # dlsym reads a table of the file's exported names: of a shared
+    # object once it is opened, of a program through its own handle.
+    dl=(--dl-path "$name" --dl-exports "$work/dl-exports")
+    if [ -z "$(dynamic "$file" SONAME)" ] && [ "$interp" -ne 0 ]; then
       extra=main
       hash=$(sha256sum < "$file" | cut -c1-32)
       base=$(basename "$file" | tr -c 'A-Za-z0-9_\n' '_' | cut -c1-40)

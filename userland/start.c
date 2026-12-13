@@ -53,12 +53,14 @@ struct nxm_dl_name {
 	unsigned long lib;
 };
 struct nxm_dl_table {
+	const struct nxm_dl *self;
 	const struct nxm_dl_lib *libs;
 	unsigned long lib_count;
 	const struct nxm_dl_name *names;
 	unsigned long name_count;
 };
 void NXM_DL_SET(const struct nxm_dl_table *);
+extern const struct nxm_dl NXM_DL_SELF;
 
 #define U(unit) extern const struct nxm_unit unit;
 NXM_DL_UNITS
@@ -76,6 +78,7 @@ static const struct nxm_dl_lib nxm_dl_libs[] = { NXM_DL_LIBS { 0, 0, 0 } };
 static const struct nxm_dl_name nxm_dl_names[] = { NXM_DL_NAMES { 0, 0 } };
 #undef N
 static const struct nxm_dl_table nxm_dl_table = {
+	&NXM_DL_SELF,
 	nxm_dl_libs, NXM_COUNT(nxm_dl_libs) - 1,
 	nxm_dl_names, NXM_COUNT(nxm_dl_names) - 1,
 };

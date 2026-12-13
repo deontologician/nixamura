@@ -723,6 +723,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         writeln!(h, "#define NXM_UNITS{}", list(&program.start)).unwrap();
         if program.dl {
             writeln!(h, "#define NXM_DL_SET nxu{}_nxm_dl_set", v(binder.dl)).unwrap();
+            writeln!(h, "#define NXM_DL_SELF nxu{}_nxm_dl", v(program.exe)).unwrap();
             let mut flat = Vec::new();
             let mut libs = String::new();
             for plugin in &program.plugins {
