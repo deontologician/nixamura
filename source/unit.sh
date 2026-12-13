@@ -4,6 +4,7 @@
 #   unit.sh file <ELF file> <out directory>
 #   unit.sh archive <name> <archive> <out directory> <shared library> <support archive> <file of names>
 #   unit.sh module <name> <module> <out directory> <exported name>...
+#   unit.sh object <object> <out object>
 #
 # Environment: TARGET, SYSCALLS (the kernel's calls with their argument
 # counts, from nixamura syscall-table), and for a file SUPPORT (a directory
@@ -41,13 +42,47 @@
 # gets no cancellation points, and its blocking system calls are then
 # ordinary calls with a constant number. The shared library says which of
 # its names files may bind to and which can be replaced. A module is one
-# compiled for the image (userland/dl.c).
+# compiled for the image (userland/dl.c). An object is machine code that is
+# only given its place in the image (place below).
 set -euo pipefail
 export LC_ALL=C
+
+# Machine code goes where a module's does. Writable data to the ranges
+# that are copied per address space. Code to a section of its own that is
+# not flagged executable: the kernel's linker script puts it in the text,
+# and objtool, which checks the kernel's code after the link, does not try
+# to hold other people's code to the kernel's rules.
+place() {
+  local renames=() section type flags
+  while read -r section type flags; do
+    case "$section" in .nxm_*) continue ;; esac
+    case "$type:$flags" in
+      PROGBITS:*X*) renames+=(--rename-section "$section=.nxm_ntext,alloc,load,readonly,contents") ;;
+      # Thread-local sections keep their names: the kernel's linker script
+      # gathers them into the image's thread-local segment.
+      PROGBITS:*T* | NOBITS:*T*) ;;
+      PROGBITS:*W*) renames+=(--rename-section "$section=.nxm_pdata,alloc,load,data,contents") ;;
+      NOBITS:*W*) renames+=(--rename-section "$section=.nxm_pbss") ;;
+      INIT_ARRAY:* | FINI_ARRAY:* | PREINIT_ARRAY:*) echo "unit: $1: its native code has constructors ($section)" >&2; return 1 ;;
+    esac
+  done < <(llvm-readelf -S --wide "$1" | awk '
+    /^ *\[ *[0-9]+\] \./ {
+      sub(/^ *\[ *[0-9]+\] /, "")
+      flags = $7
+      if (flags ~ /^[0-9]+$/) flags = "-"
+      print $1, $2, flags
+    }')
+  if [ "${#renames[@]}" -gt 0 ]; then
+    llvm-objcopy "${renames[@]}" "$1" "$2"
+  else
+    cp "$1" "$2"
+  fi
+}
 
 kind=$1
 shift
 case "$kind" in
+  object) place "$1" "$2"; exit ;;
   file) file=$1 out=$2 name=$(realpath "$1") ;;
   archive) name=$1 archive=$2 out=$3 shared=$4 support=$5 roots=$6 ;;
   module) name=$1 module=$2 out=$3; shift 3 ;;
@@ -248,36 +283,9 @@ nixamura ir-program prepare --unit "${dl[@]}" --aliases "$out/aliases" --labels 
 grep -v '^ir-program: ' "$work/prepare.log" >&2 || true
 sort -u -o "$work/labels" "$work/labels"
 
-# Its machine code goes where the module's does. Writable data to the
-# ranges that are copied per address space. Code to a section of its own
-# that is not flagged executable: the kernel's linker script puts it in the
-# text, and objtool, which checks the kernel's code after the link, does
-# not try to hold hand-written assembly to the kernel's rules.
+# Its machine code goes where the module's does.
 if [ -n "$native" ]; then
-  renames=()
-  while read -r section type flags; do
-    case "$section" in .nxm_*) continue ;; esac
-    case "$type:$flags" in
-      PROGBITS:*X*) renames+=(--rename-section "$section=.nxm_ntext,alloc,load,readonly,contents") ;;
-      # Thread-local sections keep their names: the kernel's linker script
-      # gathers them into the image's thread-local segment.
-      PROGBITS:*T* | NOBITS:*T*) ;;
-      PROGBITS:*W*) renames+=(--rename-section "$section=.nxm_pdata,alloc,load,data,contents") ;;
-      NOBITS:*W*) renames+=(--rename-section "$section=.nxm_pbss") ;;
-      INIT_ARRAY:* | FINI_ARRAY:* | PREINIT_ARRAY:*) die "its native code has constructors ($section)" ;;
-    esac
-  done < <(llvm-readelf -S --wide "$native" | awk '
-    /^ *\[ *[0-9]+\] \./ {
-      sub(/^ *\[ *[0-9]+\] /, "")
-      flags = $7
-      if (flags ~ /^[0-9]+$/) flags = "-"
-      print $1, $2, flags
-    }')
-  if [ "${#renames[@]}" -gt 0 ]; then
-    llvm-objcopy "${renames[@]}" "$native" "$out/native.o"
-  else
-    cp "$native" "$out/native.o"
-  fi
+  place "$native" "$out/native.o"
 fi
 
 # The names, as the module and the machine code now have them.

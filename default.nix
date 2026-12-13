@@ -101,6 +101,16 @@ let
       nixamura.level = 0;
     }
   ];
+  # And with the files only dlopen reaches compiled apart from the kernel's
+  # link, for closures too large to link whole on a small machine.
+  smoke-source-separate = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.separatePlugins = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   smokeWith = extra: builtins.mapAttrs (
     name: spec:
     let
@@ -168,7 +178,7 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
-  inherit smoke smoke-source;
+  inherit smoke smoke-source smoke-source-separate;
   fixed-test = fixedTest;
   deep-test = deepTest;
   redis-test = redisTest;

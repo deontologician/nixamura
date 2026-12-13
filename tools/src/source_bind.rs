@@ -753,6 +753,18 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     write(format!("{out}/index.tsv"), &index)?;
     write(format!("{out}/starts.tsv"), &starts)?;
+    // The copies some program starts with. The others are reached only by
+    // dlopen, and the projection can compile those apart from the rest.
+    let mut started: BTreeSet<usize> = BTreeSet::new();
+    for (p, program) in programs.iter().enumerate() {
+        for unit in program.scope.order.iter().chain(&program.start) {
+            if let Some(c) = color[p].get(unit) {
+                started.insert(variant[c]);
+            }
+        }
+    }
+    let started: String = started.iter().map(|n| format!("{n}\n")).collect();
+    write(format!("{out}/started"), &started)?;
     eprintln!(
         "source-bind: {} programs at {} paths, {} files in {} variants, {} shared objects built in for dlopen",
         programs.len(),

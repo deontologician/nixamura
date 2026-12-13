@@ -67,6 +67,21 @@
       '';
     };
 
+    separatePlugins = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With sourceForm: compile the files that programs reach only through
+        dlopen on their own, to machine code, and give the kernel's link
+        only what some program starts with. Calls into the kernel from the
+        separately compiled files are function calls and not inlined
+        handlers. For closures whose programs and plugins together are
+        more than the build machine can link with the kernel at once; the
+        link of a closure that carries all of systemd needs more than
+        15 GB of memory without this.
+      '';
+    };
+
     allocator = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = if config.nixamura.sourceForm then "${pkgs.mimalloc}/lib/libmimalloc.so" else null;

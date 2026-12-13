@@ -90,6 +90,7 @@ rec {
           set -o pipefail
           ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
           export JOBS=$NIX_BUILD_CORES
+          ${lib.optionalString config.nixamura.separatePlugins "export SEPARATE=1"}
           bash ${../source/project.sh} ${closure}/store-paths $out
         '';
 

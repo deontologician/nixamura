@@ -196,7 +196,41 @@ visible=$({
 [ -z "$visible" ] || die "names shared with the rest of the image (file-level assembly?): $visible"
 
 mkdir -p "$out"
-# Which system calls the programs can make: read off the module's calls
+# The system calls and the call-site entries are read off everything, as
+# above. With SEPARATE set, what goes into the kernel's link as a module is
+# then only the copies some program starts with. A copy that is reached
+# only by dlopen is compiled here, on its own, and joins the machine code.
+# Its calls into the kernel are then calls, not inlined handlers. This is
+# for closures whose one module is more than the machine that builds the
+# image can link with the kernel (nixamura.separatePlugins).
+if [ -n "${SEPARATE:-}" ]; then
+  cold_one() {
+    opt -O2 "$1/module.bc" -o "$1/cold.bc"
+    llc -O2 -filetype=obj --code-model=kernel --relocation-model=static "$1/cold.bc" -o "$1/cold.raw.o"
+    bash "$UNIT" object "$1/cold.raw.o" "$1/cold.o"
+    : > "$1/cold.bc"; : > "$1/cold.raw.o"
+  }
+  export -f cold_one
+  ls -d "$work"/bind/v/* | sed 's|.*/||' | sort > "$work/all"
+  sort "$work/bind/started" | comm -13 - "$work/all" > "$work/cold"
+  sed "s|^|$work/bind/v/|" "$work/cold" | xargs -r -P "$jobs" -n 1 bash -c 'set -euo pipefail; cold_one "$0"' \
+    || die "some files reached only by dlopen could not be compiled"
+  {
+    sort "$work/bind/started" | comm -12 - "$work/all" | sed "s|^|$work/bind/v/|; s|\$|/module.bc|"
+    ls "$work"/bind/p/*/start.bc
+  } > "$work/modules.started"
+  llvm-link "@$work/modules.started" -o "$work/merged.bc" || die "the started modules do not link"
+  {
+    cat "$work/natives" 2> /dev/null || true
+    sed "s|^|$work/bind/v/|; s|\$|/cold.o|" "$work/cold"
+  } > "$work/objects"
+  ld.lld -r -d -o "$work/native.o" "@$work/objects"
+  llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$work/native.wants"
+  sort -u "$work/entries" "$work/native.wants" > "$work/keep"
+  opt -passes='internalize,globaldce' -internalize-public-api-file="$work/keep" "$work/merged.bc" -o "$work/module.started.bc"
+  : > "$work/merged.bc"
+  echo "project: $(wc -l < "$work/cold") of $(wc -l < "$work/all") copies compiled apart from the kernel's link" >&2
+fi
 # into the kernel and off the machine code's syscall instructions.
 {
   llvm-dis -o - "$work/module.bc" | nixamura source-syscalls ir
@@ -204,5 +238,9 @@ mkdir -p "$out"
 } | sort -u > "$out/syscalls"
 cp "$work/bind/index.tsv" "$out/index.tsv"
 cp "$work/sites" "$out/sites"
-cp "$work/module.bc" "$out/module.bc"
+if [ -n "${SEPARATE:-}" ]; then
+  cp "$work/module.started.bc" "$out/module.bc"
+else
+  cp "$work/module.bc" "$out/module.bc"
+fi
 cp "$work/native.o" "$out/native.o"
