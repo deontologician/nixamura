@@ -653,9 +653,10 @@ musl and LLVM package set: vsftpd and mariadb fail to compile (a missing
 header each, in their own sources), redis links `-lstdc++` where that set
 has libc++, and the knot module does not evaluate for a cross package set.
 None of these is patched here: the packages are taken as nixpkgs builds
-them, and that set is less exercised than the default one. PostgreSQL's
-musl build needs a patch from a host this development environment could
-not reach, so it is untried (`nix-build -A source-tests.postgresql`). The Go services of the
+them, and that set is less exercised than the default one. PostgreSQL
+stops in its configure step (the cross-built Perl has no shared libperl
+for PL/Perl; `nix-build -A source-tests.postgresql`). That is five of the
+fourteen C and C++ services tried; the other nine pass. The Go services of the
 corpus are refused, as every Go program is.
 
 ### Closures too large to link whole
