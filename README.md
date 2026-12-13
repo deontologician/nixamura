@@ -393,51 +393,94 @@ hand-written assembly for the most part (`.nxm_native`). It does this for
 executables and for shared libraries, and it never fails a build: an
 output without bitcode is found later, when an image needs it.
 
-**The projection** (`source/project.sh`, run per program by the image
-build). It does what the dynamic loader would do at start-up, once, at
-build time. The program's `NEEDED` libraries are found through each
-file's `RUNPATH`, in the loader's order. One link then puts together the
-program's module, its libraries' modules, the allocator, and the C library
-and compiler-rt as archives, under the rules of a static link: the first
-definition of a name wins, and an archive member is taken only when
-something needs it. That last rule matters beyond size, because musl is
-written for it (a program that never cancels a thread gets no cancellation
-points). The result is one module with one visible symbol, the entry
-point, plus one native object. `nixamura ir-program` then rewrites
-the module for its new surroundings:
+**The projection** (`source/project.sh`, run once per image). It does
+what the dynamic loader would do every time a program starts, once, at
+build time, in three steps.
 
-- every name the program defines gets a prefix of its own, because in the
-  one object the kernel's link produces, a kernel call to `memset` would
-  otherwise bind to the program's;
-- musl's inline `syscall` instructions become calls to `nxm_sys()`;
-- writable data is sent to sections that are private to each address
-  space (below);
-- constructors and destructors become arrays the start code runs in each
-  process;
-- position-independent code becomes fixed-address code, stack protectors
-  are removed, and weak references to names nothing defines become null.
+1. *Each file by itself* (`source/unit.sh`). Every executable and every
+   shared library of the closure is projected once, however many programs
+   use it. `nixamura ir-program prepare` rewrites its module for its new
+   surroundings:
+   - musl's inline `syscall` instructions become calls to `nxm_sys()`;
+   - writable data is sent to sections that are private to each address
+     space (below);
+   - constructors and destructors become arrays, with a descriptor that
+     says whether they have run in this process;
+   - position-independent code becomes fixed-address code, stack
+     protectors are removed.
 
-**`dlopen`.** `nixamura source-dlopen` reads the program's bitcode and
-follows every argument that can reach `dlopen`'s name parameter, through
-wrapper functions and across libraries. Where every such argument is a
-string constant, only the named objects are built in; a bare name such as
-`libkmod.so.2` is searched for on the run paths of the program and its
-libraries, and resolved through a name table at run time. `busctl` gets one
-built-in object this way. Where any name is computed, or the address of
-`dlopen` or of a wrapper is taken, the set is not knowable, and the
-projection falls back to the loader's own test on every shared object in
-the closure: one whose undefined symbols the program, its libraries, the
-object's own libraries and the C library can supply could be loaded, and is
-built in. Its libraries join the program's. Its own names stay private, as
-with `RTLD_LOCAL`, down to the assembly routines it shares with nothing
-else (OpenSSL's legacy provider has its own copy of libcrypto's). `dlopen`
-(`userland/dl.c`) then looks a path up in a table made at build time, runs
-that object's constructors the first time, and `dlsym` reads its export
-table. This is how Python reaches its C extension modules: 89 shared
-objects are built into the interpreter. It is also why a closure that holds
-bash and Python gives bash a copy of every library that could be loaded as
-a bash builtin. Two limits: `dlopen` of a library the program already links
-returns null, and a named object that carries no bitcode is not available.
+   What the loader would read from the file is written down: the names it
+   exports, the names it needs, the libraries it names and where it looks
+   for them, and which of its own exported names it reaches through the
+   loader, so that another file's definition can take their place. Each
+   file also gets its own copy of the compiler-rt helpers it uses, as its
+   own link gave it.
+2. *The loader's work* (`nixamura source-bind`). For each program: its
+   `NEEDED` libraries through each file's `RUNPATH`, in the loader's order,
+   then the allocator, then the C library; the shared objects it could
+   `dlopen` (below); and for every name a file needs, the first file in
+   that order that exports it. A needed name nothing exports stops the
+   build, unless the reference is weak, and then it is null. Where a file
+   ahead in the order exports a name that a later file both defines and
+   reaches through the loader, the later file's definition gives way: this
+   is how mimalloc's `malloc` replaces the C library's, and how bash's own
+   replaces both.
+3. *One module.* A file is in the image once for all the programs that
+   bind its names the same way. Where programs differ (bash brings its own
+   `malloc`, so every library bash can reach binds `malloc` differently
+   there), the file has one copy per way. Each copy gets names of its own
+   with the bindings written in (`nixamura ir-program bind`): a kernel call
+   to `memset` would otherwise bind to a program's. Each program gets a
+   small start module (`userland/start.c`) that runs the constructors of
+   its files in the loader's order and calls its `main`. All of it is
+   linked into one module in which only the programs' entry points are
+   visible, and what no program can reach is dropped.
+
+The C library is one of those files, with one difference: it is the
+members of `libc.a` that the image's files refer to, with what those need
+in turn, as a static link of all of them at once would take. musl is
+written for that. In an image where nothing cancels a thread there are no
+cancellation points, and a blocking call is then an ordinary system call
+with a constant number, which is what lets the build see which calls the
+image makes.
+
+A closure with a full systemd shows why files are shared: 232 programs
+and 436 files project in about eight minutes on four cores. Built one
+module per program, as this was at first, the same closure was heading for
+some fifteen hours.
+
+**`dlopen`.** `nixamura source-dlopen` reads the bitcode of a program and
+its libraries and follows every argument that can reach `dlopen`'s name
+parameter, through wrapper functions and across libraries. Where every
+such argument is a string constant, only the named objects are built in; a
+bare name such as `libkmod.so.2` is searched for on the run paths of the
+program and its libraries, and resolved through a name table at run time.
+Where any name is computed, or the address of `dlopen` or of a wrapper is
+taken, the set is not knowable, and the binder applies the loader's own
+test to every shared object in the closure: one whose undefined names the
+program's files, the object's own libraries and the C library can supply
+could be loaded, and is built in, with the libraries only it names. Its
+names bind as the loader would bind them on opening it: after the
+program's files, among itself and those libraries, and visible to nobody
+else, as with `RTLD_LOCAL`. An object that could be loaded and carries no
+bitcode stops the build. `dlopen` (`userland/dl.c`) then looks a path up
+in a table the start module hands it, runs the constructors of the object
+and its libraries the first time, and `dlsym` reads the object's export
+table. This is how Python reaches its C extension modules. It is also why
+a closure that holds bash and Python gives bash a way to every library
+that could be loaded as a bash builtin.
+
+One thing a loader decides at run time is decided here at build time. A
+library that several of those objects bring along is bound when the first
+of them is opened, so its bindings can depend on the order of `dlopen`
+calls. The binder binds it as for the first object in the order it
+considers them, names each such library in the build log, and the
+configuration has to acknowledge this as `dlopen-order`. In the systemd
+closure it applies to one library, the small `libudev`, whose functions
+the large systemd library also carries.
+
+Two limits: `dlopen` of a library the program already links returns null,
+and a handle finds the object's own names, not its libraries'.
 
 **The closure.** A package that records the compiler it was built with
 (Python's `sysconfig` does) drags that compiler into the closure, and
@@ -448,31 +491,31 @@ as `build-platform-paths`. `config.system.build.nixamura.closure` has the
 list (`foreign`), each path with the file that decided it. Nothing else is
 left out: a musl program without bitcode still stops the build.
 
-**System calls.** The call numbers a projected program can issue are read
-off its module after the rewrite (`nixamura source-syscalls`): the
-constant first argument of each `nxm_sys()` call, with musl's few
-forwarding functions inlined first so their callers' constants are
-visible, and the `syscall` instructions left in its assembly. A number
-that is computed at run time makes the whole image keep every call. The
-union over the closure's programs prunes the kernel's table exactly as
-level 0 does for ordinary binaries.
+**System calls.** The call numbers the projected programs can issue are
+read off the one module after everything unreachable is gone (`nixamura
+source-syscalls`): the constant first argument of each `nxm_sys()` call,
+with musl's few forwarding functions inlined first so their callers'
+constants are visible, and the `syscall` instructions left in assembly. A
+number that is computed at run time makes the image keep every call. The
+set prunes the kernel's table exactly as level 0 does for ordinary
+binaries.
 
 A shared library that can also be executed (libcap's prints its version)
 counts as a library and stays a file; running it is not something an image
 supports.
 
-Before the modules of a program are merged, each file's module is reduced
-to the names in that file's dynamic symbol table. Anything else was bound
-inside the file when it was linked and the loader would never let another
-file's definition stand in; without this, two libraries with a private
-helper of the same name (gnutls and OpenSSL both carry
-`aesni_ecb_encrypt`) silently shared the first one found. Names a file's
-module and its machine code share without exporting get a prefix of the
-file's own on both sides.
+Each file's module is reduced to the names in that file's dynamic symbol
+table before anything else is done with it. Anything else was bound inside
+the file when it was linked, and the loader would never let another file's
+definition stand in; gnutls and OpenSSL both carry a private
+`aesni_ecb_encrypt`, for instance. Template instantiations in C++ libraries
+come in groups of which a linker keeps one copy among all modules; here
+every copy of a file is bound for good, so each group gets its file's
+prefix too.
 
 A name the module refers to but defines only as a label in a function's
 inline assembly (libpsx's signal restorer) is found in the assembly text
-and given the program's prefix there too.
+and given the file's prefix there too.
 
 `__start_X` and `__stop_X`, which a linker defines around a section for
 code that gathers records from every object (systemd's error maps), have
@@ -579,11 +622,12 @@ with nginx, CPython, bash and every other program of its closure linked
 into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 8.0 s after QEMU starts under emulation.
 
-All of these, and `checks.procs` (three runs of one linked-in program,
-each with its own data across fork and restart), passed on the tree that
-introduced call-site entries. The set's linker was changed after that
-(`--undefined-version`), which rebuilds every package; they have not been
-booted again since.
+Since the projection moved to one copy of each file (see above), `source`,
+`procs`, `source-shell`, `source-tls` and `source-python` have passed
+again; `appliance-source` has not been rerun to the end yet, and the two
+figures above (218 system calls, 8.0 s) were measured before that change.
+The full check set, `nix flake check` and the ELF-form corpus have not
+been rerun on this tree either.
 
 What it does not do yet:
 
@@ -605,6 +649,9 @@ What it does not do yet:
   and level 2's recipes by kind of descriptor have no counterpart yet.
 - `dlopen` of the main program finds only the built-in objects' exports,
   and an object is never unloaded.
+- A library without bitcode that a program names is left out when nothing
+  binds to it (libunwind under a C program); its constructors, if it had
+  any, do not run.
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
 - One CPU.
@@ -800,7 +847,8 @@ nix/facts.nix        configuration extractor
 nix/default.nix      facts -> analysis -> plan -> residual -> image
 source/default.nix   the source-form package set: stock nixpkgs, bitcode kept in every output
 source/ld.sh         its linker wrapper: links as asked, then once more to bitcode
-source/project.sh    one stock-built program -> one module and one native object for the kernel link
+source/unit.sh       one stock-built file (program or shared library) -> its module and its names
+source/project.sh    a closure's files -> one module and one native object for the kernel link
 source/runtime.sh    the archive of helper routines the code generator calls by name
 default.nix          plain-Nix entry point for the example and tests
 flake.nix            optional wrapper around default.nix
@@ -820,7 +868,7 @@ kernel/nixamura/     in-kernel code compiled into every image
   recipes.c          level-2 recipes
   report.c           hit and miss counters
   direct.c, builtin.c   system calls as function calls; starting a linked-in program
-userland/start.c     where a linked-in program starts
+userland/start.c     where a linked-in program starts: compiled per program with what the binder found
 userland/dl.c        dlopen and dlsym answered from the table made at build time
 kernel/patches/      five kernel patches: PID 1 hook, LTO keep list,
                      dispatch of specialized entries, ring 0, linked-in programs

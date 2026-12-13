@@ -143,7 +143,7 @@ signal delivery and restarts behave as they do for any other call.
  }
  
  SECTIONS
-@@ -147,6 +150,15 @@
+@@ -147,6 +150,24 @@
  		ALIGN_ENTRY_TEXT_END
  
  		TEXT_TEXT
@@ -155,6 +155,15 @@ signal delivery and restarts behave as they do for any other call.
 +		 * not hold other people's assembly to the kernel's rules.
 +		 */
 +		*(.nxm_ntext)
++		/*
++		 * That assembly reaches some names through an address table
++		 * in ways the linker cannot turn into a direct reference.
++		 * The image is linked at a fixed address, so the table is
++		 * constant; it sits with the code that reads it. The check
++		 * below, that the kernel's own code needs no table, only
++		 * holds without such programs.
++		 */
++		*(.got)
 +#endif
  		SCHED_TEXT
  		LOCK_TEXT

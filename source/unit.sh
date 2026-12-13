@@ -90,7 +90,18 @@ case "$kind" in
       printf '%s\n' "$found" >> "$out/needed"
     done < <(dynamic "$file" NEEDED)
     llvm-nm -D --defined-only "$file" 2> /dev/null | names > "$work/dynsym"
+    text=$(llvm-readelf -S --wide "$file" | awk '$2 == ".text" { print $6 }' | sed 's/^0*//')
     if ! llvm-objcopy --dump-section ".nxm_bitcode=$work/unit.bc" "$file" /dev/null 2> /dev/null || [ ! -s "$work/unit.bc" ]; then
+      :
+    fi
+    if [ ! -s "$work/unit.bc" ] && [ -z "$text" ]; then
+      # A shared object without code of its own: all it does is name other
+      # libraries (libpython3.so stands for the versioned one). Its link
+      # had no module to keep; an empty one is the whole of it.
+      printf 'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\ntarget triple = "%s"\n' "$TARGET" \
+        | llvm-as -o "$work/unit.bc"
+    fi
+    if [ ! -s "$work/unit.bc" ]; then
       # Nothing can be taken from it. Whether that matters is decided
       # where something binds to it.
       cp "$work/dynsym" "$out/exports"
@@ -200,7 +211,7 @@ esac
 # another file's definition stand in. So the module is reduced to what the
 # file exports, to the two sides of its symbol versions, which are named in
 # assembly, and to what its machine code refers to.
-llvm-nm --defined-only --extern-only "$work/unit.bc" | names > "$work/defines"
+llvm-nm --defined-only --extern-only "$work/unit.bc" 2> /dev/null | names > "$work/defines"
 llvm-dis -o "$work/unit.ll" "$work/unit.bc"
 sed -n 's/^module asm "\(\\09\|[[:space:]]\)*\.symver[[:space:]]*\([^,[:space:]]*\)[[:space:]]*,[[:space:]]*\([^@[:space:]]*\)@.*/\2\n\3/p' \
   "$work/unit.ll" | sort -u > "$work/versioned"

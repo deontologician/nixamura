@@ -31,14 +31,10 @@ fn ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'$' | b'.' | b'_')
 }
 
-/// Rewrite `@name`, `@"name"`, `$name` and `$"name"` for every name in
-/// `rename`. Quoted strings and comments are copied through untouched.
-pub fn prefix(ir: &[u8], rename: &HashSet<Vec<u8>>, with: &[u8]) -> Result<Vec<u8>, String> {
-    rename_by(ir, &|_, name| rename.contains(name).then(|| [with, name].concat()))
-}
-
-/// The same with the new name of each name given by `to` (None: unchanged),
-/// which is told whether it is a symbol (`@`) or a comdat (`$`).
+/// Rewrite `@name`, `@"name"`, `$name` and `$"name"` to the new name `to`
+/// gives for each (None: unchanged). Quoted strings and comments are copied
+/// through untouched. `to` is told whether the name is a symbol (`@`) or a
+/// comdat (`$`).
 pub fn rename_by(ir: &[u8], to: &dyn Fn(u8, &[u8]) -> Option<Vec<u8>>) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(ir.len() + ir.len() / 8);
     let mut i = 0;
@@ -917,19 +913,6 @@ pub fn symbol_versions(ir: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// `nixamura ir-versions < in.ll > out.ll`: resolve symbol versions and
-/// change nothing else. The projection runs it before it drops what the
-/// program cannot reach, because until then nothing in the module refers to
-/// the function behind a default version.
-pub fn versions_main(args: &[String]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("usage: nixamura ir-versions < in.ll > out.ll".into());
-    }
-    let mut ir = String::new();
-    std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
-    std::io::stdout().write_all(symbol_versions(&ir)?.as_bytes()).map_err(|e| e.to_string())
-}
-
 /// A weak reference to a name that nothing in the program defines is null,
 /// as it is in a static link. The module still asks for the name, though,
 /// and in the kernel's link that either finds an unrelated symbol or, since
@@ -1230,8 +1213,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let usage = "usage: nixamura ir-program prepare [--unit] [--dl-path <path> --dl-exports <file>] [--aliases <file>] [--labels <file>] [--kinds <file>] | bind --map <file> --prefix <prefix> [--labels <file>] [--undefine <file>], < in.ll > out.ll";
     let (mode, rest) = args.split_first().ok_or(usage)?;
     if mode != "prepare" && mode != "bind" {
-        // The one-module-per-program form, until the projection stops using it.
-        return main_whole_program(args);
+        return Err(usage.into());
     }
     let mut opt: HashMap<&str, &str> = HashMap::new();
     let mut flags: HashSet<&str> = HashSet::new();
@@ -1341,55 +1323,6 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         _ => return Err(usage.into()),
     };
-    std::io::stdout().write_all(&out).map_err(|e| e.to_string())
-}
-
-fn main_whole_program(args: &[String]) -> Result<(), String> {
-    let (with, names, labels_out) = match args {
-        [with, names] => (with, names, None),
-        [with, names, labels] => (with, names, Some(labels)),
-        _ => {
-            return Err(
-                "usage: nixamura ir-program <prefix> <file of names to rename> [<file to list assembly labels in>] < in.ll > out.ll"
-                    .into(),
-            )
-        }
-    };
-    if with.is_empty() || !with.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return Err(format!("'{with}' is not a usable prefix"));
-    }
-    let mut rename: HashSet<Vec<u8>> = std::fs::read_to_string(names)
-        .map_err(|e| format!("{names}: {e}"))?
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| l.as_bytes().to_vec())
-        .collect();
-    for name in ["nxm_ctors", "nxm_ctors_count", "nxm_dtors", "nxm_dtors_count"] {
-        rename.insert(name.as_bytes().to_vec());
-    }
-    let mut ir = String::new();
-    std::io::stdin().read_to_string(&mut ir).map_err(|e| e.to_string())?;
-    let ir = constructors(&ir)?.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
-    // The module comes from packages compiled as nixpkgs compiles anything,
-    // for an ordinary process; the rest makes it fit the kernel's link.
-    let (ir, count) = syscalls(&ir);
-    eprintln!("ir-program: {count} inline system calls became calls");
-    let ir = forwarders(&ir);
-    let ir = no_dependent_libraries(&ir);
-    let ir = resumes(&ir);
-    let (ir, bounds) = section_bounds(&ir)?;
-    rename.extend(bounds.into_iter().map(String::into_bytes));
-    let ir = weak_undefined(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)), &rename);
-    let ir = libcalls(&ir, &rename)?;
-    let (ir, labels) = asm_labels(&ir, with);
-    if let Some(list) = labels_out {
-        let listed: String = labels.iter().map(|l| format!("{with}{l}\n")).collect();
-        std::fs::write(list, listed).map_err(|e| format!("{list}: {e}"))?;
-    } else if !labels.is_empty() {
-        return Err(format!("assembly in the module defines {}, and no file was given to list them in", labels.join(" ")));
-    }
-    rename.extend(labels.into_iter().map(String::into_bytes));
-    let out = prefix(ir.as_bytes(), &rename, with.as_bytes())?;
     std::io::stdout().write_all(&out).map_err(|e| e.to_string())
 }
 
@@ -1705,7 +1638,8 @@ define internal ptr @memset(ptr %d) comdat {
 "#;
         let names: HashSet<Vec<u8>> =
             [&b"memset"[..], b".str", b"odd name"].iter().map(|n| n.to_vec()).collect();
-        let out = String::from_utf8(prefix(ir, &names, b"p1_").unwrap()).unwrap();
+        let to = |_: u8, name: &[u8]| names.contains(name).then(|| [&b"p1_"[..], name].concat());
+        let out = String::from_utf8(rename_by(ir, &to).unwrap()).unwrap();
         assert!(out.contains("; a comment with @memset and a \" quote\n"));
         assert!(out.contains("$p1_memset = comdat any"));
         assert!(out.contains("@p1_.str = private constant [9 x i8] c\"@memset\\22\\00\""));
@@ -1774,25 +1708,3 @@ fn resumes(ir: &str) -> String {
     out
 }
 
-/// `nixamura ir-rename <prefix> <file of names> < in.ll > out.ll`: give the
-/// listed names a prefix and change nothing else. The projection uses it for
-/// the names a shared object built in for dlopen shares with its own
-/// machine-code object, which no other part of the program may see.
-pub fn rename_main(args: &[String]) -> Result<(), String> {
-    let [with, names] = args else {
-        return Err("usage: nixamura ir-rename <prefix> <file of names to rename> < in.ll > out.ll".into());
-    };
-    if with.is_empty() || !with.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return Err(format!("'{with}' is not a usable prefix"));
-    }
-    let rename: HashSet<Vec<u8>> = std::fs::read_to_string(names)
-        .map_err(|e| format!("{names}: {e}"))?
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| l.as_bytes().to_vec())
-        .collect();
-    let mut ir = Vec::new();
-    std::io::stdin().read_to_end(&mut ir).map_err(|e| e.to_string())?;
-    let out = prefix(&ir, &rename, with.as_bytes())?;
-    std::io::stdout().write_all(&out).map_err(|e| e.to_string())
-}
