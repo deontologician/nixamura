@@ -271,7 +271,7 @@ footer { border-top: 1px solid var(--rule); padding: 1.5rem 0 3rem; font: 400 0.
     <ul class="costs">
       <li><b>Isolation is given up on purpose.</b> Services linked into the kernel run with kernel privileges. A bug in one can corrupt the kernel or another service. The configuration has to say it accepts this before the build will proceed.</li>
       <li><b>Builds are slow.</b> Every package is compiled from source with a different toolchain, and each image is one very large link. Short build times are not a goal of this project.</li>
-      <li><b>It is a research prototype.</b> It runs under QEMU on one CPU. Fifteen stock service modules from nixpkgs boot in the fully linked form so far, among them OpenSSH, Tor, HAProxy, dnsmasq and, written in Go, Caddy and CoreDNS; a larger set runs in an earlier form that specializes the kernel around unmodified binaries.</li>
+      <li><b>It is a research prototype.</b> It runs under QEMU on one CPU. Sixteen stock service modules from nixpkgs boot in the fully linked form so far, among them OpenSSH, Tor, HAProxy, dnsmasq and, written in Go, Caddy and CoreDNS; a larger set runs in an earlier form that specializes the kernel around unmodified binaries.</li>
       <li><b>Some programs get less.</b> Go code is linked into the kernel as the machine code its compiler produced, so nothing is inlined into it, and a statically linked binary can only ride along as an ordinary executable. A few packages do not compile with the toolchain this needs, and several systemd features are accepted only as stated assumptions that the image does not enforce.</li>
     </ul>
   </div>
