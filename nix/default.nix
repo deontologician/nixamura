@@ -639,6 +639,13 @@ rec {
         echo "nixamura: sections of the closure's programs that the image has no place for:" $stray >&2
         exit 1
       fi
+      # And nothing of the programs may lie after the kernel's own data: a
+      # common symbol the projection left without a section would.
+      late=$(awk 'NR == FNR { if ($3 == "__bss_stop") stop = $1; next } $1 >= stop && $3 ~ /^nxu[0-9]+_/ { print $3 }' System.map System.map | head -5)
+      if [ -n "$late" ]; then
+        echo "nixamura: data of the closure's programs lies after the kernel's:" $late >&2
+        exit 1
+      fi
       cp arch/x86/boot/bzImage $out/bzImage
       cp vmlinux System.map $out/
       cp .config $out/kernel.config

@@ -293,6 +293,23 @@ sort -u -o "$work/labels" "$work/labels"
 
 # Its machine code goes where the module's does.
 if [ -n "$native" ]; then
+  # Common symbols (assembly's `.comm`; OpenSSL's OPENSSL_ia32cap_P is one)
+  # have no section until a link gives them one, and ld.lld gives them none
+  # in a relocatable link. Left as they are, the kernel's link would put
+  # them after its own data, outside the range each process has its own
+  # copy of. Each gets a definition in .bss here, of its size and
+  # alignment, which the common symbol gives way to.
+  llvm-readelf -s --wide "$native" | awk '$7 == "COM" { print $8, $2, $3 }' > "$work/commons"
+  if [ -s "$work/commons" ]; then
+    while read -r symbol align size; do
+      printf '\t.bss\n\t.balign %d\n\t.globl %s\n\t.type %s,@object\n%s:\n\t.zero %d\n\t.size %s, %d\n' \
+        "$((16#$align))" "$symbol" "$symbol" "$symbol" "$size" "$symbol" "$size"
+    done < "$work/commons" > "$work/commons.s"
+    clang --target="$TARGET" -c -o "$work/commons.o" "$work/commons.s"
+    ld.lld -r -o "$work/native.common.o" "$native" "$work/commons.o"
+    native=$work/native.common.o
+    ! llvm-readelf -s --wide "$native" | awk '$7 == "COM"' | grep -q . || die "its machine code still has common symbols"
+  fi
   place "$native" "$out/native.o"
 fi
 
