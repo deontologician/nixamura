@@ -643,6 +643,10 @@ probe as in ELF form.
 | tor | 237 | `smoke-source-separate` |
 | mosquitto | 232 | `smoke-source-separate` |
 | openssh | 241 | `smoke-source-separate` |
+| coredns | 15 | `smoke-source` |
+| nats | 15 | `smoke-source-carried` |
+| caddy | 15 | `smoke-source-carried` |
+| etcd | 14, and 3 carried as executables | `smoke-source-carried` |
 
 The last four pull in all of systemd (about 875 copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
@@ -656,8 +660,38 @@ None of these is patched here: the packages are taken as nixpkgs builds
 them, and that set is less exercised than the default one. PostgreSQL
 stops in its configure step (the cross-built Perl has no shared libperl
 for PL/Perl; `nix-build -A source-tests.postgresql`). That is five of the
-fourteen C and C++ services tried; the other nine pass. The Go services of the
-corpus are refused, as every Go program is.
+fourteen C and C++ services tried; the other nine pass.
+
+### Programs from other compilers
+
+The projection takes a program by the bitcode of its link, and a Go
+program has none for its Go code. What it does have depends on how its
+package links it:
+
+- Through the package set's linker (a Go program that uses cgo: coredns,
+  nats, caddy). The linker wrapper stores the Go code as the machine-code
+  part of the program, beside the bitcode of its C parts, and the
+  projection links both into the kernel. The Go runtime then runs as part
+  of the kernel image: its code is not recompiled, its system calls stay
+  system-call instructions, and nothing is inlined into it. Two things
+  had to hold for any compiler's output, not Go's in particular: symbol
+  names the kernel's symbol table cannot hold are renamed (`nixamura
+  elf-names`; coredns has 114,671 of them), and read-only sections under
+  names the kernel's linker script does not know are placed in the image.
+  The image build now fails if any allocated section is left past the
+  image's end, where the link puts a section nobody named.
+- By its own linker, statically (etcd's three programs). Such a file
+  never met the package set's linker, and the projection has nothing to
+  take. It stops the build unless `nixamura.machineCodePrograms = true`,
+  which keeps it as an ordinary executable in the image: the kernel loads
+  it as it loads any ELF file, in ring 0, next to the linked-in programs.
+  The image's system calls are then those of the projected programs plus
+  what the ELF analysis finds in the closure's files. The assumption
+  `machine-code-programs` states this, and the projection's `carried`
+  file lists the programs.
+
+Every image with a Go program keeps all system calls: the Go runtime
+makes them through one routine that takes the number as an argument.
 
 ### Closures too large to link whole
 
@@ -673,10 +707,12 @@ every C extension module out of the link.
 
 What it does not do yet:
 
-- C++ programs link (libc++ and libunwind carry bitcode), and nothing
-  has thrown an exception in one yet: unwinding finds its tables through
-  `dl_iterate_phdr`, which describes a program that is not laid out the
-  way an executable is.
+- C++ programs link (libc++ and libunwind carry bitcode), and an
+  exception cannot be thrown through linked-in code: the unwind tables
+  (`.eh_frame`) are not part of the loaded image, and unwinding would
+  look for them through `dl_iterate_phdr`, which describes a program that
+  is not laid out the way an executable is. The landing-pad tables are in
+  the image.
 - Constructors in a native object and `ifunc`s stop the build. Default
   symbol versions are resolved (libxcrypt has them); a name that is both
   defined and the default version of something else stops it.
