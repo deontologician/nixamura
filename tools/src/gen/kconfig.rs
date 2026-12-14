@@ -105,6 +105,13 @@ pub fn kernel_config(
     let platform = platform.as_str();
     need("64BIT", "y", platform);
     need("EXPERT", "y", "allow turning off features the closure does not use");
+    let cpus = facts.get("cpus").map(py::to_int).transpose()?.unwrap_or(1);
+    if cpus > 1 {
+        let why = format!("nixamura.cpus = {cpus}");
+        need("SMP", "y", &why);
+        need("NR_CPUS", &cpus.to_string(), &why);
+        need("X86_MPPARSE", "y", &format!("{platform}: the firmware's table of processors"));
+    }
     need("LTO_CLANG_FULL", "y", "one link-time-optimized image");
     // allnoconfig turns every CPU vulnerability mitigation off; a specialized
     // image must not be weaker than a distribution kernel, so turn the

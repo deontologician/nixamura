@@ -312,6 +312,25 @@ object ids, which Nix 2.34 cannot read through its git fetcher.
 
 Building the image takes about five minutes from scratch on four cores.
 
+## More than one CPU
+
+`nixamura.cpus` (default 1) is how many CPUs the image is built for. With
+1 the kernel has no multiprocessor support at all, as in every image
+measured in this document. A larger number turns it on for at most that
+many.
+
+These images have no ACPI, so the kernel learns of the processors from the
+firmware's legacy table, which lists one per socket: QEMU has to be started
+with `-smp N,sockets=N`. With its default layout (one socket, N cores) the
+kernel brings up one CPU.
+
+`checks.smp` boots the example appliance on two CPUs as ordinary binaries,
+and `checks.smp-source` with every program linked into the kernel and
+running in ring 0. Each requires the kernel to report both CPUs up and 40
+responses identical to the baseline. Both pass. Under emulation QEMU runs
+the two CPUs on two host threads, so this does exercise real concurrency,
+but one appliance answering sequential requests is a light load.
+
 ## Ring 0
 
 `nixamura.ring0 = true` runs the services in ring 0, on the kernel's own
@@ -363,8 +382,7 @@ that needs the program and the kernel compiled as one program; the next
 section is the first slice of it.
 
 Not handled: a service that loads the GS segment register or calls through
-the legacy vsyscall page (the assumption says so), and more than one CPU has
-not been tried.
+the legacy vsyscall page (the assumption says so).
 
 ## Programs in source form
 
@@ -635,7 +653,8 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-`checks.source-cxx` passes on this tree. The other 18 QEMU checks and the
+`checks.source-cxx`, `checks.smp` and `checks.smp-source` pass on this
+tree. The other 18 QEMU checks and the
 tools' unit tests (`nix-build -A checks`) last passed together on the
 commit before exceptions were added, which changed the kernel patch and
 the start code every linked-in program gets; they have not been run again
@@ -774,7 +793,9 @@ What it does not do yet:
   protectors are compiled out.
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
-- One CPU.
+- More than one CPU has had one test in each form (below) and nothing
+  that looks for races: no stress run, no test of signals or of `fork`
+  under load across CPUs.
 
 ## Results
 
@@ -1040,6 +1061,7 @@ tests/               QEMU boot tests and their closures
   have been a direct call.
 - `checks.source-shell`, `checks.source-tls`, `checks.source-cxx`, `checks.source-python`,
   `checks.appliance-source`: see "Programs in source form".
+- `checks.smp`, `checks.smp-source`: see "More than one CPU".
 - `checks.procs`: a linked-in program that forks and exits under
   `Restart=always`. Requires each process to have its own copy of the
   program's data.

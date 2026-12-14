@@ -45,6 +45,18 @@ let
         nixamura.assume = [ "ring0" ];
       }
     ]).config.system.build.nixamura;
+  # The appliance on two CPUs: as ordinary binaries in ring 3, and with all
+  # of its programs linked into the kernel.
+  smp =
+    (evalNixos [
+      ./appliance/configuration.nix
+      { nixamura.cpus = 2; }
+    ]).config.system.build.nixamura;
+  smpSource =
+    (evalNixos [
+      ./tests/appliance-source.nix
+      { nixamura.cpus = 2; }
+    ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   forkingTest = (evalNixos [ ./tests/forking.nix ]).config.system.build.nixamura;
   fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
@@ -202,6 +214,8 @@ in
 {
   inherit appliance;
   ring0-image = ring0.image;
+  smp-image = smp.image;
+  smp-source-image = smpSource.image;
   bench-image = benchTest.image;
   bench-ring0-image = benchRing0.image;
   bench-source-image = benchSource.image;
@@ -261,6 +275,13 @@ in
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
+    # The appliance on two CPUs, in both forms.
+    smp = pkgs.runCommand "nixamura-smp-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
+      SMP=2 REQUESTS=40 APPEND="loglevel=7" bash ${./tests/boot-test.sh} ${smp.image}/bzImage ${./tests/expected-response.txt} | tee $out
+    '';
+    smp-source = pkgs.runCommand "nixamura-smp-source-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
+      SMP=2 REQUESTS=40 APPEND="loglevel=7" bash ${./tests/boot-test.sh} ${smpSource.image}/bzImage ${./tests/expected-response.txt} | tee $out
+    '';
     # A C++ program in that form throws and catches exceptions.
     source-cxx = qemuTest "source-cxx" ./tests/source-cxx-test.sh "${sourceCxx.image}";
     # Stock CPython with its extension modules, which it loads with dlopen.

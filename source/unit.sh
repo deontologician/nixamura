@@ -64,7 +64,8 @@ place() {
       PROGBITS:*W*) renames+=(--rename-section "$section=.nxm_pdata,alloc,load,data,contents") ;;
       NOBITS:*W*) renames+=(--rename-section "$section=.nxm_pbss") ;;
       # Read-only data under a name the kernel's linker script does not
-      # place (a Go program's function and type tables).
+      # place (a Go program's function and type tables, systemd's error
+      # maps in a copy compiled apart from the kernel's link).
       PROGBITS:*A*)
         case "$section" in
           .rodata | .rodata.* | .eh_frame | .note.* | .gcc_except_table*) ;;
@@ -73,7 +74,7 @@ place() {
       INIT_ARRAY:* | FINI_ARRAY:* | PREINIT_ARRAY:*) echo "unit: $1: its native code has constructors ($section)" >&2; return 1 ;;
     esac
   done < <(llvm-readelf -S --wide "$1" | awk '
-    /^ *\[ *[0-9]+\] \./ {
+    /^ *\[ *[1-9][0-9]*\] / {
       sub(/^ *\[ *[0-9]+\] /, "")
       flags = $7
       if (flags ~ /^[0-9]+$/) flags = "-"

@@ -26,7 +26,7 @@ work=$(mktemp -d)
 console=$work/console.log
 
 "$qemu" \
-  -machine pc,accel=kvm:tcg -cpu max -m 1024 \
+  -machine pc,accel=kvm:tcg -cpu max -m 1024 ${SMP:+-smp "$SMP,sockets=$SMP"} \
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
   -kernel "$image" \
@@ -69,6 +69,10 @@ if [ -n "${REPORTS:-}" ]; then
     [ "$(date +%s)" -lt "$deadline" ] || fail "no report on the console"
     sleep 1
   done
+fi
+if [ -n "${SMP:-}" ]; then
+  grep -q "smp: Brought up 1 node, $SMP CPUs" "$console" || fail "the kernel did not bring up $SMP CPUs"
+  ! grep -qE 'BUG|Oops|panic|traps:|rcu.*stall' "$console" || fail "the kernel reported a fault"
 fi
 if grep -q 'nixamura: unlisted system call' "$console"; then
   fail "a program made a system call the build removed"

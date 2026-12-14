@@ -186,6 +186,16 @@
       };
     };
 
+    cpus = lib.mkOption {
+      type = lib.types.ints.between 1 64;
+      default = 1;
+      description = ''
+        How many CPUs the image is built for. With 1 the kernel has no
+        multiprocessor support at all; a larger number is the most it will
+        bring up.
+      '';
+    };
+
     platform = lib.mkOption {
       type = lib.types.enum [ "qemu-x86_64" ];
       default = "qemu-x86_64";

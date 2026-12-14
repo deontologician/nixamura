@@ -1048,7 +1048,7 @@ else
   {
     schema = "nixamura.closure/v2";
     system = pkgs.stdenv.hostPlatform.system;
-    inherit (cfg) platform ring0;
+    inherit (cfg) platform ring0 cpus;
     hostName = config.networking.hostName;
     kernelParams = config.boot.kernelParams;
     network = {
