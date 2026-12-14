@@ -331,6 +331,17 @@ responses identical to the baseline. Both pass. Under emulation QEMU runs
 the two CPUs on two host threads, so this does exercise real concurrency,
 but one appliance answering sequential requests is a light load.
 
+`checks.smp-stress` and `checks.smp-stress-source` run one program
+(`tests/stress.c`) on four CPUs, as a ring-3 program and linked into the
+kernel in ring 0. Eight threads share counters, a lock and the allocator;
+mappings are made, protected and removed while the other threads run in
+the same address space; pipes carry data between threads; 64 children are
+forked while threads spin; 400 signals go from one thread to another. Each
+phase has one right answer, and the check also fails on a kernel fault or
+if the program stayed on one CPU. Both pass. Each has been run once, for a
+couple of seconds of work, so this finds gross faults and would miss a
+rare race.
+
 ## Ring 0
 
 `nixamura.ring0 = true` runs the services in ring 0, on the kernel's own
@@ -806,9 +817,10 @@ What it does not do yet:
   protectors are compiled out.
 - Nothing replaces the hardware boundary with compiled-in checks. A
   linked-in program is trusted exactly as ring 0 is.
-- More than one CPU has had one test in each form (below) and nothing
-  that looks for races: no stress run, no test of signals or of `fork`
-  under load across CPUs.
+- More than one CPU has had the appliance and one short stress program in
+  each form (see "More than one CPU"). Nothing has run for long, no stock
+  multi-threaded service has been run under load on several CPUs, and no
+  race detector has been used.
 
 ## Results
 
@@ -1074,7 +1086,8 @@ tests/               QEMU boot tests and their closures
   have been a direct call.
 - `checks.source-shell`, `checks.source-tls`, `checks.source-cxx`, `checks.source-python`,
   `checks.appliance-source`: see "Programs in source form".
-- `checks.smp`, `checks.smp-source`: see "More than one CPU".
+- `checks.smp`, `checks.smp-source`, `checks.smp-stress`,
+  `checks.smp-stress-source`: see "More than one CPU".
 - `checks.procs`: a linked-in program that forks and exits under
   `Restart=always`. Requires each process to have its own copy of the
   program's data.
