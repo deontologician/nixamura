@@ -83,6 +83,18 @@ let
   sourcePython = (evalNixos [ ./tests/source-python.nix ]).config.system.build.nixamura;
   applianceSource = (evalNixos [ ./tests/appliance-source.nix ]).config.system.build.nixamura;
   sourceAlloc = (evalNixos [ ./tests/source-alloc.nix ]).config.system.build.nixamura;
+  # The two benchmarks with store checks compiled in, to see what the
+  # checks cost.
+  benchSourceEnforced =
+    (evalNixos [
+      ./tests/bench-source.nix
+      { nixamura.enforce = [ "stores" ]; }
+    ]).config.system.build.nixamura;
+  sourceAllocEnforced =
+    (evalNixos [
+      ./tests/source-alloc.nix
+      { nixamura.enforce = [ "stores" ]; }
+    ]).config.system.build.nixamura;
   sourceAllocLibc =
     (evalNixos [
       ./tests/source-alloc.nix
@@ -238,6 +250,8 @@ in
   appliance-source-image = applianceSource.image;
   source-python-projected = sourcePython.projected;
   source-alloc-image = sourceAlloc.image;
+  bench-source-enforced-image = benchSourceEnforced.image;
+  source-alloc-enforced-image = sourceAllocEnforced.image;
   source-alloc-libc-image = sourceAllocLibc.image;
   inherit (nixamura)
     facts
