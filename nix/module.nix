@@ -223,11 +223,26 @@
       ];
   };
 
+  # NixOS takes `nixpkgs.pkgs` through `appendOverlays`, which for an empty
+  # list returns nixpkgs' inner package set, without the splicing that the
+  # set `import nixpkgs` returns has. In a cross set that makes a module's
+  # `nativeBuildInputs = [ pkgs.makeWrapper ]` fail to evaluate (the knot
+  # module's wrappers do this). Keep the spliced set through that call.
   config.nixpkgs.pkgs = lib.mkIf config.nixamura.sourceForm (
-    import ../source {
-      nixpkgs = modulesPath + "/../..";
-      inherit (config.nixpkgs) config;
-    }
+    let
+      keep =
+        p:
+        p
+        // {
+          appendOverlays = overlays: if overlays == [ ] then keep p else keep (p.appendOverlays overlays);
+        };
+    in
+    keep (
+      import ../source {
+        nixpkgs = modulesPath + "/../..";
+        inherit (config.nixpkgs) config;
+      }
+    )
   );
 
   # Like system.build.vm or system.build.toplevel: another way to realise
