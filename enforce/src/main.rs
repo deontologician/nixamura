@@ -317,11 +317,16 @@ fn check_for(line: &str, counts: &mut Counts) -> Result<Option<String>, String> 
     }
     let pointer = pointer_operand(args[0]).ok_or_else(|| bad("pointer"))?;
     let length = args[2].trim();
-    let length = length
-        .strip_prefix("i64 ")
-        .map(|l| l.rsplit(' ').next().unwrap_or(l))
-        .filter(|l| !l.contains(['(', ')']))
-        .ok_or_else(|| bad("length"))?;
+    // "i64 [noundef] <operand>"; the operand may be a constant expression.
+    let mut length = length.strip_prefix("i64 ").ok_or_else(|| bad("length"))?.trim();
+    while let Some(rest) = length.strip_prefix("noundef ") {
+        length = rest.trim();
+    }
+    if !length.starts_with(|c: char| c == '%' || c == '-' || c.is_ascii_digit())
+        && !["sub ", "add ", "mul ", "ptrtoint ", "shl "].iter().any(|p| length.starts_with(p))
+    {
+        return Err(bad("length"));
+    }
     counts.copies += 1;
     Ok(Some(format!("  call void @{CHECK}(ptr {pointer}, i64 {length}){dbg}")))
 }
@@ -488,6 +493,10 @@ mod tests {
         assert_eq!(
             check("  %r = call ptr @nxu12_memset(ptr noundef %d, i32 noundef 0, i64 noundef %n) #4").unwrap(),
             "  call void @nxm_enforce_store(ptr %d, i64 %n)"
+        );
+        assert_eq!(
+            check("  call void @llvm.memset.p0.i64(ptr @data, i8 0, i64 sub (i64 0, i64 ptrtoint (ptr @data to i64)), i1 false)").unwrap(),
+            "  call void @nxm_enforce_store(ptr @data, i64 sub (i64 0, i64 ptrtoint (ptr @data to i64)))"
         );
         assert!(check("  %r = call ptr @nxu12_memchr(ptr %d, i32 0, i64 %n)").is_none());
         assert!(check("  %r = call i32 @f(ptr %d)").is_none());
