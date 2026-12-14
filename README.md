@@ -647,6 +647,20 @@ The saving per system call is the entry and exit path, about 100
 instructions; the work inside `read` and `write` is unchanged. The ring-3
 and ring-0 columns are the same benchmark as an ordinary glibc binary.
 
+Where the 65 instructions of the linked-in `getppid` go, read from the
+image's disassembly: the handler itself, with nothing left of its
+`pt_regs` frame, is 24 on its common path (the parent's pid looked up in
+the caller's pid namespace). The other 40 or so are around it: the test
+for entry work, the arguments, the switch to the kernel stack and the
+mark, the call, the switch back, the tests for exit work and for a
+restart, and the C library's wrapper. So a handler inlined into its call
+site, which the stack switch in assembly prevents, would save a call and a
+return for a call like this one. What costs is the bracket around the
+handler, and that is there for the reasons given above; a call without it
+would need a kernel that can sleep and take interrupts on a program's
+stack, which this one cannot (that stack can be unmapped or write-protected
+by another thread, or by a fork, while kernel code is on it).
+
 **Tested** (each boots an image in QEMU): `checks.source` (the benchmark),
 `checks.source-shell` (a script in which stock bash and coreutils fork,
 exec and pipe into each other, with GMP's assembly and mimalloc in the
