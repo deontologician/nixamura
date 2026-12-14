@@ -1294,7 +1294,6 @@ pub fn main(args: &[String]) -> Result<(), String> {
             eprintln!("ir-program: {count} inline system calls became calls");
             let ir = forwarders(&ir);
             let ir = no_dependent_libraries(&ir);
-            let ir = resumes(&ir);
             let (ir, _) = section_bounds(&ir)?;
             let ir = no_retpolines(&ir);
             let ir = no_wide_strlen(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)));
@@ -1569,18 +1568,6 @@ mod tests {
     }
 
     #[test]
-    fn resumes_become_calls() {
-        let ir = "define void @f() {\n  resume { ptr, i32 } %5, !dbg !7\n  resume { ptr, i32 } poison\n}\n";
-        let out = resumes(ir);
-        assert!(out.contains("  %nxm.resume.0 = extractvalue { ptr, i32 } %5, 0\n  call void @_Unwind_Resume(ptr %nxm.resume.0), !dbg !7\n  unreachable\n"));
-        assert!(out.contains("  %nxm.resume.1 = extractvalue { ptr, i32 } poison, 0\n"));
-        assert!(out.ends_with("declare void @_Unwind_Resume(ptr)\n"));
-        let defined = "define void @_Unwind_Resume(ptr %0) {\n  resume { ptr, i32 } %1\n}\n";
-        assert!(!resumes(defined).contains("declare"));
-        assert_eq!(resumes("define void @g() {\n  ret void\n}\n"), "define void @g() {\n  ret void\n}\n");
-    }
-
-    #[test]
     fn library_requests_are_dropped() {
         let ir = "@a = global i32 0\n!llvm.dependent-libraries = !{!0, !1}\n!0 = !{!\"dl\"}\n";
         assert_eq!(no_dependent_libraries(ir), "@a = global i32 0\n!0 = !{!\"dl\"}\n");
@@ -1738,34 +1725,5 @@ fn no_dependent_libraries(ir: &str) -> String {
         .filter(|l| !l.starts_with("!llvm.dependent-libraries = "))
         .flat_map(|l| [l, "\n"])
         .collect()
-}
-
-/// A `resume` instruction (C++ code passing an exception on after its
-/// cleanup) is lowered by the code generator to a call of `_Unwind_Resume`
-/// by that plain name, which in the kernel's link names nothing: the
-/// program's own unwinder has the program's prefix by then. The lowering is
-/// done here instead, as an ordinary call that is renamed with the rest.
-fn resumes(ir: &str) -> String {
-    let mut out = String::with_capacity(ir.len());
-    let mut count = 0usize;
-    for line in ir.split_inclusive('\n') {
-        let Some(rest) = line.strip_prefix("  resume { ptr, i32 } ") else {
-            out.push_str(line);
-            continue;
-        };
-        let rest = rest.trim_end();
-        let (value, metadata) = match rest.find(", !") {
-            Some(at) => (&rest[..at], &rest[at..]),
-            None => (rest, ""),
-        };
-        out.push_str(&format!(
-            "  %nxm.resume.{count} = extractvalue {{ ptr, i32 }} {value}, 0\n  call void @_Unwind_Resume(ptr %nxm.resume.{count}){metadata}\n  unreachable\n"
-        ));
-        count += 1;
-    }
-    if count > 0 && !ir.lines().any(|l| (l.starts_with("define ") || l.starts_with("declare ")) && l.contains("@_Unwind_Resume(")) {
-        out.push_str("\ndeclare void @_Unwind_Resume(ptr)\n");
-    }
-    out
 }
 

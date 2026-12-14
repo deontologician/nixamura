@@ -61,6 +61,7 @@ let
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
+  sourceCxx = (evalNixos [ ./tests/source-cxx.nix ]).config.system.build.nixamura;
   sourcePython = (evalNixos [ ./tests/source-python.nix ]).config.system.build.nixamura;
   applianceSource = (evalNixos [ ./tests/appliance-source.nix ]).config.system.build.nixamura;
   sourceAlloc = (evalNixos [ ./tests/source-alloc.nix ]).config.system.build.nixamura;
@@ -209,6 +210,7 @@ in
   procs-image = procsTest.image;
   source-shell-image = sourceShell.image;
   source-tls-image = sourceTls.image;
+  source-cxx-image = sourceCxx.image;
   source-python-image = sourcePython.image;
   appliance-source-image = applianceSource.image;
   source-python-projected = sourcePython.projected;
@@ -259,6 +261,8 @@ in
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
+    # A C++ program in that form throws and catches exceptions.
+    source-cxx = qemuTest "source-cxx" ./tests/source-cxx-test.sh "${sourceCxx.image}";
     # Stock CPython with its extension modules, which it loads with dlopen.
     source-python = qemuTest "source-python" ./tests/source-python-test.sh "${sourcePython.image}";
     # The example appliance with all of its programs projected: it answers

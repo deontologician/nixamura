@@ -583,6 +583,16 @@ from the thread pointer. The handler passes each program a program header
 describing that segment, and the program's own musl copies it for each
 thread exactly as in a static executable.
 
+**C++ exceptions.** The programs' unwind tables are loaded with the image
+(the kernel's own code has none), and a program linked against an unwinder
+hands it their start before its constructors run; the loader an unwinder
+would normally ask describes no such file. Code that passes an exception
+on after its cleanup calls `_Unwind_Resume`, a call the compiler writes
+only when it generates code, after every other name was bound to one
+program's copy of a library. So the image has one function of that name
+(`userland/start.c`), which jumps to the running program's own unwinder
+through a pointer in the data each process has its own copy of.
+
 **The allocator.** `nixamura.allocator` names a shared library from the
 same package set whose `malloc` family replaces the C library's in every
 program; it is merged like any other library, ahead of the C library. The
@@ -612,7 +622,9 @@ and ring-0 columns are the same benchmark as an ordinary glibc binary.
 `checks.source-shell` (a script in which stock bash and coreutils fork,
 exec and pipe into each other, with GMP's assembly and mimalloc in the
 link), `checks.source-tls` (thread-local variables across four threads
-and a fork), `checks.source-python` (stock CPython 3.13 running a script
+and a fork), `checks.source-cxx` (a C++ program that throws through four
+frames with destructors, rethrows, and catches what libc++ itself throws),
+`checks.source-python` (stock CPython 3.13 running a script
 that imports `math`, `struct`, `zlib`, `hashlib`, `json`, `sqlite3`,
 `threading` and `socket`: every C extension module is a `dlopen` answered
 from the build-time table, with OpenSSL, SQLite and the C++ runtime in the
@@ -622,11 +634,13 @@ with nginx, CPython, bash and every other program of its closure linked
 into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
-All six pass on the current design, where each file is projected once.
-The small images keep 167 system calls, the appliance keeps 223. The full
-check set (`nix-build -A checks`: 18 QEMU checks and the tools' unit
-tests) and `nix flake check path:.` pass on this tree, and so do all 21
-modules of the ELF-form corpus (`smoke`).
+The small images keep 167 system calls, the appliance keeps 223.
+`checks.source-cxx` passes on this tree. The other 18 QEMU checks and the
+tools' unit tests (`nix-build -A checks`) last passed together on the
+commit before exceptions were added, which changed the kernel patch and
+the start code every linked-in program gets; they have not been run again
+since, and neither have the 21 modules of the ELF-form corpus (`smoke`),
+which last passed before Go programs were taken into source form.
 
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All pass the same protocol
@@ -730,12 +744,13 @@ every C extension module out of the link.
 
 What it does not do yet:
 
-- C++ programs link (libc++ and libunwind carry bitcode), and an
-  exception cannot be thrown through linked-in code: the unwind tables
-  (`.eh_frame`) are not part of the loaded image, and unwinding would
-  look for them through `dl_iterate_phdr`, which describes a program that
-  is not laid out the way an executable is. The landing-pad tables are in
-  the image.
+- C++ exceptions work in a linked-in program (`checks.source-cxx`), with
+  two limits. The unwinder searches the image's unwind tables one entry
+  after another, for every frame it passes, and each process reads all of
+  them in when it starts: fine for the test, slow for an image with
+  hundreds of thousands of functions. And a C program that opens a C++
+  shared object with `dlopen` has no unwinder of its own to hand the
+  tables to, so an exception in that object ends the program.
 - Constructors in a native object and `ifunc`s stop the build. Default
   symbol versions are resolved (libxcrypt has them); a name that is both
   defined and the default version of something else stops it.
@@ -1023,7 +1038,7 @@ tests/               QEMU boot tests and their closures
   and linked into the kernel. Requires its entry point in the kernel's
   symbol table, a clean run, and a `getppid` cheap enough that it can only
   have been a direct call.
-- `checks.source-shell`, `checks.source-tls`, `checks.source-python`,
+- `checks.source-shell`, `checks.source-tls`, `checks.source-cxx`, `checks.source-python`,
   `checks.appliance-source`: see "Programs in source form".
 - `checks.procs`: a linked-in program that forks and exits under
   `Restart=always`. Requires each process to have its own copy of the

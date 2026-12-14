@@ -32,6 +32,28 @@ int NXM_MAIN(int, char **, char **);
 int NXM_LIBC_START_MAIN(int (*)(int, char **, char **), int, char **,
 			void (*)(void), void (*)(void), void (*)(void));
 int NXM_ATEXIT(void (*)(void));
+#ifdef NXM_UNWIND_ADD
+/* The unwind tables of every program in the image (vmlinux.lds.S). */
+extern const char __nxm_eh_frame[];
+void NXM_UNWIND_ADD(unsigned long);
+
+/*
+ * Code that passes an exception on after its cleanup calls _Unwind_Resume.
+ * The compiler writes that call when it generates code, long after every
+ * other name was bound, so the image has one function of that name for all
+ * its programs. It jumps to the unwinder of the program that is running,
+ * through a pointer in the data each process has its own copy of; a jump,
+ * because the unwinder resumes in whoever called it.
+ */
+void NXM_UNWIND_RESUME(void *);
+#pragma clang section bss = ".nxm_pbss" data = ".nxm_pdata"
+__attribute__((weak, used)) void (*nxm_unwind_resume)(void *);
+#pragma clang section bss = "" data = ""
+__attribute__((weak, naked, used)) void _Unwind_Resume(void *exception)
+{
+	__asm__("jmpq *nxm_unwind_resume(%rip)");
+}
+#endif
 
 #define U(unit) extern const struct nxm_unit unit;
 NXM_UNITS
@@ -123,6 +145,11 @@ static int nxm_main(int argc, char **argv, char **envp)
 
 #ifdef NXM_DL_SET
 	NXM_DL_SET(&nxm_dl_table);
+#endif
+#ifdef NXM_UNWIND_ADD
+	/* Before any constructor: one of them may throw and catch. */
+	NXM_UNWIND_ADD((unsigned long)__nxm_eh_frame);
+	nxm_unwind_resume = NXM_UNWIND_RESUME;
 #endif
 	NXM_ATEXIT(nxm_run_dtors);
 	/* Each file after the ones it names, as the loader starts them. */

@@ -593,12 +593,10 @@ rec {
         exit 1
       fi
       # A section the linker script does not name is placed past the end
-      # of the image, where nothing of it is loaded. The unwind tables
-      # (.eh_frame) are left there: nothing in the image reads them, which
-      # is why a C++ exception cannot be thrown through linked-in code.
+      # of the image, where nothing of it is loaded.
       end=$(awk '$3 == "_end" { print $1 }' System.map)
       stray=$(llvm-readelf -S --wide vmlinux | awk -v end="$end" '
-        /^ *\[ *[0-9]+\]/ { sub(/^ *\[ *[0-9]+\] /, ""); if ($7 ~ /A/ && $3 >= end && $5 != "000000" && $1 != ".eh_frame") n[c++] = $1 }
+        /^ *\[ *[0-9]+\]/ { sub(/^ *\[ *[0-9]+\] /, ""); if ($7 ~ /A/ && $3 >= end && $5 != "000000") n[c++] = $1 }
         END { for (i = 0; i < c && i < 5; i++) print n[i] }')
       if [ -n "$stray" ]; then
         echo "nixamura: sections of the closure's programs that the image has no place for:" $stray >&2

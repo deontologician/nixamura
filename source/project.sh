@@ -156,7 +156,11 @@ variant_one() {
   fi
 }
 start_one() {
-  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -include "$1/program.h" -c "$START" -o "$1/start.raw.bc"
+  # -fexceptions: nothing here is marked as unable to unwind. The image's
+  # _Unwind_Resume is defined in this code, and a call of a function so
+  # marked gets no entry in its caller's exception table, where the C++
+  # runtime then ends the program for want of one.
+  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -fexceptions -include "$1/program.h" -c "$START" -o "$1/start.raw.bc"
   llvm-dis -o - "$1/start.raw.bc" | nixamura ir-program prepare 2> /dev/null | llvm-as -o "$1/start.bc"
 }
 export -f variant_one start_one
@@ -175,7 +179,9 @@ fi
 # back. Then what no program can reach goes.
 cut -f2 "$work/bind/index.tsv" | sort -u > "$work/entries"
 llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$work/native.wants"
-sort -u "$work/entries" "$work/native.wants" > "$work/keep"
+# So does the one _Unwind_Resume of the image (start.c), which generated
+# code calls and no module names.
+{ cat "$work/entries" "$work/native.wants"; printf '%s\n' _Unwind_Resume nxm_unwind_resume; } | sort -u > "$work/keep"
 opt -passes='internalize,globaldce' -internalize-public-api-file="$work/keep" "$work/merged.bc" -o "$work/module.bc"
 : > "$work/merged.bc"
 
@@ -189,20 +195,22 @@ grep -E '^nxm_s[0-9]+_' "$work/undefined.module" > "$work/sites" || true
 {
   llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print $NF }'
   llvm-nm --defined-only --extern-only "$work/native.o" | awk '{ print $NF }'
+  # The image's own: the way into the kernel, and the unwind tables.
   echo nxm_sys
+  echo __nxm_eh_frame
   cat "$work/sites"
   # Labels in the modules' inline assembly, which no symbol table shows.
   cat "$work"/bind/v/*/labels
 } | sort -u > "$work/provided"
 missing=$(comm -23 "$work/undefined" "$work/provided" | tr '\n' ' ')
 [ -z "$missing" ] || die "nothing defines: $missing"
-# Apart from the entry points, a visible name is one of some file's copy,
-# and carries its prefix. Any other would be shared by accident with the
-# kernel.
+# Apart from the entry points and the image's one _Unwind_Resume, a visible
+# name is one of some file's copy, and carries its prefix. Any other would
+# be shared by accident with the kernel.
 visible=$({
   llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print $NF }'
   llvm-nm --defined-only --extern-only "$work/native.o" | awk '{ print $NF }'
-} | sort -u | comm -23 - "$work/entries" | grep -v '^nxu[0-9]*_' | tr '\n' ' ' || true)
+} | sort -u | comm -23 - "$work/entries" | grep -v -e '^nxu[0-9]*_' -e '^_Unwind_Resume$' -e '^nxm_unwind_resume$' | tr '\n' ' ' || true)
 [ -z "$visible" ] || die "names shared with the rest of the image (file-level assembly?): $visible"
 
 mkdir -p "$out"
@@ -238,7 +246,9 @@ if [ -n "${SEPARATE:-}" ]; then
   } > "$work/objects"
   ld.lld -r -d -o "$work/native.o" "@$work/objects"
   llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$work/native.wants"
-  sort -u "$work/entries" "$work/native.wants" > "$work/keep"
+  # So does the one _Unwind_Resume of the image (start.c), which generated
+# code calls and no module names.
+{ cat "$work/entries" "$work/native.wants"; printf '%s\n' _Unwind_Resume nxm_unwind_resume; } | sort -u > "$work/keep"
   opt -passes='internalize,globaldce' -internalize-public-api-file="$work/keep" "$work/merged.bc" -o "$work/module.started.bc"
   : > "$work/merged.bc"
   echo "project: $(wc -l < "$work/cold") of $(wc -l < "$work/all") copies compiled apart from the kernel's link" >&2

@@ -719,6 +719,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
         writeln!(h, "#define NXM_MAIN nxu{}_main", v(program.exe)).unwrap();
         writeln!(h, "#define NXM_LIBC_START_MAIN {}", global("__libc_start_main")?).unwrap();
         writeln!(h, "#define NXM_ATEXIT {}", global("atexit")?).unwrap();
+        // A program linked against an unwinder has it read the image's
+        // unwind tables: the loader it would ask describes no such file.
+        // So does `_Unwind_Resume`, which compiled code calls by that one
+        // name whichever copy of the unwinder its program has.
+        if let (Ok(add), Ok(resume)) = (global("__unw_add_dynamic_eh_frame_section"), global("_Unwind_Resume")) {
+            writeln!(h, "#define NXM_UNWIND_ADD {add}").unwrap();
+            writeln!(h, "#define NXM_UNWIND_RESUME {resume}").unwrap();
+        }
         let list = |units: &[usize]| units.iter().map(|u| format!(" U(nxu{}_nxm_unit)", v(*u))).collect::<String>();
         writeln!(h, "#define NXM_UNITS{}", list(&program.start)).unwrap();
         if program.dl {
