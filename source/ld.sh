@@ -20,11 +20,34 @@
 # one the projection takes as machine code only.
 set -u
 
+# Whether a library of that name is somewhere this link looks.
+have() {
+  local previous= arg dir
+  for arg in "${all[@]}"; do
+    dir=
+    case "$previous" in -L | --library-path) dir=$arg ;; esac
+    case "$arg" in -L?*) dir=${arg#-L} ;; --library-path=*) dir=${arg#--library-path=} ;; esac
+    previous=$arg
+    [ -n "$dir" ] || continue
+    [ -e "$dir/lib$1.so" ] || [ -e "$dir/lib$1.a" ] || continue
+    return 0
+  done
+  return 1
+}
+
+all=("$@")
 args=()
 for arg in "$@"; do
   case "$arg" in
     # The first link is the ordinary one.
     --fat-lto-objects | -plugin-opt=* | --plugin-opt=* | --lto-*) ;;
+    # Build systems written for GCC name its runtime libraries. This set
+    # has LLVM's: the C++ library is libc++, and what GCC keeps in
+    # libatomic the compiler emits inline or takes from compiler-rt. A
+    # name the link cannot find is taken as that; a link that needs
+    # something those do not have still fails, on the symbol.
+    -lstdc++) if have stdc++; then args+=("$arg"); else args+=(-lc++); fi ;;
+    -latomic) if have atomic; then args+=("$arg"); fi ;;
     *) args+=("$arg") ;;
   esac
 done
