@@ -13,7 +13,8 @@
 //! the program with an invalid instruction.
 //!
 //! What is checked: `store`, `atomicrmw`, `cmpxchg`, the memory intrinsics
-//! (`llvm.memcpy`, `llvm.memmove`, `llvm.memset`), and calls to the C
+//! (`llvm.memcpy`, `llvm.memmove`, `llvm.memset`), masked vector stores
+//! (over the vector's whole extent), and calls to the C
 //! library's `memcpy`, `memmove` and `memset`, which are assembly there.
 //! An intrinsic that writes memory and is not one of these stops the build.
 //!
@@ -107,6 +108,34 @@ fn pointer_operand(arg: &str) -> Option<&str> {
                 )
             {
                 return Some(operand_only(tail));
+            }
+        }
+        match c {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        at_start = c == b' ';
+    }
+    None
+}
+
+/// The operand of an integer argument, after any attributes: the first
+/// top-level word that is a name, a number or a constant expression.
+fn integer_operand(arg: &str) -> Option<&str> {
+    let bytes = arg.as_bytes();
+    let mut depth = 0i32;
+    let mut at_start = true;
+    for (i, &c) in bytes.iter().enumerate() {
+        if depth == 0 && at_start {
+            let tail = &arg[i..];
+            let word = tail.split([' ', '(']).next().unwrap_or("");
+            if c == b'%'
+                || c == b'-'
+                || c.is_ascii_digit()
+                || matches!(word, "sub" | "add" | "mul" | "shl" | "ptrtoint")
+            {
+                return Some(tail.trim());
             }
         }
         match c {
@@ -243,7 +272,7 @@ fn libc_writer(name: &str) -> bool {
 }
 
 fn unhandled_writer(name: &str) -> bool {
-    (name.starts_with("llvm.masked.") && (name.contains("store") || name.contains("scatter")))
+    (name.starts_with("llvm.masked.") && name.contains("scatter"))
         || (name.starts_with("llvm.vp.") && (name.contains("store") || name.contains("scatter")))
         || name.starts_with("llvm.memset.pattern")
         || name.starts_with("llvm.experimental.memset")
@@ -304,6 +333,15 @@ fn check_for(line: &str, counts: &mut Counts) -> Result<Option<String>, String> 
     let Some((name, args)) = callee(body) else {
         return Ok(None);
     };
+    // A masked store writes some lanes of a vector at the pointer. All of
+    // the vector's extent is checked, lanes the mask leaves out included.
+    if name.starts_with("llvm.masked.store.") || name.starts_with("llvm.masked.compressstore.") {
+        let args = split_top(args);
+        let ty = first_token(args[0]);
+        let pointer = args.get(1).and_then(|p| pointer_operand(p)).ok_or_else(|| bad("pointer"))?;
+        counts.stores += 1;
+        return Ok(Some(format!("  call void @{CHECK}(ptr {pointer}, {}){dbg}", size_of(ty))));
+    }
     if unhandled_writer(name) {
         return Err(format!("no check is known for a call of {name}: {text}"));
     }
@@ -318,15 +356,8 @@ fn check_for(line: &str, counts: &mut Counts) -> Result<Option<String>, String> 
     let pointer = pointer_operand(args[0]).ok_or_else(|| bad("pointer"))?;
     let length = args[2].trim();
     // "i64 [noundef] <operand>"; the operand may be a constant expression.
-    let mut length = length.strip_prefix("i64 ").ok_or_else(|| bad("length"))?.trim();
-    while let Some(rest) = length.strip_prefix("noundef ") {
-        length = rest.trim();
-    }
-    if !length.starts_with(|c: char| c == '%' || c == '-' || c.is_ascii_digit())
-        && !["sub ", "add ", "mul ", "ptrtoint ", "shl "].iter().any(|p| length.starts_with(p))
-    {
-        return Err(bad("length"));
-    }
+    // Attributes (`noundef`, `range(i64 1, 0)`) may stand before it.
+    let length = length.strip_prefix("i64 ").and_then(integer_operand).ok_or_else(|| bad("length"))?;
     counts.copies += 1;
     Ok(Some(format!("  call void @{CHECK}(ptr {pointer}, i64 {length}){dbg}")))
 }
@@ -498,6 +529,10 @@ mod tests {
             check("  call void @llvm.memset.p0.i64(ptr @data, i8 0, i64 sub (i64 0, i64 ptrtoint (ptr @data to i64)), i1 false)").unwrap(),
             "  call void @nxm_enforce_store(ptr @data, i64 sub (i64 0, i64 ptrtoint (ptr @data to i64)))"
         );
+        assert_eq!(
+            check("  tail call void @llvm.memcpy.p0.p0.i64(ptr noundef %d, ptr readonly %s, i64 range(i64 1, 0) %n, i1 false)").unwrap(),
+            "  call void @nxm_enforce_store(ptr %d, i64 %n)"
+        );
         assert!(check("  %r = call ptr @nxu12_memchr(ptr %d, i32 0, i64 %n)").is_none());
         assert!(check("  %r = call i32 @f(ptr %d)").is_none());
         assert!(check("  %x = load i32, ptr %p, align 4").is_none());
@@ -506,10 +541,14 @@ mod tests {
     #[test]
     fn unknown_writers_stop_the_build() {
         assert!(check_for(
-            "  call void @llvm.masked.store.v4i32.p0(<4 x i32> %v, ptr %p, i32 4, <4 x i1> %m)",
+            "  call void @llvm.masked.scatter.v4i32.v4p0(<4 x i32> %v, <4 x ptr> %p, i32 4, <4 x i1> %m)",
             &mut Counts::default()
         )
         .is_err());
+        assert_eq!(
+            check("  tail call void @llvm.masked.store.v32i8.p0(<32 x i8> %842, ptr %138, i32 1, <32 x i1> %841)").unwrap(),
+            "  call void @nxm_enforce_store(ptr %138, i64 ptrtoint (ptr getelementptr (<32 x i8>, ptr null, i32 1) to i64))"
+        );
     }
 
     #[test]
