@@ -651,6 +651,7 @@ probe as in ELF form.
 | minio | 14, and 1 carried as an executable | `smoke-source-carried` |
 | ntfy-sh | 17 | `smoke-source-carried` |
 | gitea | 121 | `smoke-source-carried-separate` |
+| grafana | 15, and 2 carried as executables | `smoke-source-carried-separate` |
 
 The last four pull in all of systemd (about 875 copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
@@ -664,14 +665,15 @@ None of these is patched here: the packages are taken as nixpkgs builds
 them, and that set is less exercised than the default one. PostgreSQL
 stops in its configure step (the cross-built Perl has no shared libperl
 for PL/Perl; `nix-build -A source-tests.postgresql`). That is five of the
-fourteen C and C++ services tried; the other nine pass.
+fourteen C and C++ services tried; the other nine pass. All nine Go services
+of the corpus pass.
 
 One fault of this kind is common to many packages and is handled in the
 set's linker (`source/ld.sh`), for every package alike: build systems
 written for GCC pass `-lstdc++` and `-latomic`. The set has libc++ and no
 libatomic (the compiler emits atomics inline), so a name the link cannot
 find is taken as that. Node.js, which ntfy-sh's build needs, links with
-it. The modules in the table other than ntfy-sh and gitea were built before this
+it. The modules in the table other than ntfy-sh, gitea and grafana were built before this
 change, which gives every package a new hash, and have not been rebuilt
 since.
 
