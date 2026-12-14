@@ -157,6 +157,15 @@ let
       nixamura.level = 0;
     }
   ];
+  # And with store checks compiled into every program (nixamura.enforce).
+  smoke-source-enforced = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.enforce = [ "stores" ];
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   # And with the files only dlopen reaches compiled apart from the kernel's
   # link, for closures too large to link whole on a small machine.
   smoke-source-separate = smokeWith [
@@ -261,7 +270,14 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
-  inherit smoke smoke-source smoke-source-separate smoke-source-carried smoke-source-carried-separate;
+  inherit
+    smoke
+    smoke-source
+    smoke-source-enforced
+    smoke-source-separate
+    smoke-source-carried
+    smoke-source-carried-separate
+    ;
   fixed-test = fixedTest;
   deep-test = deepTest;
   redis-test = redisTest;
