@@ -648,6 +648,7 @@ probe as in ELF form.
 | caddy | 15 | `smoke-source-carried` |
 | etcd | 14, and 3 carried as executables | `smoke-source-carried` |
 | prometheus | 16 | `smoke-source-carried` |
+| minio | 14, and 1 carried as an executable | `smoke-source-carried` |
 
 The last four pull in all of systemd (about 875 copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
@@ -681,7 +682,7 @@ package links it:
   names the kernel's linker script does not know are placed in the image.
   The image build now fails if any allocated section is left past the
   image's end, where the link puts a section nobody named.
-- By its own linker, statically (etcd's three programs). Such a file
+- By its own linker, statically (etcd's three programs, minio). Such a file
   never met the package set's linker, and the projection has nothing to
   take. It stops the build unless `nixamura.machineCodePrograms = true`,
   which keeps it as an ordinary executable in the image: the kernel loads
