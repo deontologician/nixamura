@@ -650,7 +650,18 @@ or a file compiled apart from the kernel's link, which is why the option
 refuses `machineCodePrograms` and `separatePlugins`. Reads are not tested,
 and neither is control flow: a jump into kernel code goes through. So it
 stops a stray store in C or C++, and would not stop code written to get
-past it. No stock module has been run with it.
+past it.
+
+Stock haproxy with the tests in (`nix-build -A
+smoke-source-enforced.haproxy`; 578,846 stores tested) boots and answers
+as it does without them. Its first run did not: every haproxy process was
+stopped at a store in OpenSSL's `OPENSSL_cpuid_setup`, and the test was
+right. `OPENSSL_ia32cap_P` is a common symbol of OpenSSL's assembly, and
+the kernel's link had put it after the kernel's own bss, outside the range
+each process has a copy of. That was so in every image with OpenSSL in it,
+and nothing had shown it. The projection now gives common symbols a place
+in program data (`source/unit.sh`), and an image whose program data lies
+after the kernel's fails to build.
 
 What the tests cost, in instructions per operation under emulation, for
 the two benchmarks below built with and without them
