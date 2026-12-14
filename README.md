@@ -650,6 +650,7 @@ probe as in ELF form.
 | prometheus | 16 | `smoke-source-carried` |
 | minio | 14, and 1 carried as an executable | `smoke-source-carried` |
 | ntfy-sh | 17 | `smoke-source-carried` |
+| gitea | 121 | `smoke-source-carried-separate` |
 
 The last four pull in all of systemd (about 875 copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
@@ -670,7 +671,7 @@ set's linker (`source/ld.sh`), for every package alike: build systems
 written for GCC pass `-lstdc++` and `-latomic`. The set has libc++ and no
 libatomic (the compiler emits atomics inline), so a name the link cannot
 find is taken as that. Node.js, which ntfy-sh's build needs, links with
-it. The modules in the table other than ntfy-sh were built before this
+it. The modules in the table other than ntfy-sh and gitea were built before this
 change, which gives every package a new hash, and have not been rebuilt
 since.
 
