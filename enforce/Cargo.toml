@@ -1,0 +1,13 @@
+[package]
+name = "nixamura-enforce"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Checks compiled into programs linked into a nixamura image, in place of the hardware boundary"
+
+[[bin]]
+name = "nixamura-enforce"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

@@ -55,7 +55,44 @@ rec {
   # link (../source/project.sh): each program and shared library once, the
   # dynamic loader's work done at build time, and all of it as one module.
   # A program in the closure that carries no bitcode fails this build.
+  # The pass that compiles checks into the projected programs
+  # (nixamura.enforce). A crate of its own, so that the tools every other
+  # build step uses do not change with it.
+  enforceTool = pkgs.rustPlatform.buildRustPackage {
+    pname = "nixamura-enforce";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../enforce;
+      fileset = lib.fileset.unions [
+        ../enforce/Cargo.toml
+        ../enforce/Cargo.lock
+        ../enforce/src
+      ];
+    };
+    cargoLock.lockFile = ../enforce/Cargo.lock;
+  };
   projected =
+    if projectedPlain == null || config.nixamura.enforce == [ ] then
+      projectedPlain
+    else if config.nixamura.separatePlugins || config.nixamura.machineCodePrograms then
+      throw "nixamura: enforce cannot be combined with separatePlugins or machineCodePrograms: their separately compiled and carried code would run unchecked"
+    else
+      pkgs.runCommand "nixamura-projected-enforced"
+        {
+          nativeBuildInputs = [
+            enforceTool
+            llvm.llvm
+          ];
+        }
+        ''
+          set -o pipefail
+          mkdir $out
+          for f in ${projectedPlain}/*; do
+            [ "$(basename "$f")" = module.bc ] || cp -r "$f" $out/
+          done
+          llvm-dis -o - ${projectedPlain}/module.bc | nixamura-enforce stores | llvm-as -o $out/module.bc
+        '';
+  projectedPlain =
     if !sourceForm then
       null
     else

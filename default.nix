@@ -73,6 +73,8 @@ let
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
+  # A linked-in program with store checks compiled in (nixamura.enforce).
+  sourceEnforce = (evalNixos [ ./tests/source-enforce.nix ]).config.system.build.nixamura;
   # A program that races its own threads, forks and signals on four CPUs,
   # in ring 3 and linked into the kernel.
   stress = (evalNixos [ ./tests/stress.nix ]).config.system.build.nixamura;
@@ -228,6 +230,7 @@ in
   procs-image = procsTest.image;
   source-shell-image = sourceShell.image;
   source-tls-image = sourceTls.image;
+  source-enforce-image = sourceEnforce.image;
   stress-image = stress.image;
   source-stress-image = sourceStress.image;
   source-cxx-image = sourceCxx.image;
@@ -294,6 +297,9 @@ in
     smp-stress-source =
       qemuTest "smp-stress-source" ./tests/stress-test.sh
         "${sourceStress.image} linked-in";
+    # Store checks compiled into a linked-in program stop its writes to
+    # kernel memory.
+    source-enforce = qemuTest "source-enforce" ./tests/source-enforce-test.sh "${sourceEnforce.image}";
     # A C++ program in that form throws and catches exceptions.
     source-cxx = qemuTest "source-cxx" ./tests/source-cxx-test.sh "${sourceCxx.image}";
     # Stock CPython with its extension modules, which it loads with dlopen.

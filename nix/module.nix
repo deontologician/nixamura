@@ -98,6 +98,26 @@
       '';
     };
 
+    enforce = lib.mkOption {
+      type = lib.types.listOf (lib.types.enum [ "stores" ]);
+      default = [ ];
+      description = ''
+        With sourceForm: checks compiled into the programs, in place of
+        what the hardware boundary enforced before `ring0` gave it up.
+
+        `stores`: before every instruction of a program's bitcode that
+        writes memory through a pointer, a test that all of the write lies
+        in the lower half of the address space or in the image's range of
+        program data; a write anywhere else stops the program with an
+        invalid instruction (SIGILL). Inline assembly and code that was
+        machine code when the package was built are not checked, and
+        control flow is not: this stops a stray store in C, not code that
+        sets out to get around it. It cannot be combined with
+        `separatePlugins` or `machineCodePrograms`, whose separately
+        compiled and carried code would run unchecked.
+      '';
+    };
+
     allocator = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = if config.nixamura.sourceForm then "${pkgs.mimalloc}/lib/libmimalloc.so" else null;
