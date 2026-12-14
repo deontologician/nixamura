@@ -352,7 +352,7 @@ fn print(reach: &Reach) {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-syscalls <ir|native> < input, or image --projected <dir> --table <tsv> [--also <json>] --out <json>";
+    let usage = "usage: nixamura source-syscalls <ir|native> < input, or image --projected <dir> --table <tsv> [--also <json> --objects <file>] --out <json>";
     match args {
         [mode] if mode == "ir" || mode == "native" => {
             let mut text = String::new();
@@ -365,6 +365,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let mut table = None;
             let mut out = None;
             let mut also = None;
+            let mut objects = None;
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let value = it.next().ok_or(usage)?;
@@ -373,6 +374,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     "--table" => table = Some(value),
                     "--out" => out = Some(value),
                     "--also" => also = Some(value),
+                    "--objects" => objects = Some(value),
                     _ => return Err(usage.into()),
                 }
             }
@@ -393,20 +395,28 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            // Programs carried as machine code: what the analysis of the
-            // closure's ELF files found (tools/src/analyze.rs) is added.
+            // Files whose machine code the projection could not read the
+            // calls off (a Go program's, which loads each number far from
+            // the instruction that makes the call) and programs carried as
+            // executables: the analysis of the closure's ELF files
+            // (tools/src/analyze.rs) knows those compilers' conventions.
+            // What it found at call sites inside those files is added;
+            // every other file's calls are already here, read off bitcode.
             let mut source = "projected programs (tools/src/source_syscalls.rs)".to_string();
-            if let Some(also) = also {
+            if let (Some(also), Some(objects)) = (also, objects) {
+                let real = |p: &str| std::fs::canonicalize(p).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string());
+                let list = std::fs::read_to_string(objects).map_err(|e| format!("{objects}: {e}"))?;
+                let wanted: BTreeSet<String> = list.lines().map(str::trim).filter(|l| !l.is_empty()).map(real).collect();
                 let text = std::fs::read_to_string(also).map_err(|e| format!("{also}: {e}"))?;
                 let elf: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{also}: {e}"))?;
-                for n in elf["numbers"].as_array().into_iter().flatten() {
-                    numbers.insert(n.as_u64().ok_or_else(|| format!("{also}: a number is not one"))?);
+                let inside = |entry: &serde_json::Value| entry["object"].as_str().is_some_and(|o| wanted.contains(&real(o)));
+                for site in elf["sites"].as_array().into_iter().flatten().filter(|s| inside(s)) {
+                    for call in site["calls"].as_array().into_iter().flatten() {
+                        numbers.insert(call["nr"].as_u64().ok_or_else(|| format!("{also}: a call without a number"))?);
+                    }
                 }
-                dynamic.extend(elf["dynamic"].as_array().into_iter().flatten().cloned());
-                if elf["open"].as_bool().unwrap_or(true) && dynamic.is_empty() {
-                    dynamic.push(serde_json::json!({"object": "the closure's ELF files", "reason": "their analysis is open"}));
-                }
-                source += " and the closure's ELF files (tools/src/analyze.rs)";
+                dynamic.extend(elf["dynamic"].as_array().into_iter().flatten().filter(|d| inside(d)).cloned());
+                source += " and, for machine code, the closure's ELF files (tools/src/analyze.rs)";
             }
             let unknown: Vec<&u64> = numbers.iter().filter(|n| !names.contains_key(&(**n as i64))).collect();
             if !unknown.is_empty() {

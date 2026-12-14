@@ -690,8 +690,15 @@ package links it:
   `machine-code-programs` states this, and the projection's `carried`
   file lists the programs.
 
-Every image with a Go program keeps all system calls: the Go runtime
-makes them through one routine that takes the number as an argument.
+The Go runtime makes its system calls through one routine that takes the
+number as an argument, so the projection cannot read a Go program's calls
+off its machine code the way it reads hand-written assembly. For such a
+file, and for a carried program, the analysis built for ordinary binaries
+(`nixamura analyze`, which follows Go's calling convention) is run over
+the closure's files, and what it finds at call sites inside that file is
+added to the calls read off everyone's bitcode. coredns keeps 191 system
+calls that way. The images of nats, caddy and etcd above were built before
+this and keep every call.
 
 ### Closures too large to link whole
 

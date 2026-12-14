@@ -155,17 +155,19 @@ rec {
   syscalls =
     if sourceForm then
       pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
-        # Programs carried as machine code make the calls their files
-        # make: the ELF analysis of the closure is added for them.
+        # Machine code the projection could not read the calls off, and
+        # programs carried as executables: the ELF analysis of the closure
+        # answers for those files.
         also=
-        if [ -s ${projected}/carried ]; then
+        cut -f1 ${projected}/native-open | cat - ${projected}/carried > objects
+        if [ -s objects ]; then
           nixamura analyze \
             --syscalls ${syscallTable} \
             --facts ${facts} \
             --store-paths ${closure}/store-paths \
             --jobs "$NIX_BUILD_CORES" \
             --out elf.json
-          also="--also elf.json"
+          also="--also elf.json --objects objects"
         fi
         nixamura source-syscalls image --projected ${projected} --table ${syscallTable} $also --out $out
       ''

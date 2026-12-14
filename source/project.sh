@@ -244,10 +244,25 @@ if [ -n "${SEPARATE:-}" ]; then
   echo "project: $(wc -l < "$work/cold") of $(wc -l < "$work/all") copies compiled apart from the kernel's link" >&2
 fi
 # into the kernel and off the machine code's syscall instructions.
+# A file whose machine code does not show its numbers that way (a Go
+# program's) is listed in $out/native-open with the reason, and the
+# analysis of the closure's ELF files answers for it when the image's set
+# of system calls is made (nix/default.nix).
+: > "$out/native-open"
 {
   llvm-dis -o - "$work/module.bc" | nixamura source-syscalls ir
-  llvm-objdump -D --no-show-raw-insn -j .nxm_ntext "$work/native.o" | nixamura source-syscalls native
-} | sort -u > "$out/syscalls"
+  for v in "$work"/bind/v/*; do
+    [ -e "$v/native.o" ] || continue
+    calls=$(llvm-objdump -D --no-show-raw-insn -j .nxm_ntext "$v/native.o" | nixamura source-syscalls native)
+    if grep -q '^open ' <<< "$calls"; then
+      printf '%s\t%s\n' "$(cat "$(cat "$v/unit")/path")" "$(grep '^open ' <<< "$calls" | head -1)" >> "$out/native-open"
+    else
+      printf '%s\n' "$calls"
+    fi
+  done
+} | grep . | sort -u > "$out/syscalls"
+sort -u -o "$out/native-open" "$out/native-open"
+sed 's/^/project: system calls taken from the ELF analysis: /' "$out/native-open" >&2
 cp "$work/bind/index.tsv" "$out/index.tsv"
 cp "$work/sites" "$out/sites"
 if [ -n "${SEPARATE:-}" ]; then
