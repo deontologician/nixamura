@@ -692,14 +692,27 @@ the 15 GB machine this was developed on, hence `separatePlugins` (below).
 
 Not reaching the projection, because nixpkgs does not build them in its
 musl and LLVM package set: vsftpd and mariadb fail to compile (a missing
-header each, in their own sources), redis calls `gcc` by name for its
-test modules, and the knot module does not evaluate for a cross package set.
-None of these is patched here: the packages are taken as nixpkgs builds
+header or declaration each, in their own sources) and redis calls `gcc`
+by name for its test modules. None of these is patched here: the packages are taken as nixpkgs builds
 them, and that set is less exercised than the default one. PostgreSQL
 stops in its configure step (the cross-built Perl has no shared libperl
-for PL/Perl; `nix-build -A source-tests.postgresql`). That is five of the
-fourteen C and C++ services tried; the other nine pass. All nine Go services
+for PL/Perl; `nix-build -A source-tests.postgresql`). That is four of the
+fourteen C and C++ services tried; nine pass, and knot has not been built
+since the fix described below. All nine Go services
 of the corpus pass.
+
+A rule for redis's case was tried and taken out again: with `gcc` and
+`g++` on every package's PATH as names for the set's compiler, redis
+builds, but Meson then takes `gcc` for a build-machine compiler and stops
+for want of a build-machine `ar` (argp-standalone was the first to fail).
+The names do more harm across the set than the one package they help.
+
+The knot module did not evaluate for a cross package set, for a reason
+that is not knot's: NixOS takes `nixpkgs.pkgs` through `appendOverlays`,
+which returns nixpkgs' inner set, without the splicing that picks the
+build-machine variant of `nativeBuildInputs = [ pkgs.makeWrapper ]`. The
+module here keeps the spliced set through that call, which leaves the
+derivations of modules that already evaluated as they were.
 
 One fault of this kind is common to many packages and is handled in the
 set's linker (`source/ld.sh`), for every package alike: build systems
