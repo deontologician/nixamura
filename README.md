@@ -647,6 +647,7 @@ probe as in ELF form.
 | nats | 15 | `smoke-source-carried` |
 | caddy | 15 | `smoke-source-carried` |
 | etcd | 14, and 3 carried as executables | `smoke-source-carried` |
+| prometheus | 16 | `smoke-source-carried` |
 
 The last four pull in all of systemd (about 875 copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
@@ -697,8 +698,9 @@ file, and for a carried program, the analysis built for ordinary binaries
 (`nixamura analyze`, which follows Go's calling convention) is run over
 the closure's files, and what it finds at call sites inside that file is
 added to the calls read off everyone's bitcode. coredns keeps 191 system
-calls that way. The images of nats, caddy and etcd above were built before
-this and keep every call.
+calls that way. prometheus keeps every call: one caller in it passes a
+number that analysis cannot bound. The images of nats, caddy and etcd
+above were built before this and keep every call.
 
 ### Closures too large to link whole
 
