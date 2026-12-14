@@ -157,33 +157,10 @@ let
             };
           }
         );
-      # `gcc` and `g++` as names for this set's compiler. A package's own
-      # build files sometimes call the compiler by those names (redis, for
-      # its test modules), which exist in nixpkgs' default set and not in
-      # an LLVM one. The same kind of rule as `-lstdc++` in ld.sh. They are
-      # the last of the build inputs, so a package that brings a compiler
-      # for the build machine under those names still gets that one. The
-      # compiler is found on PATH under its own name: the standard
-      # environment that builds the compiler's runtime libraries has these
-      # names too, and a different compiler.
-      gccNames = native.runCommand "gcc-names" { } ''
-        mkdir -p $out/bin
-        printf '#!${native.runtimeShell}\nexec ${baseStdenv.hostPlatform.config}-cc "$@"\n' > $out/bin/gcc
-        printf '#!${native.runtimeShell}\nexec ${baseStdenv.hostPlatform.config}-c++ "$@"\n' > $out/bin/g++
-        chmod +x $out/bin/gcc $out/bin/g++
-      '';
-      unchecked =
-        buildPackages.stdenvAdapters.addAttrsToDerivation
-          {
-            doCheck = false;
-            doInstallCheck = false;
-          }
-          (
-            baseStdenv.override (old: {
-              inherit cc;
-              extraNativeBuildInputs = (old.extraNativeBuildInputs or [ ]) ++ [ gccNames ];
-            })
-          );
+      unchecked = buildPackages.stdenvAdapters.addAttrsToDerivation {
+        doCheck = false;
+        doInstallCheck = false;
+      } (baseStdenv.override { inherit cc; });
       # The libraries the compiler links into everything it builds (libc++,
       # compiler-rt, libunwind). A package that lists what its output may
       # refer to (python3Minimal does) lists the C library and GCC's runtime
