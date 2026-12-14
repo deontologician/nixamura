@@ -622,6 +622,37 @@ program's copy of a library. So the image has one function of that name
 (`userland/start.c`), which jumps to the running program's own unwinder
 through a pointer in the data each process has its own copy of.
 
+**Checks in place of the boundary.** `nixamura.enforce = [ "stores" ]`
+compiles into the programs one of the things ring 3 enforced: that a
+program cannot write the kernel's memory. A pass over the projected module
+(`enforce/`, a small crate of its own) puts a test before every
+instruction that writes through a pointer: `store`, `atomicrmw`,
+`cmpxchg`, the copy and fill intrinsics, masked vector stores, and calls of
+the C library's `memcpy`, `memmove` and `memset`, which are assembly in
+musl. The whole write has to lie in the lower half of the address space
+(stack, heap, mappings) or in the image's range of program data; otherwise
+the program runs into an invalid instruction and gets SIGILL before it
+writes. An intrinsic that writes memory and has no test here stops the
+build. In the image of the small test program the pass placed tests before
+244,112 stores, 2,116 atomic updates and 9,167 copies and fills.
+
+`checks.source-enforce` runs a linked-in program that writes its stack,
+heap, static and thread-local data and then, in child processes, tries a
+store, a fill, a copy and an atomic update on a kernel address and a fill
+that runs off the end of the address space: each child is killed by SIGILL
+and the rest goes on. It passes.
+
+This is the first such check and it is narrow. Inline assembly is not
+tested (2,631 uses in that image, most of them musl's atomics and system
+calls), nor is code that was machine code when its package was built
+(OpenSSL's assembly, a Go program), nor a program carried as an executable
+or a file compiled apart from the kernel's link, which is why the option
+refuses `machineCodePrograms` and `separatePlugins`. Reads are not tested,
+and neither is control flow: a jump into kernel code goes through. So it
+stops a stray store in C or C++, and would not stop code written to get
+past it. What it costs per store has not been measured, and no stock
+module has been run with it.
+
 **The allocator.** `nixamura.allocator` names a shared library from the
 same package set whose `malloc` family replaces the C library's in every
 program; it is merged like any other library, ahead of the C library. The
@@ -829,8 +860,10 @@ What it does not do yet:
   any, do not run.
 - Retpolines a package asks for are dropped from its code, and stack
   protectors are compiled out.
-- Nothing replaces the hardware boundary with compiled-in checks. A
-  linked-in program is trusted exactly as ring 0 is.
+- One compiled-in check replaces part of the hardware boundary, and only
+  when asked for (`nixamura.enforce`, above): stores written in bitcode.
+  Reads, control flow, inline assembly and machine code are unchecked, so
+  apart from stray stores a linked-in program is trusted as ring 0 is.
 - More than one CPU has had the appliance and one short stress program in
   each form (see "More than one CPU"). Nothing has run for long, no stock
   multi-threaded service has been run under load on several CPUs, and no
@@ -1025,6 +1058,7 @@ appliance/           the example appliance and its hello-world server
 nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
 nix/default.nix      facts -> analysis -> plan -> residual -> image
+enforce/             the pass behind nixamura.enforce: tests before a program's stores
 source/default.nix   the source-form package set: stock nixpkgs, bitcode kept in every output
 source/ld.sh         its linker wrapper: links as asked, then once more to bitcode
 source/unit.sh       one stock-built file (program or shared library) -> its module and its names
@@ -1098,6 +1132,7 @@ tests/               QEMU boot tests and their closures
   and linked into the kernel. Requires its entry point in the kernel's
   symbol table, a clean run, and a `getppid` cheap enough that it can only
   have been a direct call.
+- `checks.source-enforce`: see "Checks in place of the boundary".
 - `checks.source-shell`, `checks.source-tls`, `checks.source-cxx`, `checks.source-python`,
   `checks.appliance-source`: see "Programs in source form".
 - `checks.smp`, `checks.smp-source`, `checks.smp-stress`,
