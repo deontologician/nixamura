@@ -146,6 +146,15 @@ let
       nixamura.level = 0;
     }
   ];
+  smoke-source-carried-separate = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.machineCodePrograms = true;
+      nixamura.separatePlugins = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   smokeWith = extra: builtins.mapAttrs (
     name: spec:
     let
@@ -213,7 +222,7 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
-  inherit smoke smoke-source smoke-source-separate smoke-source-carried;
+  inherit smoke smoke-source smoke-source-separate smoke-source-carried smoke-source-carried-separate;
   fixed-test = fixedTest;
   deep-test = deepTest;
   redis-test = redisTest;
