@@ -73,6 +73,10 @@ let
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
+  # A program that races its own threads, forks and signals on four CPUs,
+  # in ring 3 and linked into the kernel.
+  stress = (evalNixos [ ./tests/stress.nix ]).config.system.build.nixamura;
+  sourceStress = (evalNixos [ ./tests/source-stress.nix ]).config.system.build.nixamura;
   sourceCxx = (evalNixos [ ./tests/source-cxx.nix ]).config.system.build.nixamura;
   sourcePython = (evalNixos [ ./tests/source-python.nix ]).config.system.build.nixamura;
   applianceSource = (evalNixos [ ./tests/appliance-source.nix ]).config.system.build.nixamura;
@@ -224,6 +228,8 @@ in
   procs-image = procsTest.image;
   source-shell-image = sourceShell.image;
   source-tls-image = sourceTls.image;
+  stress-image = stress.image;
+  source-stress-image = sourceStress.image;
   source-cxx-image = sourceCxx.image;
   source-python-image = sourcePython.image;
   appliance-source-image = applianceSource.image;
@@ -282,6 +288,12 @@ in
     smp-source = pkgs.runCommand "nixamura-smp-source-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
       SMP=2 REQUESTS=40 APPEND="loglevel=7" bash ${./tests/boot-test.sh} ${smpSource.image}/bzImage ${./tests/expected-response.txt} | tee $out
     '';
+    # Threads, mappings, pipes, forks and signals racing on four CPUs, in
+    # both forms.
+    smp-stress = qemuTest "smp-stress" ./tests/stress-test.sh "${stress.image}";
+    smp-stress-source =
+      qemuTest "smp-stress-source" ./tests/stress-test.sh
+        "${sourceStress.image} linked-in";
     # A C++ program in that form throws and catches exceptions.
     source-cxx = qemuTest "source-cxx" ./tests/source-cxx-test.sh "${sourceCxx.image}";
     # Stock CPython with its extension modules, which it loads with dlopen.
