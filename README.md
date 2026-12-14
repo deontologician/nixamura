@@ -650,8 +650,25 @@ or a file compiled apart from the kernel's link, which is why the option
 refuses `machineCodePrograms` and `separatePlugins`. Reads are not tested,
 and neither is control flow: a jump into kernel code goes through. So it
 stops a stray store in C or C++, and would not stop code written to get
-past it. What it costs per store has not been measured, and no stock
-module has been run with it.
+past it. No stock module has been run with it.
+
+What the tests cost, in instructions per operation under emulation, for
+the two benchmarks below built with and without them
+(`bench-source-enforced-image`, `source-alloc-enforced-image`):
+
+| | Without | With store tests |
+| --- | --- | --- |
+| `getppid` | 65 | 68 |
+| `read`, 1 byte | 253 | 256 |
+| `write`, 1 byte | 212 | 215 |
+| `malloc` + `free`, 64 bytes (mimalloc) | 112 | 188 |
+| replace one of 4096 live objects | 202 | 325 |
+| `calloc` + `realloc` + `free` | 692 | 822 |
+
+The system-call loops store one value per turn and gain 3 instructions,
+which is the test for one store whose address the compiler knows nothing
+about. The allocator's paths are mostly stores, and gain 19 to 68 per
+cent.
 
 **The allocator.** `nixamura.allocator` names a shared library from the
 same package set whose `malloc` family replaces the C library's in every
@@ -665,8 +682,8 @@ definitions (`tests/bench-source.nix`, `tests/source-alloc.nix`):
 | Call | Ring 3 | Ring 0 | Linked into the kernel |
 | --- | --- | --- | --- |
 | `getppid` | 186 | 167 | 65 |
-| `read`, 1 byte from `/dev/zero` | 362 | 340 | 263 |
-| `write`, 1 byte to `/dev/null` | 324 | 300 | 223 |
+| `read`, 1 byte from `/dev/zero` | 362 | 340 | 253 |
+| `write`, 1 byte to `/dev/null` | 324 | 300 | 212 |
 
 | Allocator operation | musl | mimalloc |
 | --- | --- | --- |
