@@ -652,9 +652,10 @@ and neither is control flow: a jump into kernel code goes through. So it
 stops a stray store in C or C++, and would not stop code written to get
 past it.
 
-Stock haproxy with the tests in (`nix-build -A
-smoke-source-enforced.haproxy`; 578,846 stores tested) boots and answers
-as it does without them. Its first run did not: every haproxy process was
+Five stock modules with the tests in (`nix-build -A
+smoke-source-enforced.haproxy`, and likewise lighttpd, memcached, chrony
+and dnsmasq) boot and answer as they do without them; haproxy's image has
+578,846 stores tested. haproxy's first run did not: every haproxy process was
 stopped at a store in OpenSSL's `OPENSSL_cpuid_setup`, and the test was
 right. `OPENSSL_ia32cap_P` is a common symbol of OpenSSL's assembly, and
 the kernel's link had put it after the kernel's own bss, outside the range
@@ -743,8 +744,9 @@ the ELF-form corpus (`smoke`) have not been run again since Go programs
 were taken into source form.
 
 Stock modules in source form, each as nixpkgs ships it and with every
-program of its closure linked into the kernel. All pass the same protocol
-probe as in ELF form.
+program of its closure linked into the kernel. All 18 pass the same
+protocol probe as in ELF form, on this tree, in one run after the full
+check set.
 
 | Module | Programs in the closure | Built with |
 | --- | --- | --- |
@@ -763,11 +765,12 @@ probe as in ELF form.
 | etcd | 14, and 3 carried as executables | `smoke-source-carried` |
 | prometheus | 16 | `smoke-source-carried` |
 | minio | 14, and 1 carried as an executable | `smoke-source-carried` |
-| ntfy-sh | 17 | `smoke-source-carried` |
+| ntfy-sh | 17 | `smoke-source-carried-separate` |
 | gitea | 121 | `smoke-source-carried-separate` |
 | grafana | 15, and 2 carried as executables | `smoke-source-carried-separate` |
 
-The last four pull in all of systemd (about 875 copies of 435 files).
+unbound, tor, mosquitto and openssh pull in all of systemd (about 875
+copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
 the 15 GB machine this was developed on, hence `separatePlugins` (below).
 
@@ -777,10 +780,12 @@ header or declaration each, in their own sources) and redis calls `gcc`
 by name for its test modules. None of these is patched here: the packages are taken as nixpkgs builds
 them, and that set is less exercised than the default one. PostgreSQL
 stops in its configure step (the cross-built Perl has no shared libperl
-for PL/Perl; `nix-build -A source-tests.postgresql`). That is four of the
-fourteen C and C++ services tried; nine pass, and knot has not been built
-since the fix described below. All nine Go services
-of the corpus pass.
+for PL/Perl; `nix-build -A source-tests.postgresql`). knot stops one package short: its dependency xdp-tools embeds BPF objects
+with a link in `--format=binary`, the set's compiler driver adds
+`-lunwind` to every link after the package's arguments, and the linker
+embeds that library as data too, twice, under one symbol name. That is
+five of the fourteen C and C++ services tried; nine pass. All nine Go
+services of the corpus pass.
 
 A rule for redis's case was tried and taken out again: with `gcc` and
 `g++` on every package's PATH as names for the set's compiler, redis
@@ -800,9 +805,7 @@ set's linker (`source/ld.sh`), for every package alike: build systems
 written for GCC pass `-lstdc++` and `-latomic`. The set has libc++ and no
 libatomic (the compiler emits atomics inline), so a name the link cannot
 find is taken as that. Node.js, which ntfy-sh's build needs, links with
-it. The modules in the table other than ntfy-sh, gitea and grafana were built before this
-change, which gives every package a new hash, and have not been rebuilt
-since.
+it.
 
 ### Programs from other compilers
 
