@@ -622,9 +622,11 @@ program's copy of a library. So the image has one function of that name
 (`userland/start.c`), which jumps to the running program's own unwinder
 through a pointer in the data each process has its own copy of.
 
-**Checks in place of the boundary.** `nixamura.enforce = [ "stores" ]`
-compiles into the programs one of the things ring 3 enforced: that a
-program cannot write the kernel's memory. A pass over the projected module
+**Checks in place of the boundary.** `nixamura.enforce` takes any of
+`"stores"`, `"loads"` and `"calls"`, and compiles into the programs three
+of the things ring 3 enforced: that a program cannot write the kernel's
+memory, read it, or jump into its code through a pointer. Stores first. A
+pass over the projected module
 (`enforce/`, a small crate of its own) puts a test before every
 instruction that writes through a pointer: `store`, `atomicrmw`,
 `cmpxchg`, the copy and fill intrinsics, masked vector stores, and calls of
@@ -642,15 +644,36 @@ store, a fill, a copy and an atomic update on a kernel address and a fill
 that runs off the end of the address space: each child is killed by SIGILL
 and the rest goes on. It passes.
 
-This is the first such check and it is narrow. Inline assembly is not
+`"loads"` tests every read through a pointer the same way (`load`, the
+source of a copy, the C library's string and memory readers). A read may
+touch the lower half, the program's data, its constants or its
+thread-local image. The test for the lower half is inline and the rest is
+a cold call. `"calls"` tests the target of every call through a pointer:
+it has to lie in the programs' own code. For both, the pass gives every
+function of the programs the section `.nxm_ptext` and every constant
+`.nxm_prodata`, which the linker script keeps together and bounds. The
+constants need the section spelled out: without it the kernel's link
+merges a program's constant with an equal one of the kernel's (mimalloc's
+option name "verbose" was the first), and the program then reads kernel
+memory by the letter. In the test program's image 316,058 reads and
+18,791 calls through a pointer are tested, and 18,419 functions and
+34,275 constants placed. `checks.source-enforce` covers these too: a read
+and a copy from kernel memory and a call of a kernel function through a
+pointer each end in SIGILL.
+
+The checks are narrow. Inline assembly is not
 tested (2,631 uses in that image, most of them musl's atomics and system
 calls), nor is code that was machine code when its package was built
 (OpenSSL's assembly, a Go program), nor a program carried as an executable
 or a file compiled apart from the kernel's link, which is why the option
-refuses `machineCodePrograms` and `separatePlugins`. Reads are not tested,
-and neither is control flow: a jump into kernel code goes through. So it
-stops a stray store in C or C++, and would not stop code written to get
-past it.
+refuses `machineCodePrograms` and `separatePlugins`. Returns and jumps
+are not tested, so a return address overwritten on the stack still goes
+anywhere. A read of a global the module itself defines is taken on trust.
+And a constant the kernel's link creates after the pass (from a variable
+it finds is never written, say) can land among the kernel's, where a read
+of it would be stopped wrongly; I have not seen that happen. So the
+checks stop a stray pointer in C or C++, and would not stop code written
+to get past them.
 
 Five stock modules with the tests in (`nix-build -A
 smoke-source-enforced.haproxy`, and likewise lighttpd, memcached, chrony
@@ -668,19 +691,23 @@ What the tests cost, in instructions per operation under emulation, for
 the two benchmarks below built with and without them
 (`bench-source-enforced-image`, `source-alloc-enforced-image`):
 
-| | Without | With store tests |
-| --- | --- | --- |
-| `getppid` | 65 | 68 |
-| `read`, 1 byte | 253 | 256 |
-| `write`, 1 byte | 212 | 215 |
-| `malloc` + `free`, 64 bytes (mimalloc) | 112 | 188 |
-| replace one of 4096 live objects | 202 | 325 |
-| `calloc` + `realloc` + `free` | 692 | 822 |
+| | Without | Stores | Stores, reads and calls |
+| --- | --- | --- | --- |
+| `getppid` | 65 | 68 | 68 |
+| `read`, 1 byte | 253 | 256 | 256 |
+| `write`, 1 byte | 212 | 215 | 215 |
+| `malloc` + `free`, 64 bytes (mimalloc) | 112 | 188 | 488 |
+| replace one of 4096 live objects | 202 | 325 | 655 |
+| `calloc` + `realloc` + `free` | 692 | 822 | 1,070 |
 
 The system-call loops store one value per turn and gain 3 instructions,
 which is the test for one store whose address the compiler knows nothing
-about. The allocator's paths are mostly stores, and gain 19 to 68 per
-cent.
+about; they read nothing through a pointer, so the other two checks add
+nothing. The allocator's paths are mostly stores and reads: store tests
+add 19 to 68 per cent, and all three make `malloc` + `free` cost over four
+times as much. I have not looked at where that goes. The likely place is
+reads of the program's static data, which fail the inline test and take
+the cold call.
 
 **The allocator.** `nixamura.allocator` names a shared library from the
 same package set whose `malloc` family replaces the C library's in every
@@ -899,10 +926,11 @@ What it does not do yet:
   any, do not run.
 - Retpolines a package asks for are dropped from its code, and stack
   protectors are compiled out.
-- One compiled-in check replaces part of the hardware boundary, and only
-  when asked for (`nixamura.enforce`, above): stores written in bitcode.
-  Reads, control flow, inline assembly and machine code are unchecked, so
-  apart from stray stores a linked-in program is trusted as ring 0 is.
+- Compiled-in checks replace part of the hardware boundary, and only
+  when asked for (`nixamura.enforce`, above): stores, reads and calls
+  through a pointer, written in bitcode. Returns, jumps, inline assembly
+  and machine code are unchecked, so apart from stray pointers a linked-in
+  program is trusted as ring 0 is.
 - More than one CPU has had the appliance and one short stress program in
   each form, eleven runs each (see "More than one CPU"). Nothing has run
   for long, no stock
@@ -1098,7 +1126,7 @@ appliance/           the example appliance and its hello-world server
 nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
 nix/default.nix      facts -> analysis -> plan -> residual -> image
-enforce/             the pass behind nixamura.enforce: tests before a program's stores
+enforce/             the pass behind nixamura.enforce: tests before a program's stores, reads and pointer calls
 source/default.nix   the source-form package set: stock nixpkgs, bitcode kept in every output
 source/ld.sh         its linker wrapper: links as asked, then once more to bitcode
 source/unit.sh       one stock-built file (program or shared library) -> its module and its names
