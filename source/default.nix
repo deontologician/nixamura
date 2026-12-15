@@ -185,7 +185,10 @@ let
         );
     });
   crossOverlays = [
-    (final: prev: {
+    # nixpkgs applies a cross set's overlays a second time when more are
+    # appended to it (`appendOverlays`, which is how NixOS adds
+    # `nixpkgs.overlays`), so this one does nothing where it has been.
+    (final: prev: if prev ? nixamuraSourceForm then { } else {
       # How nix/default.nix knows that a closure is to be projected.
       nixamuraSourceForm = true;
       musl = prev.musl.overrideAttrs (old: {
