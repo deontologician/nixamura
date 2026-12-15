@@ -338,9 +338,9 @@ mappings are made, protected and removed while the other threads run in
 the same address space; pipes carry data between threads; 64 children are
 forked while threads spin; 400 signals go from one thread to another. Each
 phase has one right answer, and the check also fails on a kernel fault or
-if the program stayed on one CPU. Both pass. Each has been run once, for a
-couple of seconds of work, so this finds gross faults and would miss a
-rare race.
+if the program stayed on one CPU. Both pass, and each image passed ten further
+runs out of ten. A run is a couple of seconds of work, so this finds gross
+faults and frequent races and would miss a rare one.
 
 ## Ring 0
 
@@ -890,7 +890,8 @@ What it does not do yet:
   Reads, control flow, inline assembly and machine code are unchecked, so
   apart from stray stores a linked-in program is trusted as ring 0 is.
 - More than one CPU has had the appliance and one short stress program in
-  each form (see "More than one CPU"). Nothing has run for long, no stock
+  each form, eleven runs each (see "More than one CPU"). Nothing has run
+  for long, no stock
   multi-threaded service has been run under load on several CPUs, and no
   race detector has been used.
 
