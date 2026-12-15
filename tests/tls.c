@@ -14,11 +14,14 @@ static __thread int counter = 5;
 static __thread char name[32] = "initial";
 static __thread long zeroed[8];
 __thread _Alignas(64) long aligned = 7;
+/* More than a cache line: the segment's alignment follows its variables. */
+__thread _Alignas(256) long wide = 9;
 
 static void *thread(void *arg)
 {
 	long ok = counter == 5 && !strcmp(name, "initial") && zeroed[3] == 0 &&
-		  aligned == 7 && ((unsigned long)&aligned & 63) == 0;
+		  aligned == 7 && ((unsigned long)&aligned & 63) == 0 &&
+		  wide == 9 && ((unsigned long)&wide & 255) == 0;
 
 	counter += (long)arg;
 	strcpy(name, "thread");
@@ -35,7 +38,8 @@ int main(void)
 	pid_t child;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
-	if (counter != 5 || strcmp(name, "initial") || aligned != 7) {
+	if (counter != 5 || strcmp(name, "initial") || aligned != 7 || wide != 9 ||
+	    ((unsigned long)&wide & 255) != 0) {
 		printf("tls: FAIL initial values\n");
 		return 1;
 	}

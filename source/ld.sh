@@ -37,7 +37,21 @@ have() {
 
 all=("$@")
 args=()
+# The format that input files are read in, as -b and --format set it.
+format=default
+previous=
 for arg in "$@"; do
+  case "$previous" in -b | --format) format=$arg ;; esac
+  case "$arg" in --format=*) format=${arg#--format=} ;; esac
+  previous=$arg
+  # A link that embeds a file as data (--format=binary) names it and
+  # nothing else, but the compiler driver of this set adds -lunwind to
+  # every link it runs, after the package's own arguments, and the linker
+  # would embed that library as data too. A library asked for by name is
+  # never data: it is read in the default format.
+  case "$format:$arg" in
+    binary:-l?*) args+=(--format=default "$arg" --format=binary); continue ;;
+  esac
   case "$arg" in
     # The first link is the ordinary one.
     --fat-lto-objects | -plugin-opt=* | --plugin-opt=* | --lto-*) ;;

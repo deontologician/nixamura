@@ -623,10 +623,10 @@ rec {
       [ "$size" -eq "$want" ] \
         || { echo "root filesystem in vmlinux is $size bytes, expected $want" >&2; exit 1; }
       # The loader tells each program's C library the alignment of the
-      # image's thread-local segment (NXM_TLS_ALIGN); the two must agree.
+      # image's thread-local segment (__nxm_tls_align); the two must agree.
       tls_align=$(llvm-readelf -l --wide vmlinux | awk '$1 == "TLS" { print $NF }')
-      if [ -n "$tls_align" ] && [ $((tls_align)) -ne 64 ]; then
-        echo "nixamura: the thread-local segment is aligned to $tls_align, not the 64 the loader assumes" >&2
+      if [ -n "$tls_align" ] && [ $((tls_align)) -ne $((0x$(irf __nxm_tls_align))) ]; then
+        echo "nixamura: the thread-local segment is aligned to $tls_align, and the loader is told 0x$(irf __nxm_tls_align)" >&2
         exit 1
       fi
       # A section the linker script does not name is placed past the end

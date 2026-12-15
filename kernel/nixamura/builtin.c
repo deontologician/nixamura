@@ -29,12 +29,11 @@
 #include "internal.h"
 
 /*
- * The image's thread-local segment (vmlinux.lds.S). The linker script
- * aligns it to NXM_TLS_ALIGN, and the image build fails if a variable
- * asks for more.
+ * The image's thread-local segment (vmlinux.lds.S). Its alignment is
+ * what the linker gave it, the largest any variable in it asks for; the
+ * linker script hands that over as the value of a symbol.
  */
-extern char __nxm_tls_start[], __nxm_tls_end[];
-#define NXM_TLS_ALIGN 64
+extern char __nxm_tls_start[], __nxm_tls_end[], __nxm_tls_align[];
 
 static const struct nxm_program *nxm_find_program(const char *buf)
 {
@@ -103,7 +102,7 @@ static int nxm_stack(struct linux_binprm *bprm, unsigned long *start)
 			.p_vaddr = (unsigned long)__nxm_tls_start,
 			.p_filesz = __nxm_tls_end - __nxm_tls_start,
 			.p_memsz = __nxm_tls_end - __nxm_tls_start,
-			.p_align = NXM_TLS_ALIGN,
+			.p_align = (unsigned long)__nxm_tls_align,
 		};
 
 		p = ALIGN_DOWN(p - sizeof(tls), 16);

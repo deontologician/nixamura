@@ -185,7 +185,7 @@ signal delivery and restarts behave as they do for any other call.
  		SCHED_TEXT
  		LOCK_TEXT
  		KPROBES_TEXT
-@@ -197,10 +226,45 @@
+@@ -197,10 +226,47 @@
  		/* rarely changed data like cpu maps */
  		READ_MOSTLY_DATA(INTERNODE_CACHE_BYTES)
  
@@ -213,8 +213,9 @@ signal delivery and restarts behave as they do for any other call.
 +	 * Thread-local variables of the programs linked into the image: one
 +	 * segment for all of them, so that the linker can turn each access
 +	 * into an offset from the thread pointer. A program's C library
-+	 * copies the segment for each thread (kernel/nixamura/builtin.c).
-+	 * The alignment is NXM_TLS_ALIGN there. It sits after the data, where
++	 * copies the segment for each thread (kernel/nixamura/builtin.c),
++	 * at the alignment the most demanding variable asks for
++	 * (__nxm_tls_align; at least 64). It sits after the data, where
 +	 * nothing is freed or write-protected once the kernel is up.
 +	 */
 +	.nxm_tls : AT(ADDR(.nxm_tls) - LOAD_OFFSET) ALIGN(64) {
@@ -223,6 +224,7 @@ signal delivery and restarts behave as they do for any other call.
 +		*(.tbss .tbss.*)
 +		__nxm_tls_end = .;
 +	} :data :tls
++	__nxm_tls_align = ALIGNOF(.nxm_tls);
 +	.nxm_tls_after : AT(ADDR(.nxm_tls_after) - LOAD_OFFSET) {
 +		BYTE(0)
 +	} :data
