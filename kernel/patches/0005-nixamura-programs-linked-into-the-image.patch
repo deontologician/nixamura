@@ -143,11 +143,20 @@ signal delivery and restarts behave as they do for any other call.
  }
  
  SECTIONS
-@@ -147,6 +150,41 @@
+@@ -147,6 +150,54 @@
  		ALIGN_ENTRY_TEXT_END
  
  		TEXT_TEXT
 +#ifdef CONFIG_NIXAMURA_BUILTIN
++		/*
++		 * What follows, up to __nxm_pro_end, is the programs' own and
++		 * read-only: one range, for the checks a program can be built
++		 * with (nixamura.enforce). First their code, where a program
++		 * built with "loads" or "calls" has its functions.
++		 */
++		__nxm_pro_start = .;
++		__nxm_ptext_start = .;
++		*(.nxm_ptext)
 +		/*
 +		 * Machine code that programs linked into the image bring along
 +		 * (hand-written assembly of their libraries). Its sections are
@@ -155,6 +164,7 @@ signal delivery and restarts behave as they do for any other call.
 +		 * not hold other people's assembly to the kernel's rules.
 +		 */
 +		*(.nxm_ntext)
++		__nxm_ptext_end = .;
 +		/*
 +		 * That assembly reaches some names through an address table
 +		 * in ways the linker cannot turn into a direct reference.
@@ -171,6 +181,8 @@ signal delivery and restarts behave as they do for any other call.
 +		 * does not name lands past the end of the image.
 +		 */
 +		*(.nxm_rodata)
++		/* The constants of a program built with "loads" or "calls". */
++		*(.nxm_prodata)
 +		*(.gcc_except_table .gcc_except_table.*)
 +		/*
 +		 * The unwind tables of that code. Each program's own unwinder
@@ -181,6 +193,7 @@ signal delivery and restarts behave as they do for any other call.
 +		__nxm_eh_frame = .;
 +		KEEP(*(.eh_frame))
 +		LONG(0)
++		__nxm_pro_end = .;
 +#endif
  		SCHED_TEXT
  		LOCK_TEXT

@@ -95,6 +95,29 @@ let
       ./tests/source-alloc.nix
       { nixamura.enforce = [ "stores" ]; }
     ]).config.system.build.nixamura;
+  # And with every check.
+  benchSourceChecked =
+    (evalNixos [
+      ./tests/bench-source.nix
+      {
+        nixamura.enforce = [
+          "stores"
+          "loads"
+          "calls"
+        ];
+      }
+    ]).config.system.build.nixamura;
+  sourceAllocChecked =
+    (evalNixos [
+      ./tests/source-alloc.nix
+      {
+        nixamura.enforce = [
+          "stores"
+          "loads"
+          "calls"
+        ];
+      }
+    ]).config.system.build.nixamura;
   sourceAllocLibc =
     (evalNixos [
       ./tests/source-alloc.nix
@@ -162,6 +185,19 @@ let
     {
       nixamura.sourceForm = true;
       nixamura.enforce = [ "stores" ];
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
+  # And with read and call checks as well.
+  smoke-source-checked = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.enforce = [
+        "stores"
+        "loads"
+        "calls"
+      ];
       nixamura.ring0 = true;
       nixamura.level = 0;
     }
@@ -261,6 +297,8 @@ in
   source-alloc-image = sourceAlloc.image;
   bench-source-enforced-image = benchSourceEnforced.image;
   source-alloc-enforced-image = sourceAllocEnforced.image;
+  bench-source-checked-image = benchSourceChecked.image;
+  source-alloc-checked-image = sourceAllocChecked.image;
   source-alloc-libc-image = sourceAllocLibc.image;
   inherit (nixamura)
     facts
@@ -274,6 +312,7 @@ in
     smoke
     smoke-source
     smoke-source-enforced
+    smoke-source-checked
     smoke-source-separate
     smoke-source-carried
     smoke-source-carried-separate

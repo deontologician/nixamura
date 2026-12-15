@@ -46,9 +46,13 @@ enforce: fill of kernel memory: signal 4
 enforce: copy to kernel memory: signal 4
 enforce: atomic update of kernel memory: signal 4
 enforce: fill running off the end of the address space: signal 4
+enforce: ordinary reads and calls ok
+enforce: read of kernel memory: signal 4
+enforce: copy from kernel memory: signal 4
+enforce: call into the kernel through a pointer: signal 4
 enforce: done'
 got=$(grep '^enforce: ' "$console" | tr -d '\r')
 [ "$got" = "$expected" ] || fail "the program printed something else"
 ! grep -qE 'BUG|Oops|panic' "$console" || fail "the kernel reported a fault"
 echo "$got"
-echo "PASS: a linked-in program writes its own memory and is stopped at every write to the kernel's"
+echo "PASS: a linked-in program uses its own memory and code and is stopped at every write, read and call that reaches the kernel's"

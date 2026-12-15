@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * nixamura.enforce = [ "stores" ]: a program linked into the kernel image
- * and running in ring 0 writes its own memory as before, and is stopped
- * with an invalid instruction when it writes the kernel's.
+ * nixamura.enforce = [ "stores" "loads" "calls" ]: a program linked into
+ * the kernel image and running in ring 0 reads and writes its own memory
+ * and calls its own functions as before, and is stopped with an invalid
+ * instruction when it writes or reads the kernel's memory or calls into
+ * the kernel through a pointer.
  */
 #include <pthread.h>
 #include <signal.h>
@@ -18,6 +20,18 @@ static long data[64] = { 1, 2, 3 };
 static long zeroed[64];
 static __thread long local[8];
 static atomic_long counter;
+static const long primes[8] = { 2, 3, 5, 7, 11, 13, 17, 19 };
+static const char *const words[4] = { "one", "two", "three", "four" };
+
+static int by_value(const void *a, const void *b)
+{
+	return *(const int *)a - *(const int *)b;
+}
+
+static long twice(long x) { return 2 * x; }
+static long thrice(long x) { return 3 * x; }
+/* volatile, so that the calls stay calls through a pointer. */
+static long (*volatile operations[2])(long) = { twice, thrice };
 
 /* An address in the kernel's half; volatile, so no store is folded away. */
 static volatile unsigned long kernel_address = 0xffffffff81000000UL;
@@ -51,6 +65,25 @@ static int ordinary(void)
 	if (pthread_create(&t, NULL, thread, (void *)41L) || pthread_join(t, &result))
 		return 0;
 	return atomic_load(&counter) == 9 && (long)result == 42;
+}
+
+/* Reads of constants, data, heap and stack, and calls through pointers. */
+static int ordinary_reads(volatile int index)
+{
+	int numbers[6] = { 5, 3, 9, 1, 4, 2 };
+	char copy[16];
+	long sum = 0;
+
+	for (int i = 0; i < 8; i++)
+		sum += primes[(i + index) & 7];
+	sum += strlen(words[index & 3]);
+	memcpy(copy, words[(index + 1) & 3], 4);
+	qsort(numbers, 6, sizeof(numbers[0]), by_value);
+	sum += numbers[0] + numbers[5] + copy[0];
+	sum += operations[index & 1](10) + operations[(index + 1) & 1](10);
+	sum += data[index & 1] + local[index & 7];
+	/* local[1] is the 9 that ordinary() left there. */
+	return sum == 77 + 3 + 1 + 9 + 't' + 20 + 30 + 2 + 9;
 }
 
 static void report(const char *what, void (*attempt)(void))
@@ -89,6 +122,23 @@ static void update(void)
 	atomic_fetch_add((atomic_long *)kernel_address, 1);
 }
 
+static void load(void)
+{
+	volatile long seen = *(volatile long *)kernel_address;
+
+	(void)seen;
+}
+
+static void copy_from(void)
+{
+	memcpy(zeroed, (void *)kernel_address, 64);
+}
+
+static void call(void)
+{
+	((void (*)(void))kernel_address)();
+}
+
 /* A write that starts in the program's memory and runs into the kernel's. */
 static void wrap(void)
 {
@@ -104,6 +154,10 @@ int main(void)
 	report("copy to kernel memory", copy);
 	report("atomic update of kernel memory", update);
 	report("fill running off the end of the address space", wrap);
+	printf("enforce: ordinary reads and calls %s\n", ordinary_reads(1) ? "ok" : "FAIL");
+	report("read of kernel memory", load);
+	report("copy from kernel memory", copy_from);
+	report("call into the kernel through a pointer", call);
 	printf("enforce: done\n");
 	return 0;
 }

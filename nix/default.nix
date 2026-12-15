@@ -90,7 +90,7 @@ rec {
           for f in ${projectedPlain}/*; do
             [ "$(basename "$f")" = module.bc ] || cp -r "$f" $out/
           done
-          llvm-dis -o - ${projectedPlain}/module.bc | nixamura-enforce stores | llvm-as -o $out/module.bc
+          llvm-dis -o - ${projectedPlain}/module.bc | nixamura-enforce ${lib.concatStringsSep " " (lib.unique config.nixamura.enforce)} | llvm-as -o $out/module.bc
         '';
   projectedPlain =
     if !sourceForm then

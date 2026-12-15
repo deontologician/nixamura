@@ -99,7 +99,13 @@
     };
 
     enforce = lib.mkOption {
-      type = lib.types.listOf (lib.types.enum [ "stores" ]);
+      type = lib.types.listOf (
+        lib.types.enum [
+          "stores"
+          "loads"
+          "calls"
+        ]
+      );
       default = [ ];
       description = ''
         With sourceForm: checks compiled into the programs, in place of
@@ -109,10 +115,20 @@
         writes memory through a pointer, a test that all of the write lies
         in the lower half of the address space or in the image's range of
         program data; a write anywhere else stops the program with an
-        invalid instruction (SIGILL). Inline assembly and code that was
-        machine code when the package was built are not checked, and
-        control flow is not: this stops a stray store in C, not code that
-        sets out to get around it. It cannot be combined with
+        invalid instruction (SIGILL).
+
+        `loads`: the same before every instruction that reads memory
+        through a pointer, where a read may also be of the programs' own
+        code and constants and of the initial values of their thread-local
+        variables.
+
+        `calls`: before every call through a pointer, a test that the
+        target is in the image's range of program code.
+
+        Inline assembly and code that was machine code when the package
+        was built are not checked, and neither are returns and jumps: this
+        stops a stray pointer in C or C++, not code that sets out to get
+        around it. It cannot be combined with
         `separatePlugins` or `machineCodePrograms`, whose separately
         compiled and carried code would run unchecked.
       '';
