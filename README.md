@@ -737,13 +737,10 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-`checks.source-cxx`, `checks.smp` and `checks.smp-source` pass on this
-tree. The other 18 QEMU checks and the
-tools' unit tests (`nix-build -A checks`) last passed together on the
-commit before exceptions were added, which changed the kernel patch and
-the start code every linked-in program gets; they have not been run again
-since, and neither have the 21 modules of the ELF-form corpus (`smoke`),
-which last passed before Go programs were taken into source form.
+All 22 QEMU checks and the tools' unit tests (`nix-build -A checks`)
+pass together on this tree, in one run that exited 0. The 21 modules of
+the ELF-form corpus (`smoke`) have not been run again since Go programs
+were taken into source form.
 
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All pass the same protocol
