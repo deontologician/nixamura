@@ -577,6 +577,17 @@ space only. Calls that need the caller's saved registers (`clone`,
 delivers signals or reschedules after a call, still go through the
 `syscall` instruction.
 
+That last path comes in under a number of its own, 1023, which is no call:
+it hands the kernel's exit code the call that just finished. It used to
+pass through the kernel's entry work like a call, and so a seccomp filter
+was asked about number 1023 whenever the call that installed the filter
+ended with a reschedule pending. OpenSSH's `sshd-auth` died of SIGSYS that
+way, now and then, and the corpus did not see it for as long as the probe
+got its banner first, because the banner comes from another process. The
+entry now skips entry work for that number, and the smoke test boots with
+`print-fatal-signals` and fails if any process in the guest dies of a
+crash signal, answered probe or not.
+
 **Call sites.** A call that passes constants gets a kernel entry of its
 own. After musl's forwarding functions are inlined, `nixamura ir-sites`
 looks at every `nxm_sys()` call in the module: where the number and at
