@@ -17,6 +17,7 @@ console=$work/console.log
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
   -kernel "$image" \
+  -append "console=ttyS0 print-fatal-signals=1" \
   -netdev "user,id=n0,hostfwd=$proto:127.0.0.1:$port-:$guest_port" \
   -device virtio-net-pci,netdev=n0 2>/dev/null &
 qemu_pid=$!
@@ -36,4 +37,11 @@ until answer=$(nixamura probe 127.0.0.1 "$port" "$probe" 2>"$work/err"); do
   [ "$(date +%s)" -lt "$deadline" ] || fail "$(cat "$work/err") after ${timeout}s"
   sleep 1
 done
-echo "PASS: $name answered after $(($(date +%s) - start))s: $answer"
+# An answer is not enough: sshd sent its banner here while the process that
+# takes over after it died of SIGSYS. The kernel reports every process killed
+# by a signal that means a crash (print-fatal-signals), and none may be.
+sleep 5
+if grep -a "fatal signal" "$console" > "$work/fatal"; then
+  fail "answered ($answer), but a process crashed: $(tr -d '\r' < "$work/fatal" | head -1)"
+fi
+echo "PASS: $name answered after $((($(date +%s) - start) - 5))s: $answer"

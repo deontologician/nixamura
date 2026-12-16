@@ -23,7 +23,29 @@ signal delivery and restarts behave as they do for any other call.
 ---
 --- a/arch/x86/entry/syscall_64.c	2026-12-11 23:16:00.195788134 +0000
 +++ b/arch/x86/entry/syscall_64.c	2026-12-11 23:16:00.216724317 +0000
-@@ -108,7 +108,17 @@
+@@ -100,7 +100,20 @@
+ 		nr = nxm_sc_generic[special];
+ 		regs->orig_ax = nr;
+ 	}
+-	nr = syscall_enter_from_user_mode(regs, nr);
++	if (IS_ENABLED(CONFIG_NIXAMURA_BUILTIN) && nr == NXM_SYS_WORK) {
++		/*
++		 * nixamura: not a call (see below), so nothing that judges or
++		 * records calls on entry may see it. A seccomp filter would
++		 * otherwise be asked about this number, by the very call that
++		 * installed the filter if that call ended with work pending.
++		 */
++		enter_from_user_mode(regs);
++		instrumentation_begin();
++		local_irq_enable();
++		instrumentation_end();
++	} else {
++		nr = syscall_enter_from_user_mode(regs, nr);
++	}
+ 
+ 	instrumentation_begin();
+ 
+@@ -108,7 +121,17 @@
  	if (nxm_tracing())
  		nxm_trace(regs, nr, special);
  
