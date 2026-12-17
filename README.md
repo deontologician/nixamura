@@ -777,16 +777,17 @@ does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
 All 22 QEMU checks and the tools' unit tests (`nix-build -A checks`)
-passed together in one run that exited 0, and so did the 18 modules below.
-Two changes came after that run and have not been through it yet: the
-set's linker reads a library named in a `--format=binary` link in the
-default format (which gives every package a new hash), and the alignment
-of the image's thread-local segment follows its variables. The 21 modules of
-the ELF-form corpus (`smoke`) have not been run again since Go programs
-were taken into source form.
+passed together in one run that exited 0, on the tree that has the
+seccomp fix and the stricter smoke test described above, and so did the 19
+modules below, five of them again with all three checks compiled in and
+again with store checks alone. gitea's image failed once in that run when
+the disk filled during its kernel link and passed when built again with
+space free. Not run on this tree: the 21 modules of the ELF-form corpus
+(`smoke`), which have not been run since Go programs were taken into
+source form, and `nix flake check`.
 
 Stock modules in source form, each as nixpkgs ships it and with every
-program of its closure linked into the kernel. All 18 pass the same
+program of its closure linked into the kernel. All 19 pass the same
 protocol probe as in ELF form, on this tree, in one run after the full
 check set.
 
@@ -801,6 +802,7 @@ check set.
 | tor | 237 | `smoke-source-separate` |
 | mosquitto | 232 | `smoke-source-separate` |
 | openssh | 241 | `smoke-source-separate` |
+| knot | 239 | `smoke-source-separate` |
 | coredns | 15 | `smoke-source` |
 | nats | 15 | `smoke-source-carried` |
 | caddy | 15 | `smoke-source-carried` |
@@ -822,10 +824,10 @@ header or declaration each, in their own sources) and redis calls `gcc`
 by name for its test modules. None of these is patched here: the packages are taken as nixpkgs builds
 them, and that set is less exercised than the default one. PostgreSQL
 stops in its configure step (the cross-built Perl has no shared libperl
-for PL/Perl; `nix-build -A source-tests.postgresql`). That is four of the fourteen C and C++ services tried; nine pass. All nine
+for PL/Perl; `nix-build -A source-tests.postgresql`). That is four of the fourteen C and C++ services tried; ten pass. All nine
 Go services of the corpus pass.
 
-knot stopped one package short in that run: its dependency xdp-tools
+knot stopped one package short in an earlier run: its dependency xdp-tools
 embeds BPF objects with a link in `--format=binary`, the set's compiler
 driver adds `-lunwind` to every link after the package's arguments, and
 the linker embeds that library as data too, twice, under one symbol name.
@@ -833,8 +835,11 @@ The set's linker (`source/ld.sh`) now reads a library asked for by name in
 the default format whatever the format in force, for every package alike.
 knot also has a thread-local variable aligned to 128 bytes where the image
 assumed 64 at most; the alignment now comes from the linker. With both,
-tried apart from the tree, knot (239 programs, `smoke-source-separate`)
-boots and answers; it has not yet been built from the tree itself.
+knot builds from the tree, boots and answers.
+
+The largest link in the run, dnsmasq with all three checks, reached about
+11.3 GB of the 15 GB machine; an earlier attempt at the same link was
+killed for memory.
 
 A rule for redis's case was tried and taken out again: with `gcc` and
 `g++` on every package's PATH as names for the set's compiler, redis
