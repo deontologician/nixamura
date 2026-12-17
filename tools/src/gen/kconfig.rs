@@ -87,6 +87,12 @@ pub fn kernel_config(
         .ok_or("network.interface.prefixLength is not between 0 and 32")?;
     let mut params = vec!["console=ttyS0".to_string()];
     params.extend(facts.get("kernelParams").map(Json::items).unwrap_or_default().iter().map(py::to_str));
+    // With a block layer the kernel looks for a root device to mount unless
+    // the initramfs holds the program rdinit= names. PID 1 is in the kernel
+    // here and there is no such program, so name a path that is always there.
+    if facts.get("volumes").map(Json::items).is_some_and(|v| !v.is_empty()) {
+        params.push("rdinit=/".to_string());
+    }
     let cmdline = format!(
         "{} ip={}::{}:{}::{}:off",
         params.join(" "),
@@ -141,9 +147,35 @@ pub fn kernel_config(
     need("TTY", "y", &format!("{platform}: serial console"));
     need("SERIAL_8250", "y", &format!("{platform}: serial console"));
     need("SERIAL_8250_CONSOLE", "y", &format!("{platform}: serial console"));
-    need("PCI", "y", &format!("{platform}: virtio over PCI"));
     need("VIRTIO_MENU", "y", platform);
-    need("VIRTIO_PCI", "y", &format!("{platform}: virtio over PCI"));
+    match py::to_str(facts.at("platform")?).as_str() {
+        "qemu-x86_64" => {
+            need("PCI", "y", &format!("{platform}: virtio over PCI"));
+            need("VIRTIO_PCI", "y", &format!("{platform}: virtio over PCI"));
+        }
+        "firecracker-x86_64" => {
+            // Firecracker's devices are virtio over MMIO. It describes them
+            // in ACPI tables, and in its older way of booting as
+            // `virtio_mmio.device=` parameters with the processors in an
+            // MP table; the image takes either.
+            need("VIRTIO_MMIO", "y", &format!("{platform}: virtio over MMIO"));
+            need("ACPI", "y", &format!("{platform}: devices are described in ACPI tables"));
+            need("PCI", "y", &format!("{platform}: ACPI does not initialize without it"));
+            need("VIRTIO_MMIO_CMDLINE_DEVICES", "y", &format!("{platform}: devices named on the command line"));
+            need("X86_MPPARSE", "y", &format!("{platform}: the firmware's table of processors"));
+            need("HYPERVISOR_GUEST", "y", &format!("{platform}: the KVM clock"));
+            need("PARAVIRT", "y", &format!("{platform}: the KVM clock"));
+            need("KVM_GUEST", "y", &format!("{platform}: the KVM clock"));
+            // The host asks the guest to stop by a Ctrl-Alt-Del on the
+            // keyboard controller.
+            need("INPUT", "y", &format!("{platform}: the host's request to stop"));
+            need("INPUT_KEYBOARD", "y", &format!("{platform}: the host's request to stop"));
+            need("SERIO", "y", &format!("{platform}: the host's request to stop"));
+            need("SERIO_I8042", "y", &format!("{platform}: the host's request to stop"));
+            need("KEYBOARD_ATKBD", "y", &format!("{platform}: the host's request to stop"));
+        }
+        other => return Err(format!("platform {other} has no device set")),
+    }
     need("NETDEVICES", "y", &format!("{platform}: virtio-net"));
     need("NET_CORE", "y", &format!("{platform}: virtio-net"));
     need("VIRTIO_NET", "y", &format!("{platform}: virtio-net"));
@@ -185,6 +217,14 @@ pub fn kernel_config(
     need("SYSFS", "y", "residual init mounts /sys");
     need("SHMEM", "y", "root filesystem is tmpfs");
     need("TMPFS", "y", "root filesystem is tmpfs");
+
+    for volume in facts.get("volumes").map(Json::items).unwrap_or_default() {
+        let why = format!("fileSystems.\"{}\"", py::to_str(volume.at("mountPoint")?));
+        need("BLOCK", "y", &why);
+        need("BLK_DEV", "y", &why);
+        need("VIRTIO_BLK", "y", &why);
+        need("EXT4_FS", "y", &why);
+    }
 
     need("NET", "y", "networking.interfaces");
     need("INET", "y", "networking.interfaces: IPv4 address");

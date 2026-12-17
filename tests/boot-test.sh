@@ -12,7 +12,9 @@
 # REQUESTS (how many times to repeat the request), APPEND (extra kernel
 # parameters), REPORTS (wait for this many of the image's own reports after
 # the requests; needs nixamura.report= in APPEND), CONSOLE_OUT (keep the
-# console here).
+# console here), MACHINE (QEMU machine and its options, default pc) and
+# NET_DEVICE (default virtio-net-pci; virtio-net-device on a machine whose
+# devices are virtio over MMIO).
 set -euo pipefail
 
 image=$1
@@ -26,13 +28,13 @@ work=$(mktemp -d)
 console=$work/console.log
 
 "$qemu" \
-  -machine pc,accel=kvm:tcg -cpu max -m 1024 ${SMP:+-smp "$SMP,sockets=$SMP"} \
+  -machine "${MACHINE:-pc},accel=kvm:tcg" -cpu max -m 1024 ${SMP:+-smp "$SMP,sockets=$SMP"} \
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
   -kernel "$image" \
   ${APPEND:+-append "$APPEND"} \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" \
-  -device virtio-net-pci,netdev=n0 &
+  -device "${NET_DEVICE:-virtio-net-pci},netdev=n0" &
 qemu_pid=$!
 trap 'kill "$qemu_pid" 2>/dev/null || true' EXIT
 

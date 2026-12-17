@@ -155,7 +155,15 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let etc_files = rootfs::emit_etc(&facts, &services, &outdir)?;
     let directories = facts.get("directories").map(Json::items).unwrap_or_default();
     let (initramfs, stats) =
-        rootfs::emit_initramfs_list(&services, &store_paths, &etc_files, &outdir, facts.get("links"), directories)?;
+        rootfs::emit_initramfs_list(
+            &services,
+            &store_paths,
+            &etc_files,
+            &outdir,
+            facts.get("links"),
+            directories,
+            facts.get("volumes").map(Json::items).unwrap_or_default(),
+        )?;
     let syscalls = args.syscalls.as_deref().map(read_json).transpose()?;
     let syscalls = syscalls.as_ref();
     // Programs that carry the bitcode of their link, which the projection

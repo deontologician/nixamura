@@ -80,6 +80,30 @@ static inline void __init nxm_mkdir(const char *path, umode_t mode)
 	init_chmod(path, mode);
 }
 
+/*
+ * Mount a disk on a directory of the image. The filesystem's root takes the
+ * owner and mode of the directory it covers, so a disk formatted by anyone
+ * serves the service the directory was made for.
+ */
+static inline void __init nxm_volume(const char *device, const char *target,
+				     const char *fstype, unsigned long flags)
+{
+	struct kstat covered;
+	int err = init_stat(target, &covered, 0);
+
+	if (err)
+		panic("nixamura: %s is not in the image (%d)", target, err);
+	err = init_mount(device, target, fstype, flags, NULL);
+	if (err)
+		panic("nixamura: mount %s (%s) on %s failed (%d)", device,
+		      fstype, target, err);
+	if (flags & MS_RDONLY)
+		return;
+	init_chown(target, from_kuid(&init_user_ns, covered.uid),
+		   from_kgid(&init_user_ns, covered.gid), 0);
+	init_chmod(target, covered.mode & 07777);
+}
+
 /* Limit<NAME>=: inherited by everything the service execs or forks. */
 static inline void nxm_rlimit(unsigned int resource, unsigned long soft,
 			      unsigned long hard)

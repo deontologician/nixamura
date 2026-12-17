@@ -938,8 +938,9 @@ let
       statement =
         "Nothing configured outside those services affects them. /bin/sh, /usr/bin/env, declared "
         + "users and groups, the /etc entries the configuration adds to a bare system or nixamura.etc lists, and tmpfiles "
-        + "directories owned by the services' users are carried; other /etc files, sysctls, other "
-        + "tmpfiles rules, extra mounts, PAM and security wrappers are not.";
+        + "directories owned by the services' users are carried, and so is every filesystem on a disk "
+        + "(fileSystems entries with a /dev device, other than the root); other /etc files, sysctls, other "
+        + "tmpfiles rules, mounts that are not on a disk, PAM and security wrappers are not.";
       source = "the rest of the NixOS configuration";
       guard = "none";
     }
@@ -1009,6 +1010,42 @@ let
     ++ optional (fw.extraPackages != [ ]) "networking.firewall.extraPackages is not supported"
   );
 
+  # Disks. A fileSystems entry on a block device, other than the root (which
+  # is the image itself), is state that outlives the image: it is mounted
+  # before any service starts, or the build fails.
+  diskMounts = lib.sort (a: b: a.mountPoint < b.mountPoint) (
+    builtins.filter (f: f.mountPoint != "/" && hasPrefix "/dev/" (toString f.device)) (
+      builtins.attrValues config.fileSystems
+    )
+  );
+  volumeFlags = {
+    defaults = [ ];
+    rw = [ ];
+    ro = [ "MS_RDONLY" ];
+    noatime = [ "MS_NOATIME" ];
+    nodev = [ "MS_NODEV" ];
+    nosuid = [ "MS_NOSUID" ];
+    noexec = [ "MS_NOEXEC" ];
+  };
+  volumeOptions = f: builtins.filter (o: !(hasPrefix "x-" o)) (lib.unique f.options);
+  volumes = map (f: {
+    inherit (f) mountPoint device fsType;
+    flags = lib.unique (concatMap (o: volumeFlags.${o} or [ ]) (volumeOptions f));
+  }) diskMounts;
+  volumeProblems = concatMap (
+    f:
+    let
+      p = m: "fileSystems.\"${f.mountPoint}\": ${m}";
+    in
+    optional (f.fsType != "ext4") (p "fsType ${f.fsType} is not supported (ext4 is)")
+    ++ optional (builtins.match "/dev/vd[a-z]" (toString f.device) == null) (
+      p "device ${toString f.device} is not supported (a virtio disk, /dev/vda to /dev/vdz, is)"
+    )
+    ++ map (o: p "mount option ${o} is not supported") (
+      builtins.filter (o: !(volumeFlags ? ${o})) (volumeOptions f)
+    )
+  ) diskMounts;
+
   assumptions = systemAssumptions ++ concatMap (s: s.assumptions) services;
   unacknowledged = builtins.filter (a: !(elem a.id cfg.assume)) assumptions;
   stale = builtins.filter (id: !(elem id (map (a: a.id) assumptions))) cfg.assume;
@@ -1025,6 +1062,7 @@ let
     ++ optional (config.networking.defaultGateway == null) "networking.defaultGateway must be set"
     ++ closureProblems
     ++ firewallProblems
+    ++ volumeProblems
     ++ map (n: "nixamura.etc lists '${n}', which is not in environment.etc") (
       builtins.filter (n: !(config.environment.etc ? ${n})) cfg.etc
     )
@@ -1056,7 +1094,7 @@ else
       defaultGateway = config.networking.defaultGateway.address;
       ipv6 = config.networking.enableIPv6;
     };
-    inherit firewall;
+    inherit firewall volumes;
     services = map (s: s.carried) services;
     roots = cfg.services;
     # Paths every NixOS program may assume, as symlinks into the store.

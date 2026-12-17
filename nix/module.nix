@@ -233,11 +233,18 @@
     };
 
     platform = lib.mkOption {
-      type = lib.types.enum [ "qemu-x86_64" ];
+      type = lib.types.enum [
+        "qemu-x86_64"
+        "firecracker-x86_64"
+      ];
       default = "qemu-x86_64";
       description = ''
         The machine the image runs on. It fixes the device set: for
-        qemu-x86_64, one virtio-net PCI device and a 16550 serial console.
+        qemu-x86_64, one virtio-net PCI device and a 16550 serial console;
+        for firecracker-x86_64, virtio devices over MMIO (found through
+        ACPI, or named on the command line), the same serial console, the
+        KVM clock and the keyboard controller Firecracker uses to ask the
+        guest to stop. QEMU's `microvm` machine has that device set too.
       '';
     };
   };

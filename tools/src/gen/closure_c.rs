@@ -45,7 +45,8 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, "/*");
     w!(out, " * Boot-time setup. Runs once, before init memory is freed. The directory");
     w!(out, " * tree, including each service's runtime, log and cache directories, is");
-    w!(out, " * already in the image, so only the kernel filesystems are mounted here.");
+    w!(out, " * already in the image, so only the kernel filesystems and the configuration's");
+    w!(out, " * disks are mounted here.");
     w!(out, " */");
     w!(out, "static int __init nixamura_setup(void)");
     w!(out, "{{");
@@ -57,6 +58,17 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, "\tnxm_mount(\"devpts\", \"/dev/pts\", \"devpts\", MS_NOSUID | MS_NOEXEC);");
     w!(out, "\tnxm_mkdir(\"/dev/shm\", 01777);");
     w!(out, "\tnxm_mount(\"tmpfs\", \"/dev/shm\", \"tmpfs\", MS_NOSUID | MS_NODEV);");
+    for volume in facts.get("volumes").map(Json::items).unwrap_or_default() {
+        let flags: Vec<String> = volume.at("flags")?.items().iter().map(py::to_str).collect();
+        w!(
+            out,
+            "\tnxm_volume({}, {}, {}, {});",
+            c_string(&py::to_str(volume.at("device")?)),
+            c_string(&py::to_str(volume.at("mountPoint")?)),
+            c_string(&py::to_str(volume.at("fsType")?)),
+            if flags.is_empty() { "0".to_string() } else { flags.join(" | ") }
+        );
+    }
     w!(out, "\treturn 0;");
     w!(out, "}}");
     w!(out, "late_initcall_sync(nixamura_setup);");

@@ -57,7 +57,19 @@ let
       ./tests/appliance-source.nix
       { nixamura.cpus = 2; }
     ]).config.system.build.nixamura;
+  # The appliance for Firecracker's device set: virtio over MMIO.
+  firecracker =
+    (evalNixos [
+      ./appliance/configuration.nix
+      { nixamura.platform = "firecracker-x86_64"; }
+    ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
+  volumeTest = (evalNixos [ ./tests/volume.nix ]).config.system.build.nixamura;
+  volumeFirecracker =
+    (evalNixos [
+      ./tests/volume.nix
+      { nixamura.platform = "firecracker-x86_64"; }
+    ]).config.system.build.nixamura;
   forkingTest = (evalNixos [ ./tests/forking.nix ]).config.system.build.nixamura;
   fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
   benchTest = (evalNixos [ ./tests/bench.nix ]).config.system.build.nixamura;
@@ -278,6 +290,11 @@ in
   inherit appliance;
   ring0-image = ring0.image;
   smp-image = smp.image;
+  firecracker-image = firecracker.image;
+  volume-image = volumeTest.image;
+  volume-firecracker-image = volumeFirecracker.image;
+  firecracker-run = firecracker.runFirecracker;
+  volume-firecracker-run = volumeFirecracker.runFirecracker;
   smp-source-image = smpSource.image;
   bench-image = benchTest.image;
   bench-ring0-image = benchRing0.image;
@@ -354,6 +371,18 @@ in
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
     # The appliance on two CPUs, in both forms.
+    # The Firecracker platform on QEMU's microvm machine, which has the same
+    # devices and runs without KVM: found through ACPI, then the older way,
+    # named on the command line.
+    firecracker = pkgs.runCommand "nixamura-firecracker-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
+      MACHINE=microvm NET_DEVICE=virtio-net-device bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee $out
+      MACHINE=microvm,acpi=off NET_DEVICE=virtio-net-device PORT=18081 bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
+    '';
+    volume = pkgs.runCommand "nixamura-volume-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs ]; } ''
+      bash ${./tests/volume-test.sh} ${volumeTest.image}/bzImage | tee $out
+      MACHINE=microvm NET_DEVICE=virtio-net-device BLK_DEVICE=virtio-blk-device \
+        bash ${./tests/volume-test.sh} ${volumeFirecracker.image}/bzImage | tee -a $out
+    '';
     smp = pkgs.runCommand "nixamura-smp-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
       SMP=2 REQUESTS=40 APPEND="loglevel=7" bash ${./tests/boot-test.sh} ${smp.image}/bzImage ${./tests/expected-response.txt} | tee $out
     '';

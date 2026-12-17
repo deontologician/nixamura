@@ -303,7 +303,7 @@ nix-build -A image          # the specialized image: result/bzImage
 $(nix-build -A run)/bin/nixamura-run   # boot it; then: curl http://127.0.0.1:8080/
 nix-build -A residual       # just the generated source, to read
 nix-build -A baseline-vm    # the same appliance as stock NixOS, for comparison
-nix-build -A checks         # tool unit tests plus 18 QEMU boot tests
+nix-build -A checks         # tool unit tests plus 24 QEMU boot tests
 ```
 
 The flake equivalents are `nix build path:.#image`, `nix flake check path:.`
@@ -311,6 +311,66 @@ and so on. The `path:` prefix is needed because this repository uses SHA-256
 object ids, which Nix 2.34 cannot read through its git fetcher.
 
 Building the image takes about five minutes from scratch on four cores.
+
+## The image as the thing you deploy
+
+The aim this is being pushed toward: the unit you ship is a VM image built
+from a configuration, where today it would be a container image, and the
+assumed place to run it is Firecracker under Kubernetes. The VM is the
+isolation boundary. What is here so far, and what is not:
+
+**A Firecracker platform.** `nixamura.platform = "firecracker-x86_64"`
+builds the kernel for Firecracker's device set: virtio over MMIO, found
+through ACPI or named on the command line, the 8250 console, the KVM clock,
+and the i8042 keyboard controller Firecracker uses to ask a guest to stop.
+PCI and the PCI virtio transport stay only on `qemu-x86_64`. The level-2
+snapshot boot uses the emulated machine that has the platform's devices.
+
+**Disks.** A `fileSystems` entry on a `/dev/vd*` device, other than `/`,
+becomes a volume: the kernel gets a block layer, the virtio block driver and
+ext4, and the generated init mounts the disk before any service starts and
+gives its root directory the owner and mode the configuration gives the
+mount point. Anything else there fails the build (another filesystem type, a
+device that is not `/dev/vd[a-z]`, a mount option the init does not carry).
+The root filesystem stays in memory and is the image's own; state is only
+what a volume holds.
+
+```nix
+fileSystems."/var/lib/postgresql" = { device = "/dev/vda"; fsType = "ext4"; };
+```
+
+**A launcher.** `config.system.build.nixamura.runFirecracker` is a script
+that writes Firecracker's VM configuration (the image's `vmlinux` as the
+kernel, no root drive, one drive per volume, one network interface, the
+configured CPU count) and starts `firecracker --no-api` with it. The host's
+tap device and the file behind each volume come from the environment
+(`NIXAMURA_TAP`, `NIXAMURA_DISK_vda`, ...).
+
+What has been run: this container has no KVM, so Firecracker itself has
+never started one of these images. `checks.firecracker` boots the example
+appliance built for the Firecracker platform on QEMU's `microvm` machine,
+which has the same kind of devices, once finding them through ACPI and once
+from the command line, and requires the baseline's responses.
+`checks.volume` formats a disk outside the image, boots a service that
+counts its boots in a file on it, cuts the power, boots again and requires
+the count to be 2 and the directory to be the service's, on `pc` and on
+`microvm`. The launcher's script has been generated and read, not run.
+
+Not there yet:
+
+- Nothing connects this to Kubernetes. That needs a containerd runtime that
+  takes one of these images as a pod and starts it with the pod's network
+  and volumes; Kata's Firecracker support runs containers inside a generic
+  guest, which is a different shape.
+- Stopping is a power cut. Firecracker's stop request reaches the kernel but
+  no service is told to stop first.
+- The guest's address is fixed at build time (`ip=` on the built-in command
+  line; a later `ip=` from the host overrides it). There is no channel for
+  secrets or other values known only at start.
+- A volume mounted above a service's state directory starts empty, so a
+  directory the service expects inside it is missing on first boot.
+- No measurement against a container or a Kata guest: boot time, memory per
+  instance and density all need a KVM host.
 
 ## The same configuration gives the same image
 
@@ -802,6 +862,12 @@ space free. Not run on this tree: the 21 modules of the ELF-form corpus
 (`smoke`), which have not been run since Go programs were taken into
 source form, and `nix flake check`.
 
+The Firecracker platform and volumes came after that run. They add a
+function to the generated init's header and options to the generator, so
+every image is built anew from this tree. On this tree
+`checks.firecracker` and `checks.volume` have passed; the rest of the check
+set and the modules are being run again.
+
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All 19 pass the same
 protocol probe as in ELF form, on this tree, in one run after the full
@@ -1210,6 +1276,13 @@ tests/               QEMU boot tests and their closures
   two and three calls above libc's wrapper. Requires the calls to arrive at
   the kernel entries made for exactly those constants, and an exception
   thrown beneath the copied functions to unwind through them.
+- `checks.firecracker`: the example appliance built for the Firecracker
+  platform, on QEMU's `microvm` machine with ACPI and without. Requires the
+  baseline's responses both times.
+- `checks.volume`: a service that counts its boots in a file on a disk,
+  booted twice with a power cut between, on `pc` and on `microvm`. Requires
+  the count to carry over and the mounted directory to have the owner and
+  mode the configuration gives it.
 - `checks.restart`: a closure whose only service exits after every request.
   Requires three answers from three different pids plus the supervisor's
   restart messages on the console.

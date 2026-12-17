@@ -235,6 +235,13 @@ rec {
   # here, in an emulator, with recording switched on; it is given time to
   # start its units, then whatever nixamura.snapshot.exercise does to it,
   # and what it recorded is read off its console.
+  # The emulated machine that has the platform's devices: QEMU's microvm
+  # carries virtio over MMIO as Firecracker does.
+  emulated =
+    if factsAttrs.platform == "firecracker-x86_64" then
+      { machine = "microvm"; net = "virtio-net-device"; }
+    else
+      { machine = "pc"; net = "virtio-net-pci"; };
   snap = config.nixamura.snapshot;
   forwards = lib.imap0 (i: port: {
     guest = port;
@@ -252,14 +259,14 @@ rec {
       ''
         console=$PWD/console.log
         qemu-system-x86_64 \
-          -machine pc,accel=kvm:tcg -cpu max -m 1024 \
+          -machine ${emulated.machine},accel=kvm:tcg -cpu max -m 1024 \
           -nodefaults -no-reboot -display none -serial "file:$console" \
           -kernel ${image1}/bzImage \
           -append "loglevel=7 nixamura.snapshot=${toString snap.period}" \
           -netdev "user,id=n0${
             lib.concatMapStrings (f: ",hostfwd=tcp:127.0.0.1:${toString f.host}-:${toString f.guest}") forwards
           }" \
-          -device virtio-net-pci,netdev=n0 &
+          -device ${emulated.net},netdev=n0 &
         qemu=$!
         trap 'kill $qemu 2>/dev/null || true' EXIT
         blocks() { grep -c 'nixamura-snapshot: end' "$console" || true; }
@@ -306,14 +313,14 @@ rec {
         boot() {
           console=$PWD/$1.log
           qemu-system-x86_64 \
-            -machine pc,accel=tcg -cpu max -m 1024 -icount shift=0 \
+            -machine ${emulated.machine},accel=tcg -cpu max -m 1024 -icount shift=0 \
             -nodefaults -no-reboot -display none -serial "file:$console" \
             -kernel ${image}/bzImage \
             -append "loglevel=7 nixamura.measure=1 nixamura.report=${toString snap.period} $2" \
             -netdev "user,id=n0${
               lib.concatMapStrings (f: ",hostfwd=tcp:127.0.0.1:${toString f.host}-:${toString f.guest}") forwards
             }" \
-            -device virtio-net-pci,netdev=n0 &
+            -device ${emulated.net},netdev=n0 &
           qemu=$!
           reports() { grep -c 'nixamura: specialized calls:' "$console" || true; }
           wait_reports() {
@@ -672,11 +679,53 @@ rec {
   # 127.0.0.1:$NIXAMURA_PORT (default 8080).
   run = pkgs.writeShellScriptBin "nixamura-run" ''
     exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 \
-      -machine pc,accel=kvm:tcg -cpu max -m ''${NIXAMURA_MEM:-1024} \
+      -machine ${emulated.machine},accel=kvm:tcg -cpu max -m ''${NIXAMURA_MEM:-1024} \
       -nodefaults -no-reboot -display none -serial stdio \
       -kernel ${image}/bzImage \
       -netdev user,id=n0,hostfwd=tcp:127.0.0.1:''${NIXAMURA_PORT:-8080}-:80 \
-      -device virtio-net-pci,netdev=n0 \
+      -device ${emulated.net},netdev=n0 \
       "$@"
   '';
+
+  # What a Firecracker host needs besides the image: the VM's shape, as the
+  # configuration fixes it. The image is the kernel; there is no root drive.
+  # Each volume is a drive in the order the guest names them (/dev/vda,
+  # /dev/vdb, ...), and its file on the host is the launcher's to say.
+  firecrackerSpec = {
+    kernel = "${image}/vmlinux";
+    vcpus = config.nixamura.cpus;
+    volumes = map (v: {
+      inherit (v) device mountPoint;
+      readOnly = lib.elem "MS_RDONLY" v.flags;
+    }) (lib.sort (a: b: a.device < b.device) factsAttrs.volumes);
+    interface = factsAttrs.network.interface.name;
+  };
+
+  # Start the image under Firecracker without its API socket.
+  #   NIXAMURA_TAP      host tap device for the guest's interface (default tap0)
+  #   NIXAMURA_MEM      MiB of memory (default 1024)
+  #   NIXAMURA_DISK_vda file or block device behind /dev/vda, one per volume
+  # Extra arguments go to firecracker.
+  runFirecracker =
+    assert lib.assertMsg (factsAttrs.platform == "firecracker-x86_64")
+      "nixamura: runFirecracker needs nixamura.platform = \"firecracker-x86_64\"";
+    pkgs.writeShellScriptBin "nixamura-firecracker" ''
+      set -eu
+      conf=$(mktemp)
+      trap 'rm -f "$conf"' EXIT
+      drives=
+      ${lib.concatMapStrings (v: let id = lib.removePrefix "/dev/" v.device; in ''
+        path=''${NIXAMURA_DISK_${id}:?set NIXAMURA_DISK_${id} to the file behind ${v.device} (${v.mountPoint})}
+        drives="$drives''${drives:+,}{\"drive_id\":\"${id}\",\"path_on_host\":\"$path\",\"is_root_device\":false,\"is_read_only\":${lib.boolToString v.readOnly}}"
+      '') firecrackerSpec.volumes}
+      cat > "$conf" <<EOF
+      {
+        "boot-source": { "kernel_image_path": "${firecrackerSpec.kernel}" },
+        "drives": [$drives],
+        "network-interfaces": [ { "iface_id": "${firecrackerSpec.interface}", "host_dev_name": "''${NIXAMURA_TAP:-tap0}" } ],
+        "machine-config": { "vcpu_count": ${toString firecrackerSpec.vcpus}, "mem_size_mib": ''${NIXAMURA_MEM:-1024} }
+      }
+      EOF
+      ''${FIRECRACKER:-firecracker} --no-api --config-file "$conf" "$@"
+    '';
 }
