@@ -138,15 +138,16 @@ footer { border-top: 1px solid var(--rule); padding: 1.5rem 0 3rem; font: 400 0.
 <div class="wrap">
   <header class="top">
     <strong>NIXAMURA</strong>
-    <span>experimental &middot; Linux 6.18 &middot; x86-64 &middot; QEMU</span>
+    <span>experimental &middot; Linux 6.18 &middot; x86-64 &middot; QEMU, Firecracker device set</span>
   </header>
 
   <div class="hero">
     <div class="lede">
-      <p class="tag">A compiler from NixOS configurations to single boot images</p>
+      <p class="tag">A compiler from NixOS configurations to VM images you deploy</p>
       <h1>Your NixOS config and the kernel, compiled as <em>one program</em>.</h1>
       <p>Nixamura takes a NixOS configuration that runs a fixed set of services and builds one bootable file. The Linux kernel and the services are linked together and optimized as a whole, and the parts of the kernel that those services can never reach are left out.</p>
       <p>You keep writing ordinary NixOS modules. The build either produces an image that behaves like the stock system for those services, or it fails and tells you what it could not carry over.</p>
+      <p>The image is meant to be the thing you ship, where today you would ship a container: a small VM that is one appliance, with the VM as its isolation boundary.</p>
     </div>
 
     <div class="maps" role="img" aria-label="Left: a stock NixOS system as separate layers, with a boundary between programs and a general-purpose kernel that is mostly unused. Right: one image in which programs, C library and the needed parts of the kernel are a single linked block.">
@@ -235,6 +236,14 @@ footer { border-top: 1px solid var(--rule); padding: 1.5rem 0 3rem; font: 400 0.
         <p>With a service linked into the kernel, the optimizer sees both sides of each call. A trivial system call measured here takes about a third of the instructions it takes across the usual boundary.</p>
       </div>
       <div>
+        <h3>The same config, the same bytes</h3>
+        <p>An image is a function of the configuration and a pinned nixpkgs. Built twice here, the kernel tree and two images came out byte for byte identical, so what you tested is what runs.</p>
+      </div>
+      <div>
+        <h3>A VM where you would use a container</h3>
+        <p>The kernel can be built for Firecracker's devices, and a disk declared in the configuration is mounted before services start, so state outlives the image. The whole operating system is one file with nothing to assemble at start.</p>
+      </div>
+      <div>
         <h3>No new language to learn</h3>
         <p>The input is a NixOS module you may already have. Stock service modules from nixpkgs are accepted as written, and the image is one more build product of your configuration.</p>
       </div>
@@ -269,9 +278,9 @@ footer { border-top: 1px solid var(--rule); padding: 1.5rem 0 3rem; font: 400 0.
     <span class="addr">0x05 &nbsp;WHAT IT COSTS</span>
     <h2>Trade-offs you should know about first</h2>
     <ul class="costs">
-      <li><b>Isolation is given up on purpose.</b> Services linked into the kernel run with kernel privileges. A bug in one can corrupt the kernel or another service. The configuration has to say it accepts this before the build will proceed.</li>
+      <li><b>Isolation inside the image is given up on purpose.</b> Services linked into the kernel run with kernel privileges. A bug in one can corrupt the kernel or another service in the same image; the VM around it is the boundary. The configuration has to say it accepts this before the build will proceed.</li>
       <li><b>Builds are slow.</b> Every package is compiled from source with a different toolchain, and each image is one very large link. Short build times are not a goal of this project.</li>
-      <li><b>It is a research prototype.</b> It runs under QEMU. Nineteen stock service modules from nixpkgs boot in the fully linked form so far, among them OpenSSH, Tor, HAProxy, dnsmasq and, written in Go, Caddy and CoreDNS; a larger set runs in an earlier form that specializes the kernel around unmodified binaries.</li>
+      <li><b>It is a research prototype.</b> It has only run under QEMU. Images built for Firecracker boot on QEMU's machine with the same kind of devices; Firecracker itself has not started one, nothing connects an image to Kubernetes yet, stopping a VM is a power cut, and there is no way to pass a secret in at start. Nineteen stock service modules from nixpkgs boot in the fully linked form so far, among them OpenSSH, Tor, HAProxy, dnsmasq and, written in Go, Caddy and CoreDNS; a larger set runs in an earlier form that specializes the kernel around unmodified binaries.</li>
       <li><b>Some programs get less.</b> Go code is linked into the kernel as the machine code its compiler produced, so nothing is inlined into it, and a statically linked binary can only ride along as an ordinary executable. A few packages do not compile with the toolchain this needs, and several systemd features are accepted only as stated assumptions that the image does not enforce.</li>
     </ul>
   </div>
@@ -292,6 +301,7 @@ footer { border-top: 1px solid var(--rule); padding: 1.5rem 0 3rem; font: 400 0.
 }
 # build: config.system.build.nixamura.image</code></pre>
     <div class="prose" style="display:flex;flex-direction:column;gap:1rem">
+      <p>Set <code>nixamura.platform = "firecracker-x86_64"</code> for Firecracker's devices, and declare a disk with an ordinary <code>fileSystems</code> entry on <code>/dev/vda</code>.</p>
       <p>For the example appliance in the repository, <code>nix-build -A image</code> builds the image and <code>nix-build -A run</code> gives a script that boots it in QEMU. Flakes are optional; the same module is exported as <code>nixosModules.default</code>.</p>
       <p>The README in the repository has the full list of supported settings, the specialization levels, and every known gap.</p>
     </div>
