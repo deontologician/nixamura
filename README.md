@@ -312,6 +312,22 @@ object ids, which Nix 2.34 cannot read through its git fetcher.
 
 Building the image takes about five minutes from scratch on four cores.
 
+## The same configuration gives the same image
+
+An image is a function of the configuration and the pinned nixpkgs, so two
+builds should give the same bytes. Tried with `nix-build --check`, which
+builds a derivation a second time and compares the result with the first:
+
+| Derivation | Second build |
+| --- | --- |
+| the compiled kernel tree behind the example appliance (956 objects) | identical |
+| the example appliance's image (`image`: LTO link, root filesystem, `bzImage` and `vmlinux`) | identical |
+| a source-form image (`bench-source-image`: a program and its C library in the kernel's link) | identical |
+
+That is one machine building twice in the same store. A second machine has
+not been tried, and neither have the packages the images are made from
+(nixpkgs' own builds, and the source-form set's).
+
 ## More than one CPU
 
 `nixamura.cpus` (default 1) is how many CPUs the image is built for. With
