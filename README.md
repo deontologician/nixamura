@@ -889,35 +889,30 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-The stop path (see "The image as the thing you deploy") is in every image,
-so it changed all of them. On the tree with it, `nix-build -A checks` exits
-0: the tools' unit tests and all 26 QEMU checks, the new `checks.stop` and
-`checks.secret` among them. Of the 19 source-form modules, 18 pass on that
-tree; knot's kernel link was killed for memory in a run made while the
-machine had no swap, and has not been repeated yet. The ELF-form corpus has
-not been rerun on it. The results below are from the tree just before it
-(the one with the Firecracker platform and volumes):
+On the current tree (the one with the stop path and the values given at
+start; see "The image as the thing you deploy"):
 
-- All 24 QEMU checks and the tools' unit tests pass, through
-  `nix-build -A checks` and through `nix flake check path:.`. The first
-  run of the check set left `checks.source-python` unbuilt, because a
-  projection step it depends on failed once with an empty log; the step
-  built when run again, and both commands then exited 0.
-- All 19 source-form modules below pass. Five of them pass again with
-  store checks alone, and again with all three checks compiled in.
+- The tools' unit tests and all 26 QEMU checks pass, through
+  `nix-build -A checks` and through `nix flake check path:.`.
+- All 19 source-form modules below pass.
 - All 21 modules of the ELF-form corpus (`smoke`) pass.
+
+The variants with checks compiled in (`nixamura.enforce`) were not rerun on
+this tree. On the tree before it (the Firecracker platform and volumes, no
+stop path), five modules passed with store checks alone and again with all
+three checks.
+
+knot, like openssh, unbound, mosquitto and tor, is built with
+`separatePlugins`. Without it, its kernel link was killed at 12.5 GB by the
+memory limit of the machine this is developed on, twice.
 
 dnsmasq with all three checks is the largest link here and sits at the edge
 of the 15 GB machine this is developed on. Its kernel link was killed for
-memory twice on this tree before it passed; the build that passed was
+memory twice on the earlier tree before it passed; the build that passed was
 watched at 12.5 GB, with a swap file added to the machine (which it was not
 seen to use) and nothing else running. `nixamura.enforce` cannot be
 combined with `separatePlugins`, which is what brings the larger closures'
 links down, so a machine with less memory cannot build this one.
-
-The modules were built one at a time by a script, and a container restart
-interrupted it partway; the rest were built by a second script from the
-same tree.
 
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All 19 pass the same
