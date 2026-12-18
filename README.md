@@ -962,6 +962,14 @@ knot stopped one package short in an earlier run: its dependency xdp-tools
 embeds BPF objects with a link in `--format=binary`, the set's compiler
 driver adds `-lunwind` to every link after the package's arguments, and
 the linker embeds that library as data too, twice, under one symbol name.
+A one-line change per package is not enough for these, going by two that
+were tried outside this repository. PostgreSQL built without PL/Perl gets
+past configure and then fails making its JIT bitcode, where it runs an
+unwrapped clang that does not find the C library's headers. redis given the
+compiler's name compiles its test modules and then links them with `gcc`
+again. A configuration that wants one of these can carry its fixes itself:
+`nixpkgs.overlays` in the configuration applies to the source-form set.
+
 The set's linker (`source/ld.sh`) now reads a library asked for by name in
 the default format whatever the format in force, for every package alike.
 knot also has a thread-local variable aligned to 128 bytes where the image
