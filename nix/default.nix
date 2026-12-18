@@ -711,6 +711,8 @@ rec {
   #   NIXAMURA_TAP      host tap device for the guest's interface (default tap0)
   #   NIXAMURA_MEM      MiB of memory (default 1024)
   #   NIXAMURA_DISK_vda file or block device behind /dev/vda, one per volume
+  #   NIXAMURA_DIR_vda  or a directory to make that disk from at this start
+  #                     (for a read-only volume of values known only then)
   # Extra arguments go to firecracker.
   runFirecracker =
     assert lib.assertMsg (factsAttrs.platform == "firecracker-x86_64")
@@ -718,10 +720,19 @@ rec {
     pkgs.writeShellScriptBin "nixamura-firecracker" ''
       set -eu
       conf=$(mktemp)
-      trap 'rm -f "$conf" "''${sock:-}"' EXIT
+      made=
+      trap 'rm -f "$conf" "''${sock:-}" $made' EXIT
       drives=
       ${lib.concatMapStrings (v: let id = lib.removePrefix "/dev/" v.device; in ''
-        path=''${NIXAMURA_DISK_${id}:?set NIXAMURA_DISK_${id} to the file behind ${v.device} (${v.mountPoint})}
+        if [ -n "''${NIXAMURA_DIR_${id}:-}" ]; then
+          # A directory given for this start: make the disk from it.
+          path=$(mktemp)
+          made="$made $path"
+          truncate -s $(( $(du -sk "$NIXAMURA_DIR_${id}" | cut -f1) * 2 + 1024 ))K "$path"
+          ${pkgs.e2fsprogs}/bin/mke2fs -q -F -t ext4 -O ^has_journal -d "$NIXAMURA_DIR_${id}" "$path"
+        else
+          path=''${NIXAMURA_DISK_${id}:?set NIXAMURA_DISK_${id} to the file behind ${v.device} (${v.mountPoint}), or NIXAMURA_DIR_${id} to a directory to make it from}
+        fi
         drives="$drives''${drives:+,}{\"drive_id\":\"${id}\",\"path_on_host\":\"$path\",\"is_root_device\":false,\"is_read_only\":${lib.boolToString v.readOnly}}"
       '') firecrackerSpec.volumes}
       # Given no parameters Firecracker adds its own, which turn the serial

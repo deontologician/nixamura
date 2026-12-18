@@ -66,6 +66,7 @@ let
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   volumeTest = (evalNixos [ ./tests/volume.nix ]).config.system.build.nixamura;
   stopTest = (evalNixos [ ./tests/stop.nix ]).config.system.build.nixamura;
+  secretTest = (evalNixos [ ./tests/secret.nix ]).config.system.build.nixamura;
   volumeFirecracker =
     (evalNixos [
       ./tests/volume.nix
@@ -292,6 +293,8 @@ in
   ring0-image = ring0.image;
   smp-image = smp.image;
   stop-image = stopTest.image;
+  secret-image = secretTest.image;
+  secret-run = secretTest.runFirecracker;
   firecracker-image = firecracker.image;
   volume-image = volumeTest.image;
   volume-firecracker-image = volumeFirecracker.image;
@@ -381,6 +384,9 @@ in
       MACHINE=microvm,acpi=off NET_DEVICE=virtio-net-device PORT=18081 bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
       # An address given at start replaces the one the image was built with.
       MACHINE=microvm NET_DEVICE=virtio-net-device PORT=18082 GUEST=10.0.2.77 APPEND="ip=10.0.2.77::10.0.2.2:255.255.255.0::eth0:off" bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
+    '';
+    secret = pkgs.runCommand "nixamura-secret-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs ]; } ''
+      bash ${./tests/secret-test.sh} ${secretTest.image}/bzImage | tee $out
     '';
     stop = pkgs.runCommand "nixamura-stop-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs pkgs.socat ]; } ''
       bash ${./tests/stop-test.sh} ${stopTest.image}/bzImage | tee $out
