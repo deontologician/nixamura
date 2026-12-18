@@ -890,9 +890,11 @@ does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
 The stop path (see "The image as the thing you deploy") is in every image,
-so it changed all of them. On the tree with it, only `checks.stop` has been
-run so far. The results below are from the tree just before it (the one
-with the Firecracker platform and volumes):
+so it changed all of them. On the tree with it, `nix-build -A checks` exits
+0: the tools' unit tests and all 26 QEMU checks, the new `checks.stop` and
+`checks.secret` among them. The module corpus has not been rerun on that
+tree; the results below are from the tree just before it (the one with the
+Firecracker platform and volumes):
 
 - All 24 QEMU checks and the tools' unit tests pass, through
   `nix-build -A checks` and through `nix flake check path:.`. The first
