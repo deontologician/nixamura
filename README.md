@@ -852,21 +852,25 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-All 22 QEMU checks and the tools' unit tests (`nix-build -A checks`)
-passed together in one run that exited 0, on the tree that has the
-seccomp fix and the stricter smoke test described above, and so did the 19
-modules below, five of them again with all three checks compiled in and
-again with store checks alone. gitea's image failed once in that run when
-the disk filled during its kernel link and passed when built again with
-space free. Not run on this tree: the 21 modules of the ELF-form corpus
-(`smoke`), which have not been run since Go programs were taken into
-source form, and `nix flake check`.
+On this tree (the one with the Firecracker platform and volumes), in one
+run of `nix-build -A checks` and then each module on its own:
 
-The Firecracker platform and volumes came after that run. They add a
-function to the generated init's header and options to the generator, so
-every image is built anew from this tree. On this tree
-`checks.firecracker` and `checks.volume` have passed; the rest of the check
-set and the modules are being run again.
+- 23 of the 24 QEMU checks and the tools' unit tests passed.
+  `checks.source-python` was not built: a projection step it depends on
+  failed once with an empty log, and built when run again by itself. The
+  check set is being run again for it.
+- All 19 modules below passed. Five of them passed again with store checks
+  alone, and four of those five with all three checks compiled in.
+- dnsmasq with all three checks did not build: its kernel link was killed
+  for memory. That link needs about 11.3 GB on the 15 GB machine this is
+  developed on; it got through in the run before this one and was killed in
+  the one before that. It is being built again with nothing else running.
+
+A container restart interrupted the run partway; the modules after it were
+built by a second script from the same tree. Not yet run on this tree: the
+21 modules of the ELF-form corpus (`smoke`), which have not been run since
+Go programs were taken into source form, and `nix flake check`. Both are
+queued behind the above.
 
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All 19 pass the same
