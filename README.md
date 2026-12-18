@@ -852,25 +852,28 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-On this tree (the one with the Firecracker platform and volumes), in one
-run of `nix-build -A checks` and then each module on its own:
+On this tree (the one with the Firecracker platform and volumes):
 
-- 23 of the 24 QEMU checks and the tools' unit tests passed.
-  `checks.source-python` was not built: a projection step it depends on
-  failed once with an empty log, and built when run again by itself. The
-  check set is being run again for it.
-- All 19 modules below passed. Five of them passed again with store checks
-  alone, and four of those five with all three checks compiled in.
-- dnsmasq with all three checks did not build: its kernel link was killed
-  for memory. That link needs about 11.3 GB on the 15 GB machine this is
-  developed on; it got through in the run before this one and was killed in
-  the one before that. It is being built again with nothing else running.
+- All 24 QEMU checks and the tools' unit tests pass, through
+  `nix-build -A checks` and through `nix flake check path:.`. The first
+  run of the check set left `checks.source-python` unbuilt, because a
+  projection step it depends on failed once with an empty log; the step
+  built when run again, and both commands then exited 0.
+- All 19 source-form modules below pass. Five of them pass again with
+  store checks alone, and four of those five with all three checks
+  compiled in.
+- All 21 modules of the ELF-form corpus (`smoke`) pass.
+- dnsmasq with all three checks does not build on the machine this is
+  developed on: its kernel link was killed for memory twice on this tree,
+  the second time with nothing else running. The same link got through
+  once on the tree before this one, at about 11.3 GB of the machine's
+  15 GB, and was killed once before that. `nixamura.enforce` cannot be
+  combined with `separatePlugins`, which is what brings the larger
+  closures' links down, so there is no smaller way to build it here.
 
-A container restart interrupted the run partway; the modules after it were
-built by a second script from the same tree. Not yet run on this tree: the
-21 modules of the ELF-form corpus (`smoke`), which have not been run since
-Go programs were taken into source form, and `nix flake check`. Both are
-queued behind the above.
+The modules were built one at a time by a script, and a container restart
+interrupted it partway; the rest were built by a second script from the
+same tree.
 
 Stock modules in source form, each as nixpkgs ships it and with every
 program of its closure linked into the kernel. All 19 pass the same
@@ -923,9 +926,8 @@ knot also has a thread-local variable aligned to 128 bytes where the image
 assumed 64 at most; the alignment now comes from the linker. With both,
 knot builds from the tree, boots and answers.
 
-The largest link in the run, dnsmasq with all three checks, reached about
-11.3 GB of the 15 GB machine; an earlier attempt at the same link was
-killed for memory.
+The largest link, dnsmasq with all three checks, is at the edge of the
+15 GB machine: see the status above.
 
 A rule for redis's case was tried and taken out again: with `gcc` and
 `g++` on every package's PATH as names for the set's compiler, redis
