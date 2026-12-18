@@ -303,7 +303,7 @@ nix-build -A image          # the specialized image: result/bzImage
 $(nix-build -A run)/bin/nixamura-run   # boot it; then: curl http://127.0.0.1:8080/
 nix-build -A residual       # just the generated source, to read
 nix-build -A baseline-vm    # the same appliance as stock NixOS, for comparison
-nix-build -A checks         # tool unit tests plus 25 QEMU boot tests
+nix-build -A checks         # tool unit tests plus 26 QEMU boot tests
 ```
 
 The flake equivalents are `nix build path:.#image`, `nix flake check path:.`
@@ -359,6 +359,22 @@ other stop settings are not followed and stay an acknowledged assumption.
 Only the Firecracker platform has a way to be asked; a `qemu-x86_64` image
 still stops by power cut.
 
+**Values known only at start.** Two things reach an image when it starts.
+The guest's address: an `ip=` kernel parameter from the host replaces the
+one the image was built with (the launcher takes `NIXAMURA_ADDRESS`,
+`NIXAMURA_GATEWAY`, `NIXAMURA_NETMASK`). And files: a read-only
+`fileSystems` entry is a volume like any other, and the launcher makes its
+disk from a host directory at each start (`NIXAMURA_DIR_vda=/path`), which
+is the shape of a Kubernetes Secret or ConfigMap mount. Files keep the
+modes they have on the host; a read-only volume's owner is not changed.
+
+```nix
+fileSystems."/secrets" = { device = "/dev/vdb"; fsType = "ext4"; options = [ "ro" ]; };
+```
+
+The launcher always passes kernel parameters of its own, because given none
+Firecracker adds defaults that turn the serial port off.
+
 What has been run: this container has no KVM, so Firecracker itself has
 never started one of these images. `checks.firecracker` boots the example
 appliance built for the Firecracker platform on QEMU's `microvm` machine,
@@ -374,9 +390,13 @@ disk at the next boot, the disk to be marked clean with no journal to
 replay, and QEMU to exit by itself; once with ACPI and once without. That
 check also found that under ACPI the serial port's interrupt was never set
 up, so nothing a service wrote to the console came out on that platform; the
-kernel now reads it from the ACPI tables. The launcher's script has been
-generated and read, not run, and Firecracker's own Ctrl-Alt-Del has not been
-tried.
+kernel now reads it from the ACPI tables. `checks.secret` starts one image
+twice, each time with a different value in a disk made from a directory the
+way the launcher makes it, and requires the service (not root) to answer
+with that value and to find the disk read-only. `checks.firecracker` has a
+third boot with an address given on the command line. The launcher's script
+has been generated and read, not run, and Firecracker's own Ctrl-Alt-Del
+has not been tried.
 
 Not there yet:
 
@@ -384,9 +404,6 @@ Not there yet:
   takes one of these images as a pod and starts it with the pod's network
   and volumes; Kata's Firecracker support runs containers inside a generic
   guest, which is a different shape.
-- The guest's address is fixed at build time (`ip=` on the built-in command
-  line; a later `ip=` from the host overrides it). There is no channel for
-  secrets or other values known only at start.
 - A volume mounted above a service's state directory starts empty, so a
   directory the service expects inside it is missing on first boot.
 - No measurement against a container or a Kata guest: boot time, memory per
@@ -1316,6 +1333,9 @@ tests/               QEMU boot tests and their closures
   `microvm`'s keyboard controller, with and without ACPI. Requires the
   service's stop message, its unsynced file on the disk at the next boot, a
   clean disk, and the machine ending by itself.
+- `checks.secret`: one image started twice with different values on a
+  read-only disk made from a directory. Requires the service to answer with
+  each value.
 - `checks.restart`: a closure whose only service exits after every request.
   Requires three answers from three different pids plus the supervisor's
   restart messages on the console.
