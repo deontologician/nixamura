@@ -704,6 +704,10 @@ rec {
   # Start the image under Firecracker. SIGTERM or SIGINT to the launcher
   # asks the guest to stop through Firecracker's API socket.
   #   NIXAMURA_API_SOCK where to put that socket (default: a temporary name)
+  #   NIXAMURA_ADDRESS  the guest's IPv4 address at this start, with
+  #   NIXAMURA_GATEWAY  and NIXAMURA_NETMASK (default 255.255.255.0); without
+  #                     them the address is the configuration's
+  #   NIXAMURA_BOOT_ARGS further kernel parameters
   #   NIXAMURA_TAP      host tap device for the guest's interface (default tap0)
   #   NIXAMURA_MEM      MiB of memory (default 1024)
   #   NIXAMURA_DISK_vda file or block device behind /dev/vda, one per volume
@@ -720,9 +724,13 @@ rec {
         path=''${NIXAMURA_DISK_${id}:?set NIXAMURA_DISK_${id} to the file behind ${v.device} (${v.mountPoint})}
         drives="$drives''${drives:+,}{\"drive_id\":\"${id}\",\"path_on_host\":\"$path\",\"is_root_device\":false,\"is_read_only\":${lib.boolToString v.readOnly}}"
       '') firecrackerSpec.volumes}
+      # Given no parameters Firecracker adds its own, which turn the serial
+      # port off; the image carries the ones it needs, so always give some.
+      # A later ip= replaces the address the image was built with.
+      args="console=ttyS0''${NIXAMURA_ADDRESS:+ ip=$NIXAMURA_ADDRESS::''${NIXAMURA_GATEWAY:-}:''${NIXAMURA_NETMASK:-255.255.255.0}::${firecrackerSpec.interface}:off}''${NIXAMURA_BOOT_ARGS:+ $NIXAMURA_BOOT_ARGS}"
       cat > "$conf" <<EOF
       {
-        "boot-source": { "kernel_image_path": "${firecrackerSpec.kernel}" },
+        "boot-source": { "kernel_image_path": "${firecrackerSpec.kernel}", "boot_args": "$args" },
         "drives": [$drives],
         "network-interfaces": [ { "iface_id": "${firecrackerSpec.interface}", "host_dev_name": "''${NIXAMURA_TAP:-tap0}" } ],
         "machine-config": { "vcpu_count": ${toString firecrackerSpec.vcpus}, "mem_size_mib": ''${NIXAMURA_MEM:-1024} }

@@ -379,6 +379,8 @@ in
     firecracker = pkgs.runCommand "nixamura-firecracker-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
       MACHINE=microvm NET_DEVICE=virtio-net-device bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee $out
       MACHINE=microvm,acpi=off NET_DEVICE=virtio-net-device PORT=18081 bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
+      # An address given at start replaces the one the image was built with.
+      MACHINE=microvm NET_DEVICE=virtio-net-device PORT=18082 GUEST=10.0.2.77 APPEND="ip=10.0.2.77::10.0.2.2:255.255.255.0::eth0:off" bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
     '';
     stop = pkgs.runCommand "nixamura-stop-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs pkgs.socat ]; } ''
       bash ${./tests/stop-test.sh} ${stopTest.image}/bzImage | tee $out
