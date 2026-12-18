@@ -22,6 +22,9 @@
 #include <linux/initrd.h>
 #include <linux/kernel.h>
 #include <linux/namei.h>
+#include <linux/reboot.h>
+#include <linux/termios.h>
+#include <linux/fs.h>
 #include <linux/resource.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
@@ -535,6 +538,47 @@ static inline bool nxm_wait_ready(struct nxm_unit *unit, int *status)
 	}
 }
 
+/* fs/internal.h: unmount by path, outside boot-time code. */
+int path_umount(const struct path *path, int flags);
+int path_mount(const char *dev_name, const struct path *path,
+	       const char *type_page, unsigned long flags, void *data_page);
+
+/*
+ * A request to stop. Ctrl-Alt-Del, which is what Firecracker sends through
+ * its keyboard controller, reaches PID 1 as SIGINT once the kernel is told
+ * not to reset the machine by itself. PID 1 here is a kernel thread, which
+ * takes only the signals it allows.
+ */
+static inline void nxm_stop_requests(void)
+{
+	/* The kernel's own switch for this is the sysctl; /proc is mounted. */
+	struct file *file = filp_open("/proc/sys/kernel/ctrl-alt-del", O_WRONLY, 0);
+	loff_t pos = 0;
+
+	if (IS_ERR(file)) {
+		/* A platform without a keyboard: nothing can ask this way. */
+		if (PTR_ERR(file) != -ENOENT)
+			pr_err("nixamura: ctrl-alt-del: %ld\n", PTR_ERR(file));
+		return;
+	}
+	if (kernel_write(file, "0\n", 2, &pos) != 2)
+		pr_err("nixamura: ctrl-alt-del could not be handed to PID 1\n");
+	fput(file);
+	allow_signal(SIGINT);
+}
+
+/* Empties the pending signals; true if a stop was among them. */
+static inline bool nxm_stop_asked(void)
+{
+	bool asked = false;
+
+	while (signal_pending(current)) {
+		if (kernel_dequeue_signal() == SIGINT)
+			asked = true;
+	}
+	return asked;
+}
+
 /*
  * Block until any child exits; return its pid and wait status. PID 1 is not
  * a kernel thread proper, so this is do_wait() spelled out with the default
@@ -558,8 +602,10 @@ static inline pid_t nxm_reap(int *status, void (*idle)(void))
 			pid = __do_wait(&wo);
 			if (pid != -ERESTARTSYS && pid != -ECHILD)
 				break;
-			if (signal_pending(current))
-				flush_signals(current);
+			if (signal_pending(current) && nxm_stop_asked()) {
+				pid = 0;
+				break;
+			}
 			schedule();
 		}
 		__set_current_state(TASK_RUNNING);
@@ -569,7 +615,168 @@ static inline pid_t nxm_reap(int *status, void (*idle)(void))
 			*status = wo.wo_stat;
 			return pid;
 		}
+		if (pid == 0)
+			return 0;
 	}
+}
+
+/*
+ * Reap one child, or give up at @deadline (in jiffies; 0 waits for ever).
+ * Returns its pid, 0 at the deadline, -ECHILD when PID 1 has no children.
+ */
+static inline pid_t nxm_reap_until(unsigned long deadline)
+{
+	struct wait_opts wo = {
+		.wo_type = PIDTYPE_MAX,
+		.wo_flags = WEXITED | __WALL,
+	};
+	long pid;
+
+	init_waitqueue_entry(&wo.child_wait, current);
+	add_wait_queue(&current->signal->wait_chldexit, &wo.child_wait);
+	for (;;) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		pid = __do_wait(&wo);
+		if (pid != -ERESTARTSYS)
+			break;
+		if (signal_pending(current))
+			flush_signals(current);
+		if (deadline && time_after_eq(jiffies, deadline)) {
+			pid = 0;
+			break;
+		}
+		if (deadline)
+			schedule_timeout(deadline - jiffies);
+		else
+			schedule();
+	}
+	__set_current_state(TASK_RUNNING);
+	remove_wait_queue(&current->signal->wait_chldexit, &wo.child_wait);
+	return pid;
+}
+
+/* Signal a unit's main process and everything descended from it. */
+static inline void nxm_signal_unit(pid_t pid, int sig)
+{
+	struct task_struct *main, *p;
+
+	rcu_read_lock();
+	main = find_task_by_vpid(pid);
+	if (main) {
+		for_each_process(p) {
+			struct task_struct *up = p;
+
+			while (up != main && up->pid > 1)
+				up = rcu_dereference(up->real_parent);
+			/* A kernel thread standing in for a forking unit takes no signal. */
+			if (up == main && p->mm)
+				send_sig(sig, p, 1);
+		}
+	}
+	rcu_read_unlock();
+}
+
+/* Wait for the serial port to send what services last wrote (tcdrain). */
+static inline void nxm_console_drain(void)
+{
+	struct file *f = filp_open("/dev/console", O_WRONLY | O_NOCTTY, 0);
+
+	if (IS_ERR(f))
+		return;
+	flush_signals(current);
+	if (f->f_op->unlocked_ioctl)
+		f->f_op->unlocked_ioctl(f, TCSBRK, 1);
+	fput(f);
+}
+
+struct nxm_stop {
+	struct nxm_unit *unit;
+	int signal;
+	unsigned int timeout_ms;	/* 0: wait for ever */
+};
+
+/*
+ * Stop the image: each unit in the reverse of the order they were started
+ * in gets its stop signal and its time to exit, then SIGKILL. What is left
+ * after the last unit is killed, the disks are written out and unmounted,
+ * and the machine is reset, which is how a virtual machine monitor that
+ * asked for the stop (Ctrl-Alt-Del through the keyboard controller) learns
+ * that the guest is done.
+ */
+static inline void __noreturn nxm_stop(const struct nxm_stop *stops, unsigned int n,
+				       const char *const *volumes, unsigned int nvolumes)
+{
+	struct task_struct *p;
+	unsigned int i, j;
+	pid_t dead;
+
+	pr_info("nixamura: stopping %u units\n", n);
+	for (i = n; i-- > 0;) {
+		struct nxm_unit *unit = stops[i].unit;
+		unsigned long deadline = stops[i].timeout_ms ?
+			jiffies + msecs_to_jiffies(stops[i].timeout_ms) : 0;
+		bool killed = false;
+
+		if (unit->pid <= 0)
+			continue;
+		nxm_signal_unit(unit->pid, stops[i].signal);
+		while (unit->pid > 0) {
+			dead = nxm_reap_until(deadline);
+			if (dead == -ECHILD)
+				break;
+			if (dead == 0) {
+				if (!killed)
+					pr_warn("nixamura: %s: still running after %u ms, killing it\n",
+						unit->name, stops[i].timeout_ms);
+				killed = true;
+				nxm_signal_unit(unit->pid, SIGKILL);
+				deadline = jiffies + HZ;
+				continue;
+			}
+			for (j = 0; j < n; j++)
+				if (stops[j].unit->pid == dead)
+					stops[j].unit->pid = -1;
+		}
+		pr_info("nixamura: %s: stopped\n", unit->name);
+	}
+
+	/* Whatever the units left behind. */
+	read_lock(&tasklist_lock);
+	for_each_process(p)
+		if (p->mm && p != current)
+			send_sig(SIGKILL, p, 1);
+	read_unlock(&tasklist_lock);
+	for (i = 0; i < 50; i++) {
+		dead = nxm_reap_until(jiffies + HZ / 10);
+		if (dead == -ECHILD)
+			break;
+	}
+
+	ksys_sync();
+	for (i = nvolumes; i-- > 0;) {
+		struct path path;
+		int err = kern_path(volumes[i], LOOKUP_FOLLOW, &path);
+
+		/*
+		 * Read-only first: that writes the journal out before it
+		 * returns, where an unmount by a kernel thread is finished
+		 * by deferred work the reset would not wait for.
+		 * path_umount() drops the path's references itself.
+		 */
+		if (!err) {
+			err = path_mount(NULL, &path, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+			if (err)
+				pr_err("nixamura: making %s read-only failed: %d\n", volumes[i], err);
+			err = path_umount(&path, 0);
+		}
+		if (err)
+			pr_err("nixamura: unmounting %s failed: %d\n", volumes[i], err);
+	}
+	pr_info("nixamura: stopped\n");
+	nxm_console_drain();
+	kernel_restart(NULL);
+	for (;;)
+		schedule();
 }
 
 /*

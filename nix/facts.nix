@@ -628,7 +628,8 @@ let
 
       sandboxing = filterAttrs (k: _: isSandboxKey k) sc;
       reload = filterAttrs (k: _: isReloadKey k) sc;
-      stop = filterAttrs (k: _: isStopKey k) sc // lib.optionalAttrs (unit.partOf != [ ]) { PartOf = 1; };
+      # KillSignal and TimeoutStopSec are carried: the image stops by them.
+      stop = filterAttrs (k: _: isStopKey k && k != "KillSignal" && k != "TimeoutStopSec") sc // lib.optionalAttrs (unit.partOf != [ ]) { PartOf = 1; };
       resources = filterAttrs (k: _: isResourceKey k) sc;
       startLimit = filterAttrs (k: _: hasPrefix "StartLimit" k) unit.unitConfig;
       runtimeDir =
@@ -662,7 +663,7 @@ let
         ++ optional (reload != { }) (a "reload" "is never reloaded" reload)
         ++ optional (stop != { }) (
           a "stop"
-            "is never stopped, start and stop timeouts are not enforced, and processes it leaves behind when it exits are not killed"
+            "is stopped only when the whole machine is asked to stop, by its KillSignal to all its processes and SIGKILL after TimeoutStopSec, whatever KillMode and ExecStop say; start timeouts are not enforced, and processes it leaves behind when it exits by itself are not killed"
             stop
         )
         ++ optional (resources != { }) (
@@ -694,6 +695,12 @@ let
           gid = gids.${g} or null;
         }) extraGroups;
         description = unit.description;
+        # How the image stops the unit when the machine is asked to stop.
+        stop =
+          lib.optionalAttrs (sc ? KillSignal) { signal = toString sc.KillSignal; }
+          // lib.optionalAttrs (sc ? TimeoutStopSec || sc ? TimeoutSec) {
+            timeout = sc.TimeoutStopSec or sc.TimeoutSec;
+          };
         user = {
           name = user;
           inherit group;

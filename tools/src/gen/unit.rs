@@ -19,6 +19,9 @@ CAP_SETFCAP CAP_MAC_OVERRIDE CAP_MAC_ADMIN CAP_SYSLOG CAP_WAKE_ALARM
 CAP_BLOCK_SUSPEND CAP_AUDIT_READ CAP_PERFMON CAP_BPF CAP_CHECKPOINT_RESTORE
 ";
 
+/// systemd's default TimeoutStopSec.
+pub const DEFAULT_STOP_MS: u64 = 90_000;
+
 /// systemd's default RestartSec.
 pub const DEFAULT_RESTART_MS: u64 = 100;
 
@@ -449,6 +452,10 @@ pub struct Service {
     pub success: Vec<String>,
     pub no_restart: Vec<String>,
     pub restart_ms: u64,
+    /// KillSignal, as the kernel's name for it.
+    pub stop_signal: String,
+    /// TimeoutStopSec in milliseconds; 0 waits for ever.
+    pub stop_ms: u64,
     pub umask: u32,
     pub ambient: Vec<String>,
     /// None when the unit does not set CapabilityBoundingSet=.
@@ -590,6 +597,21 @@ impl Service {
         let restart_ms = match sc.remove("RestartSec") {
             Some(value) => parse_duration_ms(&value, &format!("{where_}: RestartSec"))?,
             None => DEFAULT_RESTART_MS,
+        };
+
+        let stop = fact.get("stop");
+        let stop_signal = {
+            let text = stop.and_then(|s| s.get("signal")).map(py::to_str).unwrap_or("SIGTERM".into());
+            let name = text.strip_prefix("SIG").unwrap_or(&text).to_string();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+                return Err(format!("{where_}: KillSignal={text} is not a signal name"));
+            }
+            format!("SIG{name}")
+        };
+        let stop_ms = match stop.and_then(|s| s.get("timeout")) {
+            Some(value) if py::strip(&py::to_str(value)) == "infinity" => 0,
+            Some(value) => parse_duration_ms(value, &format!("{where_}: TimeoutStopSec"))?,
+            None => DEFAULT_STOP_MS,
         };
 
         let umask = parse_mode(&sc.remove("UMask").unwrap_or(Json::str("0022")), &format!("{where_}: UMask"))?;
@@ -853,6 +875,8 @@ impl Service {
             success,
             no_restart,
             restart_ms,
+            stop_signal,
+            stop_ms,
             umask,
             ambient,
             bounding,

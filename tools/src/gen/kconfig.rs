@@ -93,6 +93,16 @@ pub fn kernel_config(
     if facts.get("volumes").map(Json::items).is_some_and(|v| !v.is_empty()) {
         params.push("rdinit=/".to_string());
     }
+    // Firecracker ends the machine when the guest resets it through the
+    // keyboard controller, which is how a stopped image says it is done.
+    if py::to_str(facts.at("platform")?) == "firecracker-x86_64" {
+        params.push("reboot=k".to_string());
+        // The controller has no mouse port and need not be probed:
+        // Firecracker's own recommended parameters.
+        for param in ["i8042.noaux", "i8042.nomux", "i8042.dumbkbd"] {
+            params.push(param.to_string());
+        }
+    }
     let cmdline = format!(
         "{} ip={}::{}:{}::{}:off",
         params.join(" "),
@@ -161,6 +171,10 @@ pub fn kernel_config(
             need("VIRTIO_MMIO", "y", &format!("{platform}: virtio over MMIO"));
             need("ACPI", "y", &format!("{platform}: devices are described in ACPI tables"));
             need("PCI", "y", &format!("{platform}: ACPI does not initialize without it"));
+            // Without a legacy interrupt controller the serial port's
+            // interrupt is only what the ACPI tables say it is; without
+            // this, what services write to the console is never sent.
+            need("SERIAL_8250_PNP", "y", &format!("{platform}: the serial port's interrupt comes from the ACPI tables"));
             need("VIRTIO_MMIO_CMDLINE_DEVICES", "y", &format!("{platform}: devices named on the command line"));
             need("X86_MPPARSE", "y", &format!("{platform}: the firmware's table of processors"));
             need("HYPERVISOR_GUEST", "y", &format!("{platform}: the KVM clock"));
@@ -173,6 +187,9 @@ pub fn kernel_config(
             need("SERIO", "y", &format!("{platform}: the host's request to stop"));
             need("SERIO_I8042", "y", &format!("{platform}: the host's request to stop"));
             need("KEYBOARD_ATKBD", "y", &format!("{platform}: the host's request to stop"));
+            // The keyboard's Ctrl-Alt-Del is acted on by the virtual
+            // terminal's key handling.
+            need("VT", "y", &format!("{platform}: the host's request to stop"));
         }
         other => return Err(format!("platform {other} has no device set")),
     }

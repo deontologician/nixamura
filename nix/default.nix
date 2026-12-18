@@ -701,7 +701,9 @@ rec {
     interface = factsAttrs.network.interface.name;
   };
 
-  # Start the image under Firecracker without its API socket.
+  # Start the image under Firecracker. SIGTERM or SIGINT to the launcher
+  # asks the guest to stop through Firecracker's API socket.
+  #   NIXAMURA_API_SOCK where to put that socket (default: a temporary name)
   #   NIXAMURA_TAP      host tap device for the guest's interface (default tap0)
   #   NIXAMURA_MEM      MiB of memory (default 1024)
   #   NIXAMURA_DISK_vda file or block device behind /dev/vda, one per volume
@@ -712,7 +714,7 @@ rec {
     pkgs.writeShellScriptBin "nixamura-firecracker" ''
       set -eu
       conf=$(mktemp)
-      trap 'rm -f "$conf"' EXIT
+      trap 'rm -f "$conf" "''${sock:-}"' EXIT
       drives=
       ${lib.concatMapStrings (v: let id = lib.removePrefix "/dev/" v.device; in ''
         path=''${NIXAMURA_DISK_${id}:?set NIXAMURA_DISK_${id} to the file behind ${v.device} (${v.mountPoint})}
@@ -726,6 +728,23 @@ rec {
         "machine-config": { "vcpu_count": ${toString firecrackerSpec.vcpus}, "mem_size_mib": ''${NIXAMURA_MEM:-1024} }
       }
       EOF
-      ''${FIRECRACKER:-firecracker} --no-api --config-file "$conf" "$@"
+      sock=''${NIXAMURA_API_SOCK:-$(mktemp -u).sock}
+      ''${FIRECRACKER:-firecracker} --api-sock "$sock" --config-file "$conf" "$@" &
+      vm=$!
+      # Asked to stop, ask the guest: Ctrl-Alt-Del, which the image answers
+      # by stopping its units, writing its disks out and resetting.
+      stop() {
+        ${pkgs.curl}/bin/curl -sS --unix-socket "$sock" -X PUT http://localhost/actions \
+          -H 'Content-Type: application/json' -d '{"action_type":"SendCtrlAltDel"}' > /dev/null \
+          || kill "$vm"
+      }
+      trap stop TERM INT
+      status=0
+      wait "$vm" || status=$?
+      while kill -0 "$vm" 2> /dev/null; do
+        status=0
+        wait "$vm" || status=$?
+      done
+      exit "$status"
     '';
 }

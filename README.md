@@ -303,7 +303,7 @@ nix-build -A image          # the specialized image: result/bzImage
 $(nix-build -A run)/bin/nixamura-run   # boot it; then: curl http://127.0.0.1:8080/
 nix-build -A residual       # just the generated source, to read
 nix-build -A baseline-vm    # the same appliance as stock NixOS, for comparison
-nix-build -A checks         # tool unit tests plus 24 QEMU boot tests
+nix-build -A checks         # tool unit tests plus 25 QEMU boot tests
 ```
 
 The flake equivalents are `nix build path:.#image`, `nix flake check path:.`
@@ -346,6 +346,19 @@ configured CPU count) and starts `firecracker --no-api` with it. The host's
 tap device and the file behind each volume come from the environment
 (`NIXAMURA_TAP`, `NIXAMURA_DISK_vda`, ...).
 
+**Stopping.** Firecracker asks a guest to stop with Ctrl-Alt-Del on the
+keyboard controller. An image built for the Firecracker platform takes that
+as a request to its init: each unit, in the reverse of start order, gets its
+`KillSignal` (to its main process and everything descended from it) and its
+`TimeoutStopSec` to exit, then SIGKILL; what is left is killed, the volumes
+are written out, made read-only and unmounted, the console is drained, and
+the machine resets through the keyboard controller, which is how Firecracker
+learns the guest is done. The launcher keeps Firecracker's API socket and
+turns SIGTERM or SIGINT into that request. `KillMode`, `ExecStop` and the
+other stop settings are not followed and stay an acknowledged assumption.
+Only the Firecracker platform has a way to be asked; a `qemu-x86_64` image
+still stops by power cut.
+
 What has been run: this container has no KVM, so Firecracker itself has
 never started one of these images. `checks.firecracker` boots the example
 appliance built for the Firecracker platform on QEMU's `microvm` machine,
@@ -354,7 +367,16 @@ from the command line, and requires the baseline's responses.
 `checks.volume` formats a disk outside the image, boots a service that
 counts its boots in a file on it, cuts the power, boots again and requires
 the count to be 2 and the directory to be the service's, on `pc` and on
-`microvm`. The launcher's script has been generated and read, not run.
+`microvm`. `checks.stop` boots a service with a volume on `microvm` with a keyboard
+controller added, sends Ctrl-Alt-Del through QEMU's monitor, and requires
+the service's own stop message, a file it wrote without syncing to be on the
+disk at the next boot, the disk to be marked clean with no journal to
+replay, and QEMU to exit by itself; once with ACPI and once without. That
+check also found that under ACPI the serial port's interrupt was never set
+up, so nothing a service wrote to the console came out on that platform; the
+kernel now reads it from the ACPI tables. The launcher's script has been
+generated and read, not run, and Firecracker's own Ctrl-Alt-Del has not been
+tried.
 
 Not there yet:
 
@@ -362,8 +384,6 @@ Not there yet:
   takes one of these images as a pod and starts it with the pod's network
   and volumes; Kata's Firecracker support runs containers inside a generic
   guest, which is a different shape.
-- Stopping is a power cut. Firecracker's stop request reaches the kernel but
-  no service is told to stop first.
 - The guest's address is fixed at build time (`ip=` on the built-in command
   line; a later `ip=` from the host overrides it). There is no channel for
   secrets or other values known only at start.
@@ -852,7 +872,10 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-On this tree (the one with the Firecracker platform and volumes):
+The stop path (see "The image as the thing you deploy") is in every image,
+so it changed all of them. On the tree with it, only `checks.stop` has been
+run so far. The results below are from the tree just before it (the one
+with the Firecracker platform and volumes):
 
 - All 24 QEMU checks and the tools' unit tests pass, through
   `nix-build -A checks` and through `nix flake check path:.`. The first
@@ -1289,6 +1312,10 @@ tests/               QEMU boot tests and their closures
   booted twice with a power cut between, on `pc` and on `microvm`. Requires
   the count to carry over and the mounted directory to have the owner and
   mode the configuration gives it.
+- `checks.stop`: a service with a volume, asked to stop by Ctrl-Alt-Del on
+  `microvm`'s keyboard controller, with and without ACPI. Requires the
+  service's stop message, its unsynced file on the disk at the next boot, a
+  clean disk, and the machine ending by itself.
 - `checks.restart`: a closure whose only service exits after every request.
   Requires three answers from three different pids plus the supervisor's
   restart messages on the console.

@@ -86,9 +86,25 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, " * child exits, the matching unit's restart policy runs. Orphans are");
     w!(out, " * reparented here and reaped by the same loop.");
     w!(out, " */");
+    w!(out, "/* Stopping: each unit's signal and how long it gets, in start order. */");
+    w!(out, "static const struct nxm_stop nixamura_stops[] = {{");
+    for svc in services {
+        w!(out, "\t{{ &{}_unit, {}, {} }},", svc.ident, svc.stop_signal, svc.stop_ms);
+    }
+    w!(out, "}};");
+    let volumes: Vec<String> = facts
+        .get("volumes")
+        .map(Json::items)
+        .unwrap_or_default()
+        .iter()
+        .map(|v| Ok(c_string(&py::to_str(v.at("mountPoint")?))))
+        .collect::<Result<_, String>>()?;
+    w!(out, "static const char *const nixamura_volumes[] = {{ {} }};", if volumes.is_empty() { "NULL".to_string() } else { volumes.join(", ") });
+    w!(out, "");
     w!(out, "int nixamura_main(void)");
     w!(out, "{{");
     w!(out, "\tnxm_init_task = current;");
+    w!(out, "\tnxm_stop_requests();");
     w!(out, "\tnxm_seal();");
     if firewall.is_some() {
         let v6 = facts.at("network")?.get("ipv6").is_some_and(py::truthy);
@@ -106,6 +122,8 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, "\t\tint status;");
     w!(out, "\t\tpid_t dead = nxm_reap(&status, nixamura_idle);");
     w!(out, "");
+    w!(out, "\t\tif (dead == 0)");
+    w!(out, "\t\t\tnxm_stop(nixamura_stops, ARRAY_SIZE(nixamura_stops), nixamura_volumes, {});", volumes.len());
     let mut first = true;
     for svc in services.iter().filter(|s| !s.waited) {
         w!(out, "\t\t{}if (dead == {}_unit.pid)", if first { "" } else { "else " }, svc.ident);

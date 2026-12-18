@@ -65,6 +65,7 @@ let
     ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   volumeTest = (evalNixos [ ./tests/volume.nix ]).config.system.build.nixamura;
+  stopTest = (evalNixos [ ./tests/stop.nix ]).config.system.build.nixamura;
   volumeFirecracker =
     (evalNixos [
       ./tests/volume.nix
@@ -290,6 +291,7 @@ in
   inherit appliance;
   ring0-image = ring0.image;
   smp-image = smp.image;
+  stop-image = stopTest.image;
   firecracker-image = firecracker.image;
   volume-image = volumeTest.image;
   volume-firecracker-image = volumeFirecracker.image;
@@ -377,6 +379,10 @@ in
     firecracker = pkgs.runCommand "nixamura-firecracker-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
       MACHINE=microvm NET_DEVICE=virtio-net-device bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee $out
       MACHINE=microvm,acpi=off NET_DEVICE=virtio-net-device PORT=18081 bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
+    '';
+    stop = pkgs.runCommand "nixamura-stop-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs pkgs.socat ]; } ''
+      bash ${./tests/stop-test.sh} ${stopTest.image}/bzImage | tee $out
+      MACHINE=microvm,acpi=off bash ${./tests/stop-test.sh} ${stopTest.image}/bzImage | tee -a $out
     '';
     volume = pkgs.runCommand "nixamura-volume-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs ]; } ''
       bash ${./tests/volume-test.sh} ${volumeTest.image}/bzImage | tee $out
