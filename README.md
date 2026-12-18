@@ -892,9 +892,11 @@ The small images keep 167 system calls, the appliance keeps 223.
 The stop path (see "The image as the thing you deploy") is in every image,
 so it changed all of them. On the tree with it, `nix-build -A checks` exits
 0: the tools' unit tests and all 26 QEMU checks, the new `checks.stop` and
-`checks.secret` among them. The module corpus has not been rerun on that
-tree; the results below are from the tree just before it (the one with the
-Firecracker platform and volumes):
+`checks.secret` among them. Of the 19 source-form modules, 18 pass on that
+tree; knot's kernel link was killed for memory in a run made while the
+machine had no swap, and has not been repeated yet. The ELF-form corpus has
+not been rerun on it. The results below are from the tree just before it
+(the one with the Firecracker platform and volumes):
 
 - All 24 QEMU checks and the tools' unit tests pass, through
   `nix-build -A checks` and through `nix flake check path:.`. The first
