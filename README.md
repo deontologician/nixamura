@@ -860,16 +860,16 @@ On this tree (the one with the Firecracker platform and volumes):
   projection step it depends on failed once with an empty log; the step
   built when run again, and both commands then exited 0.
 - All 19 source-form modules below pass. Five of them pass again with
-  store checks alone, and four of those five with all three checks
-  compiled in.
+  store checks alone, and again with all three checks compiled in.
 - All 21 modules of the ELF-form corpus (`smoke`) pass.
-- dnsmasq with all three checks does not build on the machine this is
-  developed on: its kernel link was killed for memory twice on this tree,
-  the second time with nothing else running. The same link got through
-  once on the tree before this one, at about 11.3 GB of the machine's
-  15 GB, and was killed once before that. `nixamura.enforce` cannot be
-  combined with `separatePlugins`, which is what brings the larger
-  closures' links down, so there is no smaller way to build it here.
+
+dnsmasq with all three checks is the largest link here and sits at the edge
+of the 15 GB machine this is developed on. Its kernel link was killed for
+memory twice on this tree before it passed; the build that passed was
+watched at 12.5 GB, with a swap file added to the machine (which it was not
+seen to use) and nothing else running. `nixamura.enforce` cannot be
+combined with `separatePlugins`, which is what brings the larger closures'
+links down, so a machine with less memory cannot build this one.
 
 The modules were built one at a time by a script, and a container restart
 interrupted it partway; the rest were built by a second script from the
