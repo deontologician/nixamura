@@ -301,7 +301,7 @@ footer { border-top: 1px solid var(--rule); padding: 1.5rem 0 3rem; font: 400 0.
 }
 # build: config.system.build.nixamura.image</code></pre>
     <div class="prose" style="display:flex;flex-direction:column;gap:1rem">
-      <p>Set <code>nixamura.platform = "firecracker-x86_64"</code> for Firecracker's devices, and declare a disk with an ordinary <code>fileSystems</code> entry on <code>/dev/vda</code>.</p>
+      <p>Set <code>nixamura.platform = "firecracker-x86_64"</code> for Firecracker's devices, and declare a disk with an ordinary <code>fileSystems</code> entry on <code>/dev/vda</code>. The launcher takes the guest's address when it starts the machine, and can turn a directory of secrets into a read-only disk the services read at boot.</p>
       <p>For the example appliance in the repository, <code>nix-build -A image</code> builds the image and <code>nix-build -A run</code> gives a script that boots it in QEMU. Flakes are optional; the same module is exported as <code>nixosModules.default</code>.</p>
       <p>The README in the repository has the full list of supported settings, the specialization levels, and every known gap.</p>
     </div>
