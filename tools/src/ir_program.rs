@@ -1353,21 +1353,33 @@ pub fn main(args: &[String]) -> Result<(), String> {
             for label in labels {
                 map.insert(label.clone().into_bytes(), format!("{with}{label}").into_bytes());
             }
-            // A comdat tells a linker that of the groups with its name
-            // in the modules it links, one is enough. Here every copy of
-            // a file is bound for good and each needs its own: comdats
-            // get the prefix whatever they are named after.
-            rename_by(ir.as_bytes(), &|sigil, name| {
-                if sigil == b'$' {
-                    (!name.is_empty()).then(|| [with.as_bytes(), name].concat())
-                } else {
-                    map.get(name).cloned()
-                }
-            })?
+            bind(&ir, &map, with)?
         }
         _ => return Err(usage.into()),
     };
     std::io::stdout().write_all(&out).map_err(|e| e.to_string())
+}
+
+/// The rename that binds one copy of a file: symbols as `map` says, and
+/// every comdat under the copy's prefix.
+///
+/// A comdat tells a linker that of the groups with its name in the modules
+/// it links, one is enough. Here every copy of a file is bound for good and
+/// each needs its own: comdats get the prefix whatever they are named
+/// after. All but those `undefine` has already named for this copy
+/// (`<with>own.<name>`): a definition that says `comdat` without a name
+/// means the comdat of its own name, so that name has to stay the
+/// definition's (C++ type information that a file ahead in the search order
+/// also defines is such a definition).
+pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec<u8>, String> {
+    let own = format!("{with}own.");
+    rename_by(ir.as_bytes(), &|sigil, name| {
+        if sigil == b'$' {
+            (!name.is_empty() && !name.starts_with(own.as_bytes())).then(|| [with.as_bytes(), name].concat())
+        } else {
+            map.get(name).cloned()
+        }
+    })
 }
 
 /// A file's own definition of a name gives way when a file ahead of it in
@@ -1481,6 +1493,20 @@ fn dso_handle(ir: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_definition_keeps_the_comdat_of_its_own_name() {
+        let ir = "$_ZTI1A = comdat any\n$f = comdat any\n@_ZTI1A = weak_odr constant { ptr } { ptr @_ZTS1A }, comdat, align 8\ndefine void @f() comdat {\n  ret void\n}\n";
+        let names: HashSet<String> = ["_ZTI1A"].iter().map(|s| s.to_string()).collect();
+        let ir = undefine(ir, &names, "nxu3_");
+        let mut map = HashMap::new();
+        map.insert(b"f".to_vec(), b"nxu3_f".to_vec());
+        let out = String::from_utf8(bind(&ir, &map, "nxu3_").unwrap()).unwrap();
+        assert!(out.contains("$\"nxu3_own._ZTI1A\" = comdat any"), "{out}");
+        assert!(out.contains("@\"nxu3_own._ZTI1A\" = weak_odr constant"), "{out}");
+        assert!(out.contains("$nxu3_f = comdat any"), "{out}");
+        assert!(out.contains("define void @nxu3_f() comdat {"), "{out}");
+    }
 
     #[test]
     fn a_definition_another_file_replaces_gets_out_of_the_way() {

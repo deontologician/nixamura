@@ -50,7 +50,16 @@ in
 
   # wsrep-lib uses ssize_t without including the header that declares it;
   # libstdc++'s headers happen to bring it in, libc++'s do not.
-  mariadb = only "mariadb" (addCflags "-include sys/types.h" prev.mariadb);
+  #
+  # Its install step strips every program but the server of everything
+  # that is not loaded at run time, the bitcode this set keeps in each file
+  # included; the standard environment's own strip step, which keeps it,
+  # runs afterwards as for any package.
+  mariadb = only "mariadb" (
+    (addCflags "-include sys/types.h" prev.mariadb).overrideAttrs (o: {
+      cmakeFlags = o.cmakeFlags ++ [ "-DWITH_STRIPPED_CLIENT=OFF" ];
+    })
+  );
 
   # PL/Perl needs a shared libperl, which nixpkgs does not build for a
   # compiler with a target prefix; the JIT's bitcode is compiled by a
@@ -61,15 +70,29 @@ in
   # linker drop the unused code that names their paths. In this set a file
   # also carries the bitcode of its whole link, which still names them, so
   # those names are taken out the way nixpkgs already does for one program.
-  postgresql = only "postgresql" ((prev.postgresql.override {
-      perlSupport = false;
-      jitSupport = false;
-    }).overrideAttrs
-      (o: {
-        postFixup = (o.postFixup or "") + ''
-          find "$out/bin" "$out/lib" "$lib" -type f \
-            -exec remove-references-to -t "$dev" -t "$doc" -t "$man" {} +
-          find "$lib" -type f -exec remove-references-to -t "$out" {} +
-        '';
-      }));
 }
+# The NixOS module takes the package of one major version by name
+# (postgresql_17), so each is corrected, not only `postgresql`.
+// prev.lib.genAttrs
+  (builtins.filter (name: prev ? ${name}) (
+    [ "postgresql" ] ++ map (v: "postgresql_${toString v}") (prev.lib.range 13 19)
+  ))
+  (
+    name:
+    only name (
+      # (Through the standard environment the package is given, not
+      # overrideAttrs: the NixOS module builds the package again from its
+      # arguments, which keeps the one and drops the other.)
+      prev.${name}.override {
+        perlSupport = false;
+        jitSupport = false;
+        stdenv = final.stdenvAdapters.addAttrsToDerivation {
+          postFixup = ''
+            find "$out/bin" "$out/lib" "$lib" -type f \
+              -exec remove-references-to -t "$dev" -t "$doc" -t "$man" {} +
+            find "$lib" -type f -exec remove-references-to -t "$out" {} +
+          '';
+        } final.stdenv;
+      }
+    )
+  )
