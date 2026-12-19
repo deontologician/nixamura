@@ -90,7 +90,15 @@ in
       # overrideAttrs: the NixOS module builds the package again from its
       # arguments, which keeps the one and drops the other.)
       prev.${name}.override {
-        perlSupport = false;
+        # PL/Perl is linked against libperl as a shared library. nixpkgs
+        # asks perl for one only where the compiler has no target prefix,
+        # so this set's perl comes without; the server gets one with.
+        perl = final.perl.overrideAttrs (o: {
+          configureFlags = o.configureFlags ++ [ "-Duseshrplib" ];
+        });
+        # The package as the NixOS module takes it (enableJIT is off by
+        # default): without this the set would first build LLVM for the
+        # variant with JIT, which the module then does not use.
         jitSupport = false;
         stdenv = final.stdenv.override (old: {
           mkDerivationFromStdenv =

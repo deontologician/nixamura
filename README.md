@@ -966,16 +966,21 @@ nixpkgs that could go upstream:
 | vsftpd | Its Makefile adds stand-in headers with `-idirafter`; the compiler wrapper names musl's headers the same way and later, so the empty stand-ins win. musl also has no `WTMPX_FILE`. | The stock module passes (`smoke-source-fixed.vsftpd`). |
 | redis | Its test modules are built by a hard-coded `gcc`, and its link names libstdc++. | The stock module passes (`source-tests.redis`: PING, SET, GET). |
 | PostgreSQL | PL/Perl needs a shared libperl that nixpkgs does not build for a prefixed compiler; the JIT's bitcode is compiled by a compiler that cannot find the C library; the server is linked without exporting its names, so no extension loads. | The stock module passes (`source-tests.postgresql`), as a PostgreSQL without PL/Perl and without JIT. |
-| mariadb | wsrep-lib uses `ssize_t` without its header; the install step strips the bitcode from every tool. | The package builds. The image does not: see below. |
+| mariadb | wsrep-lib uses `ssize_t` without its header; the install step strips the bitcode from every tool. | The stock module passes with only the server linked into the kernel (`smoke-source-linked.mariadb`): see below. |
 
 mariadb's closure has 270 programs carrying about 180 MB of bitcode before
 any library is counted (the server and `mariadb-backup` are about 40 MB
-each). Putting its modules together was killed by the memory limit of the
-15 GB machine this is developed on, with and without the trim before the
-merge. It has not been tried on a larger machine.
+each). Putting all of its modules into one was killed by the memory limit
+of the 15 GB machine this is developed on, with and without the trim
+before the merge. Its image is built with `nixamura.linkedPrograms`
+(below), naming `mariadbd`: 14 of the closure's 1354 copies are linked with
+the kernel and the other 1340 are compiled apart. The kernel's link then
+stays under 3 GB, and the image is 586 MB before compression, most of it
+the machine code of programs the service never runs (the package's 270
+tools are in the closure because the module's package holds them).
 
-Three things these packages turned up were the compiler's, and are fixed
-for every closure:
+These packages turned up things that were the compiler's, fixed for every
+closure:
 
 - A definition that a file ahead in the search order replaces is set aside
   under a name of its own. C++ type information is such a definition and
@@ -988,10 +993,23 @@ for every closure:
 - Each bound copy now loses what no other module names before all are
   merged (`source/project.sh`), which lowers the memory the merge needs and
   the size of the copies compiled apart from the kernel's link.
+- A copy compiled apart took the stack to be aligned to 16 bytes at a
+  call. The kernel's code, and so every program linked with it, keeps 8,
+  and calls those copies. The first aligned store in a C library compiled
+  apart faulted. They are now compiled for the kernel's alignment.
+- libc++ keeps `operator new` in a section of its own name, which the
+  kernel's link put in the part of the image that is freed after boot.
+  Code in a section a package named now goes into the text
+  (`nixamura ir-program`).
+- An object with several sections of one name (one for each COMDAT group)
+  could not be given its place in the image.
+- An image of more than 512 MiB did not link. The kernel takes up to 1 GiB
+  (`kernel/patches/0006`); it loads no modules, whose address space that
+  comes out of.
 
-That is fourteen C and C++ services tried: ten pass as nixpkgs builds them,
-three more with the overlay, and mariadb's image does not fit here. All nine
-Go services of the corpus pass.
+That is fourteen C and C++ services tried: ten pass as nixpkgs builds them
+and the other four with the overlay, mariadb with a list of linked
+programs besides. All nine Go services of the corpus pass.
 
 knot stopped one package short in an earlier run: its dependency xdp-tools
 embeds BPF objects with a link in `--format=binary`, the set's compiler
@@ -1084,6 +1102,16 @@ into its code, so its system calls are function calls into the kernel.
 For unbound's closure that is 559 of 875 copies, and the kernel's link
 then peaks near 4 GB. The image is large: tor's kernel has 178 MB of text. Off by default: for the Python check it would move
 every C extension module out of the link.
+
+`nixamura.linkedPrograms = [ "/nix/store/...-mariadb-server/bin/mariadbd" ]`
+goes further, for a closure whose programs are too many to hold in one
+module at all. Only what the listed programs start with is linked with the
+kernel; every other program and shared object is compiled apart from its
+source form in the same way. The module of all programs is then never
+made, so nothing can say which functions pass a system call number on, and
+such an image keeps every system call. A path in the list that is not a
+program of the closure fails the build. Like `separatePlugins`, it cannot
+be combined with `nixamura.enforce`.
 
 What it does not do yet:
 
