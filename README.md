@@ -889,15 +889,17 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-The tree has changed since the last full verification, in three places
-every image goes through: the tools (a comdat that kept the wrong name), the
-unit step (a shared library that is only data) and the projection (each
-copy trimmed before the merge). On this tree, so far: the stock PostgreSQL
-module in source form passes, and the tools' unit tests pass. The check set
-and both corpora are being run again; until that finishes, the results
-below are those of the tree before these changes (the one with the stop
-path and the values given at start; see "The image as the thing you
-deploy"):
+The tree has changed since the last full verification, in code every
+image goes through: the tools (a comdat that kept the wrong name, code in
+sections a package named), the unit step (a shared library that is only
+data, objects with several sections of one name), the projection (each
+copy trimmed before the merge, the stack alignment of copies compiled
+apart) and the kernel (an image of up to 1 GiB). On this tree, so far: the
+tools' unit tests pass, and the stock PostgreSQL, vsftpd, redis and mariadb
+modules pass in source form. The check set and both corpora are being run
+again; until that finishes, the results below are those of the tree before
+these changes (the one with the stop path and the values given at start;
+see "The image as the thing you deploy"):
 
 - The tools' unit tests and all 26 QEMU checks pass, through
   `nix-build -A checks` and through `nix flake check path:.`.
