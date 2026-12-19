@@ -899,11 +899,19 @@ apart) and the kernel (an image of up to 1 GiB). On this tree, so far:
 - the tools' unit tests pass;
 - the stock PostgreSQL, vsftpd, redis and mariadb modules pass in source
   form;
-- 25 of the QEMU checks pass. One of them, the read-only disk of start-time
-  values, hung once at the kernel's timer calibration on QEMU's `microvm`
-  machine under emulation and passed when run again by itself; the cause is
-  not known. The check set stops at the first failure, so the checks after
-  it have not run on this tree yet.
+- 25 of the QEMU checks pass, and eleven modules of the source-form corpus
+  so far.
+- Two boots on QEMU's `microvm` machine hung (the check of start-time
+  values once, the recording boot of the Firecracker-platform image once).
+  Under emulation on a busy host the kernel's calibration of its clock
+  against the emulated timer fails in about one boot in six (7 of 33 by
+  hand), and on that machine the kernel then waits in `calibrate_delay`
+  for a tick that never comes. The checks and the recording boot now run
+  that machine with guest time counted in instructions when there is no
+  KVM (`-icount`); 24 of 24 boots then reached their end. With KVM the
+  clock's rate comes from the hypervisor. Whether earlier trees were hit
+  less often or only by luck is not known. The checks on that machine
+  (Firecracker platform, stop, volume) have not passed on this tree yet.
 
 The rest of the check set and both corpora are being run again; until that
 finishes, the results below are those of the tree before these changes
