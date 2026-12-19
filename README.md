@@ -965,7 +965,7 @@ nixpkgs that could go upstream:
 | --- | --- | --- |
 | vsftpd | Its Makefile adds stand-in headers with `-idirafter`; the compiler wrapper names musl's headers the same way and later, so the empty stand-ins win. musl also has no `WTMPX_FILE`. | The stock module passes (`smoke-source-fixed.vsftpd`). |
 | redis | Its test modules are built by a hard-coded `gcc`, and its link names libstdc++. | The stock module passes (`source-tests.redis`: PING, SET, GET). |
-| PostgreSQL | PL/Perl needs a shared libperl that nixpkgs does not build for a prefixed compiler; the JIT's bitcode is compiled by a compiler that cannot find the C library; the server is linked without exporting its names, so no extension loads. | The stock module passes (`source-tests.postgresql`), as a PostgreSQL without PL/Perl and without JIT. |
+| PostgreSQL | PL/Perl needs a shared libperl that nixpkgs does not build for a prefixed compiler; the server is linked without exporting its names, so no extension loads. | The stock module passes (`source-tests.postgresql`) with the package as the module takes it: PL/Perl built against a perl with a shared libperl, JIT off as `services.postgresql.enableJIT` is by default. The test does not call PL/Perl, and the variant with JIT has not been built. |
 | mariadb | wsrep-lib uses `ssize_t` without its header; the install step strips the bitcode from every tool. | The stock module passes with only the server linked into the kernel (`smoke-source-linked.mariadb`): see below. |
 
 mariadb's closure has 270 programs carrying about 180 MB of bitcode before
