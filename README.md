@@ -889,8 +889,15 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-On the current tree (the one with the stop path and the values given at
-start; see "The image as the thing you deploy"):
+The tree has changed since the last full verification, in three places
+every image goes through: the tools (a comdat that kept the wrong name), the
+unit step (a shared library that is only data) and the projection (each
+copy trimmed before the merge). On this tree, so far: the stock PostgreSQL
+module in source form passes, and the tools' unit tests pass. The check set
+and both corpora are being run again; until that finishes, the results
+below are those of the tree before these changes (the one with the stop
+path and the values given at start; see "The image as the thing you
+deploy"):
 
 - The tools' unit tests and all 26 QEMU checks pass, through
   `nix-build -A checks` and through `nix flake check path:.`.
@@ -946,27 +953,50 @@ copies of 435 files).
 Linking that with the kernel as one module took 12 GB and was killed on
 the 15 GB machine this was developed on, hence `separatePlugins` (below).
 
-Not reaching the projection, because nixpkgs does not build them in its
-musl and LLVM package set: vsftpd and mariadb fail to compile (a missing
-header or declaration each, in their own sources) and redis calls `gcc`
-by name for its test modules. None of these is patched here: the packages are taken as nixpkgs builds
-them, and that set is less exercised than the default one. PostgreSQL
-stops in its configure step (the cross-built Perl has no shared libperl
-for PL/Perl; `nix-build -A source-tests.postgresql`). That is four of the fourteen C and C++ services tried; ten pass. All nine
+Four packages do not build in nixpkgs' musl and LLVM package set as they
+are: redis, vsftpd, mariadb and PostgreSQL. The compiler patches no
+package. The corrections are in an overlay beside it,
+`nix/nixpkgs-fixes.nix`, which a configuration adds itself
+(`nixpkgs.overlays = [ (import .../nix/nixpkgs-fixes.nix) ]`) and which
+changes nothing outside that package set. Each entry is a correction to
+nixpkgs that could go upstream:
+
+| Package | What stops it | With the overlay |
+| --- | --- | --- |
+| vsftpd | Its Makefile adds stand-in headers with `-idirafter`; the compiler wrapper names musl's headers the same way and later, so the empty stand-ins win. musl also has no `WTMPX_FILE`. | The stock module passes (`smoke-source-fixed.vsftpd`). |
+| redis | Its test modules are built by a hard-coded `gcc`, and its link names libstdc++. | The stock module passes (`source-tests.redis`: PING, SET, GET). |
+| PostgreSQL | PL/Perl needs a shared libperl that nixpkgs does not build for a prefixed compiler; the JIT's bitcode is compiled by a compiler that cannot find the C library; the server is linked without exporting its names, so no extension loads. | The stock module passes (`source-tests.postgresql`), as a PostgreSQL without PL/Perl and without JIT. |
+| mariadb | wsrep-lib uses `ssize_t` without its header; the install step strips the bitcode from every tool. | The package builds. The image does not: see below. |
+
+mariadb's closure has 270 programs carrying about 180 MB of bitcode before
+any library is counted (the server and `mariadb-backup` are about 40 MB
+each). Putting its modules together was killed by the memory limit of the
+15 GB machine this is developed on, with and without the trim before the
+merge. It has not been tried on a larger machine.
+
+Three things these packages turned up were the compiler's, and are fixed
+for every closure:
+
+- A definition that a file ahead in the search order replaces is set aside
+  under a name of its own. C++ type information is such a definition and
+  says `comdat` without naming one; its comdat was renamed a second time
+  and the module did not assemble (mariadb).
+- A shared library that is only data (ICU's libicudata, whose object file a
+  tool writes) was taken for one that only names other libraries, and its
+  symbol was exported by nothing. Its read-only sections now go in as an
+  object under the names it exports (`source/unit.sh`).
+- Each bound copy now loses what no other module names before all are
+  merged (`source/project.sh`), which lowers the memory the merge needs and
+  the size of the copies compiled apart from the kernel's link.
+
+That is fourteen C and C++ services tried: ten pass as nixpkgs builds them,
+three more with the overlay, and mariadb's image does not fit here. All nine
 Go services of the corpus pass.
 
 knot stopped one package short in an earlier run: its dependency xdp-tools
 embeds BPF objects with a link in `--format=binary`, the set's compiler
 driver adds `-lunwind` to every link after the package's arguments, and
 the linker embeds that library as data too, twice, under one symbol name.
-A one-line change per package is not enough for these, going by two that
-were tried outside this repository. PostgreSQL built without PL/Perl gets
-past configure and then fails making its JIT bitcode, where it runs an
-unwrapped clang that does not find the C library's headers. redis given the
-compiler's name compiles its test modules and then links them with `gcc`
-again. A configuration that wants one of these can carry its fixes itself:
-`nixpkgs.overlays` in the configuration applies to the source-form set.
-
 The set's linker (`source/ld.sh`) now reads a library asked for by name in
 the default format whatever the format in force, for every package alike.
 knot also has a thread-local variable aligned to 128 bytes where the image
@@ -976,11 +1006,19 @@ knot builds from the tree, boots and answers.
 The largest link, dnsmasq with all three checks, is at the edge of the
 15 GB machine: see the status above.
 
-A rule for redis's case was tried and taken out again: with `gcc` and
-`g++` on every package's PATH as names for the set's compiler, redis
-builds, but Meson then takes `gcc` for a build-machine compiler and stops
-for want of a build-machine `ar` (argp-standalone was the first to fail).
-The names do more harm across the set than the one package they help.
+A set-wide rule for redis's case was tried twice and taken out again: with
+`gcc` and `g++` on every package's PATH as names for the set's compiler,
+redis builds, but Meson then takes `gcc` for a build-machine compiler and
+stops for want of a build-machine `ar` (argp-standalone was the first to
+fail). The names do more harm across the set than the one package they
+help, which is why redis's correction is in the overlay.
+
+Two other corrections in the overlay have a set-wide form that was not
+adopted, because each changes every package's hash and so costs a rebuild
+of the whole set: moving a package's own `-idirafter` directories after the
+C library's in the compiler wrapper (vsftpd), and adding libc++'s directory
+to the run path where the linker wrapper takes `-lstdc++` as `-lc++`
+(redis).
 
 The knot module did not evaluate for a cross package set, for a reason
 that is not knot's: NixOS takes `nixpkgs.pkgs` through `appendOverlays`,
@@ -1277,6 +1315,8 @@ appliance/           the example appliance and its hello-world server
 nix/module.nix       the NixOS module: options and system.build.nixamura
 nix/facts.nix        configuration extractor
 nix/default.nix      facts -> analysis -> plan -> residual -> image
+nix/nixpkgs-fixes.nix  optional overlay: corrections to nixpkgs for packages that
+                     do not build in the source-form set (not the compiler's)
 enforce/             the pass behind nixamura.enforce: tests before a program's stores, reads and pointer calls
 source/default.nix   the source-form package set: stock nixpkgs, bitcode kept in every output
 source/ld.sh         its linker wrapper: links as asked, then once more to bitcode
