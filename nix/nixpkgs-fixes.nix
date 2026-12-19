@@ -80,19 +80,30 @@ in
   (
     name:
     only name (
-      # (Through the standard environment the package is given, not
+      #
+      # The server has to export its names for the extensions it loads.
+      # Its configure script cannot find the flag for that in a cross
+      # build, and nixpkgs passes it only where the build machine cannot
+      # run what it builds, which is not the case here.
+      #
+      # (All through the standard environment the package is given, not
       # overrideAttrs: the NixOS module builds the package again from its
       # arguments, which keeps the one and drops the other.)
       prev.${name}.override {
         perlSupport = false;
         jitSupport = false;
-        stdenv = final.stdenvAdapters.addAttrsToDerivation {
-          postFixup = ''
-            find "$out/bin" "$out/lib" "$lib" -type f \
-              -exec remove-references-to -t "$dev" -t "$doc" -t "$man" {} +
-            find "$lib" -type f -exec remove-references-to -t "$out" {} +
-          '';
-        } final.stdenv;
+        stdenv = final.stdenv.override (old: {
+          mkDerivationFromStdenv =
+            self: args:
+            (old.mkDerivationFromStdenv self args).overrideAttrs (o: {
+              configureFlags = o.configureFlags ++ [ "LDFLAGS_EX_BE=-Wl,--export-dynamic" ];
+              postFixup = (o.postFixup or "") + ''
+                find "$out/bin" "$out/lib" "$lib" -type f \
+                  -exec remove-references-to -t "$dev" -t "$doc" -t "$man" {} +
+                find "$lib" -type f -exec remove-references-to -t "$out" {} +
+              '';
+            });
+        });
       }
     )
   )
