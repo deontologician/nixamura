@@ -168,9 +168,10 @@ case "$kind" in
     if ! llvm-objcopy --dump-section ".nxm_bitcode=$work/unit.bc" "$file" /dev/null 2> /dev/null || [ ! -s "$work/unit.bc" ]; then
       :
     fi
-    if [ ! -s "$work/unit.bc" ] && [ -z "$text" ] && { [ ! -s "$work/dynsym" ] || data_only "$file"; }; then
+    if [ ! -s "$work/unit.bc" ] && [ -z "$text" ] && { ! grep -qvx -e _init -e _fini "$work/dynsym" || data_only "$file"; }; then
       # A shared object without code of its own. Either all it does is
-      # name other libraries (libpython3.so stands for the versioned one),
+      # name other libraries (libpython3.so stands for the versioned one,
+      # and exports nothing but the C runtime's _init and _fini),
       # or it holds data that others refer to by name (ICU's libicudata,
       # whose object file is written by a tool, not a compiler), which
       # data_only has made into an object. Its link had no module to keep;
