@@ -894,14 +894,21 @@ image goes through: the tools (a comdat that kept the wrong name, code in
 sections a package named), the unit step (a shared library that is only
 data, objects with several sections of one name), the projection (each
 copy trimmed before the merge, the stack alignment of copies compiled
-apart) and the kernel (an image of up to 1 GiB). So far the tools' unit
-tests pass, and the stock PostgreSQL, vsftpd, redis and mariadb modules
-passed in source form one change before this tree (the change after them:
-a library that exports only `_init` and `_fini` is a stub again, which the
-Python check needs). The check set, those four and both corpora are being
-run again on this tree; until that finishes, the results below are those of the tree before
-these changes (the one with the stop path and the values given at start;
-see "The image as the thing you deploy"):
+apart) and the kernel (an image of up to 1 GiB). On this tree, so far:
+
+- the tools' unit tests pass;
+- the stock PostgreSQL, vsftpd, redis and mariadb modules pass in source
+  form;
+- 25 of the QEMU checks pass. One of them, the read-only disk of start-time
+  values, hung once at the kernel's timer calibration on QEMU's `microvm`
+  machine under emulation and passed when run again by itself; the cause is
+  not known. The check set stops at the first failure, so the checks after
+  it have not run on this tree yet.
+
+The rest of the check set and both corpora are being run again; until that
+finishes, the results below are those of the tree before these changes
+(the one with the stop path and the values given at start; see "The image
+as the thing you deploy"):
 
 - The tools' unit tests and all 26 QEMU checks pass, through
   `nix-build -A checks` and through `nix flake check path:.`.
