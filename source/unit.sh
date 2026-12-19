@@ -78,6 +78,9 @@ place() {
       sub(/^ *\[ *[0-9]+\] /, "")
       flags = $7
       if (flags ~ /^[0-9]+$/) flags = "-"
+      # An object can hold several sections of one name (one for each
+      # COMDAT group), and a rename covers them all.
+      if (seen[$1]++) next
       print $1, $2, flags
     }')
   if [ "${#renames[@]}" -gt 0 ]; then

@@ -1,0 +1,24 @@
+From: nixamura
+Subject: [PATCH 6/6] x86: an image of up to 1 GiB
+
+A closure with a few hundred programs is more than the 512 MiB an image
+that is not relocated may take. The image loads no modules, so the
+address space the larger limit takes from them is not missed.
+---
+--- a/arch/x86/include/asm/page_64_types.h	2026-12-19 05:34:45.064933675 +0000
++++ b/arch/x86/include/asm/page_64_types.h	2026-12-19 05:34:53.640246449 +0000
+@@ -81,10 +81,10 @@
+  * If KASLR is disabled we can shrink it to 0.5 GiB and increase the size
+  * of the modules area to 1.5 GiB.
+  */
+-#ifdef CONFIG_RANDOMIZE_BASE
++/*
++ * nixamura: the image holds the closure's programs and loads no modules,
++ * so it takes the larger limit whether or not it is relocated.
++ */
+ #define KERNEL_IMAGE_SIZE	(1024 * 1024 * 1024)
+-#else
+-#define KERNEL_IMAGE_SIZE	(512 * 1024 * 1024)
+-#endif
+ 
+ #endif /* _ASM_X86_PAGE_64_DEFS_H */

@@ -196,6 +196,28 @@ fn type_end(s: &str) -> Option<usize> {
     None
 }
 
+/// Code a package placed in a section of its own name goes where all code
+/// goes. libc++ keeps `operator new` in `__lcxx_override`; the kernel's
+/// linker script has no place for such a section, and the linker would put
+/// it after the last code it knows of, which is the part of the image that
+/// is freed once the kernel has started. A section whose bounds the program
+/// asks for is refused before this (section_bounds).
+pub fn code_in_the_text(ir: &str) -> String {
+    const ATTRIBUTE: &str = " section \"";
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        let at = if line.starts_with("define ") { line.rfind(ATTRIBUTE) } else { None };
+        match at.and_then(|at| line[at + ATTRIBUTE.len()..].find('"').map(|end| (at, at + ATTRIBUTE.len() + end + 1))) {
+            Some((at, end)) => {
+                out.push_str(&line[..at]);
+                out.push_str(&line[end..]);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// `__start_X` and `__stop_X` are symbols a linker defines around the
 /// output section X, for code that collects records from every object by
 /// putting them in that section (systemd's error maps and destructor
@@ -1295,6 +1317,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let ir = forwarders(&ir);
             let ir = no_dependent_libraries(&ir);
             let (ir, _) = section_bounds(&ir)?;
+            let ir = code_in_the_text(&ir);
             let ir = no_retpolines(&ir);
             let ir = no_wide_strlen(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)));
             let ir = libcalls(&ir, &defined_names(&ir))?;
@@ -1535,6 +1558,12 @@ mod tests {
         assert!(out.contains("asm sideeffect \"\\0Ap1_restorer:\\0A\\09mov $$15,%rax\\0A\\09syscall\\0A1:\\09jmp 1b\\0Aother:\\0A\", \"~{dirflag}\"()"));
         assert!(out.contains("store ptr @restorer, ptr %p"));
         assert_eq!(asm_labels("define void @f() {\n  ret void\n}\n", "p1_").1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn code_in_a_named_section_goes_to_the_text() {
+        let ir = "define weak ptr @_Znwm(i64 %0) #3 section \"__lcxx_override\" comdat {\n@c = global i32 0, section \"OTHER\"\n";
+        assert_eq!(code_in_the_text(ir), "define weak ptr @_Znwm(i64 %0) #3 comdat {\n@c = global i32 0, section \"OTHER\"\n");
     }
 
     #[test]

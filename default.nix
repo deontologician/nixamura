@@ -245,6 +245,22 @@ let
     }
     withFixes
   ];
+  # And with only the server linked into the kernel, for a closure whose
+  # programs are more than the build machine can merge at once (mariadb).
+  smoke-source-linked = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+    withFixes
+    (
+      { config, ... }:
+      {
+        nixamura.linkedPrograms = [ "${config.services.mysql.package}/bin/mariadbd" ];
+      }
+    )
+  ];
   # And with the programs that have no bitcode (Go's, static ones) kept as
   # ordinary executables next to the linked-in ones.
   smoke-source-carried = smokeWith [
@@ -356,6 +372,7 @@ in
     smoke-source-checked
     smoke-source-separate
     smoke-source-fixed
+    smoke-source-linked
     smoke-source-carried
     smoke-source-carried-separate
     ;

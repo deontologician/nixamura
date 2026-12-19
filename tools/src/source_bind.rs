@@ -520,7 +520,7 @@ impl Binder {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] --plugins <file> --out <dir>";
+    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] [--linked <file>] --plugins <file> --out <dir>";
     let mut opt: HashMap<&str, &str> = HashMap::new();
     for pair in args.chunks(2) {
         match pair {
@@ -763,8 +763,25 @@ pub fn main(args: &[String]) -> Result<(), String> {
     write(format!("{out}/starts.tsv"), &starts)?;
     // The copies some program starts with. The others are reached only by
     // dlopen, and the projection can compile those apart from the rest.
+    // With --linked, only the copies the listed programs start with: the
+    // projection then compiles every other copy apart as well, which is as
+    // correct and keeps the kernel's link to what the list names.
+    let linked: Option<BTreeSet<String>> = match opt.get("--linked") {
+        Some(file) => Some(read(file)?.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()),
+        None => None,
+    };
+    if let Some(linked) = &linked {
+        for path in linked {
+            if !programs.iter().any(|program| &binder.units[program.exe].path == path) {
+                return Err(format!("{path} is to be linked into the kernel, and is not a program of this closure"));
+            }
+        }
+    }
     let mut started: BTreeSet<usize> = BTreeSet::new();
     for (p, program) in programs.iter().enumerate() {
+        if linked.as_ref().is_some_and(|linked| !linked.contains(&binder.units[program.exe].path)) {
+            continue;
+        }
         for unit in program.scope.order.iter().chain(&program.start) {
             if let Some(c) = color[p].get(unit) {
                 started.insert(variant[c]);

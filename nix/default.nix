@@ -74,8 +74,8 @@ rec {
   projected =
     if projectedPlain == null || config.nixamura.enforce == [ ] then
       projectedPlain
-    else if config.nixamura.separatePlugins || config.nixamura.machineCodePrograms then
-      throw "nixamura: enforce cannot be combined with separatePlugins or machineCodePrograms: their separately compiled and carried code would run unchecked"
+    else if config.nixamura.separatePlugins || config.nixamura.machineCodePrograms || config.nixamura.linkedPrograms != null then
+      throw "nixamura: enforce cannot be combined with separatePlugins, linkedPrograms or machineCodePrograms: their separately compiled and carried code would run unchecked"
     else
       pkgs.runCommand "nixamura-projected-enforced"
         {
@@ -129,6 +129,7 @@ rec {
           export JOBS=$NIX_BUILD_CORES
           ${lib.optionalString config.nixamura.separatePlugins "export SEPARATE=1"}
           ${lib.optionalString config.nixamura.machineCodePrograms "export CARRY=1"}
+          ${lib.optionalString (config.nixamura.linkedPrograms != null) "export LINKED=${pkgs.writeText "nixamura-linked-programs" (lib.concatLines config.nixamura.linkedPrograms)}"}
           bash ${../source/project.sh} ${closure}/store-paths $out
         '';
 
@@ -502,6 +503,7 @@ rec {
       ../kernel/patches/0003-x86-entry-dispatch-call-site-specialized-system-calls.patch
       ../kernel/patches/0004-x86-run-the-closure-s-programs-in-ring-0.patch
       ../kernel/patches/0005-nixamura-programs-linked-into-the-image.patch
+      ../kernel/patches/0006-x86-an-image-of-up-to-1-GiB.patch
     ];
     hardeningDisable = [ "all" ];
     enableParallelBuilding = true;

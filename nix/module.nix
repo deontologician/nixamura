@@ -98,6 +98,24 @@
       '';
     };
 
+    linkedPrograms = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      example = lib.literalExpression ''[ "''${config.services.mysql.package}/bin/mariadbd" ]'';
+      description = ''
+        With sourceForm: the programs, by path, whose code is linked into
+        the kernel. Every other program of the closure, and every shared
+        object the listed ones do not start with, is still compiled from
+        its source form, but apart, to machine code that calls into the
+        kernel by function call. All of it runs the same way; the list
+        says where the kernel's link spends its memory. With a list, the
+        programs are never held in one module, so the image keeps every
+        system call. For closures with more programs than the build
+        machine can merge at once (mariadb's 270). A path that is not a
+        program of the closure fails the build.
+      '';
+    };
+
     enforce = lib.mkOption {
       type = lib.types.listOf (
         lib.types.enum [
