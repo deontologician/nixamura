@@ -310,6 +310,21 @@ let
       ''
   ) smokeCorpus;
 
+  # QEMU for the machine that stands in for Firecracker. Without KVM, guest
+  # time goes by instructions executed, not by the host's clock. Otherwise
+  # a busy host makes the kernel's calibration of its clock against the
+  # emulated timer fail now and then (about one boot in six while a build
+  # ran beside it), and on this machine the kernel then waits in
+  # calibrate_delay for a tick that never comes. With KVM the clock's rate
+  # comes from the hypervisor and none of this happens.
+  microvmQemu = pkgs.writeShellScript "qemu-microvm" ''
+    if [ -w /dev/kvm ]; then
+      exec qemu-system-x86_64 "$@"
+    else
+      exec qemu-system-x86_64 -icount shift=auto "$@"
+    fi
+  '';
+
   qemuTest =
     name: script: args:
     pkgs.runCommand "nixamura-${name}-test"
@@ -417,21 +432,24 @@ in
     # devices and runs without KVM: found through ACPI, then the older way,
     # named on the command line.
     firecracker = pkgs.runCommand "nixamura-firecracker-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
+      export QEMU=${microvmQemu}
       MACHINE=microvm NET_DEVICE=virtio-net-device bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee $out
       MACHINE=microvm,acpi=off NET_DEVICE=virtio-net-device PORT=18081 bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
       # An address given at start replaces the one the image was built with.
       MACHINE=microvm NET_DEVICE=virtio-net-device PORT=18082 GUEST=10.0.2.77 APPEND="ip=10.0.2.77::10.0.2.2:255.255.255.0::eth0:off" bash ${./tests/boot-test.sh} ${firecracker.image}/bzImage ${./tests/expected-response.txt} | tee -a $out
     '';
     secret = pkgs.runCommand "nixamura-secret-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs ]; } ''
+      export QEMU=${microvmQemu}
       bash ${./tests/secret-test.sh} ${secretTest.image}/bzImage | tee $out
     '';
     stop = pkgs.runCommand "nixamura-stop-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs pkgs.socat ]; } ''
+      export QEMU=${microvmQemu}
       bash ${./tests/stop-test.sh} ${stopTest.image}/bzImage | tee $out
       MACHINE=microvm,acpi=off bash ${./tests/stop-test.sh} ${stopTest.image}/bzImage | tee -a $out
     '';
     volume = pkgs.runCommand "nixamura-volume-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl pkgs.e2fsprogs ]; } ''
       bash ${./tests/volume-test.sh} ${volumeTest.image}/bzImage | tee $out
-      MACHINE=microvm NET_DEVICE=virtio-net-device BLK_DEVICE=virtio-blk-device \
+      MACHINE=microvm NET_DEVICE=virtio-net-device BLK_DEVICE=virtio-blk-device QEMU=${microvmQemu} \
         bash ${./tests/volume-test.sh} ${volumeFirecracker.image}/bzImage | tee -a $out
     '';
     smp = pkgs.runCommand "nixamura-smp-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''

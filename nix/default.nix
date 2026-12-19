@@ -240,9 +240,16 @@ rec {
   # carries virtio over MMIO as Firecracker does.
   emulated =
     if factsAttrs.platform == "firecracker-x86_64" then
-      { machine = "microvm"; net = "virtio-net-device"; }
+      {
+        machine = "microvm";
+        net = "virtio-net-device";
+        # Without KVM, guest time by instructions executed: on this machine
+        # the kernel's clock calibration fails now and then on a busy host
+        # and the boot then hangs (see microvmQemu in ../default.nix).
+        time = '' $([ -w /dev/kvm ] || echo "-icount shift=auto")'';
+      }
     else
-      { machine = "pc"; net = "virtio-net-pci"; };
+      { machine = "pc"; net = "virtio-net-pci"; time = ""; };
   snap = config.nixamura.snapshot;
   forwards = lib.imap0 (i: port: {
     guest = port;
@@ -260,7 +267,7 @@ rec {
       ''
         console=$PWD/console.log
         qemu-system-x86_64 \
-          -machine ${emulated.machine},accel=kvm:tcg -cpu max -m 1024 \
+          -machine ${emulated.machine},accel=kvm:tcg -cpu max -m 1024${emulated.time} \
           -nodefaults -no-reboot -display none -serial "file:$console" \
           -kernel ${image1}/bzImage \
           -append "loglevel=7 nixamura.snapshot=${toString snap.period}" \
@@ -681,7 +688,7 @@ rec {
   # 127.0.0.1:$NIXAMURA_PORT (default 8080).
   run = pkgs.writeShellScriptBin "nixamura-run" ''
     exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 \
-      -machine ${emulated.machine},accel=kvm:tcg -cpu max -m ''${NIXAMURA_MEM:-1024} \
+      -machine ${emulated.machine},accel=kvm:tcg -cpu max -m ''${NIXAMURA_MEM:-1024}${emulated.time} \
       -nodefaults -no-reboot -display none -serial stdio \
       -kernel ${image}/bzImage \
       -netdev user,id=n0,hostfwd=tcp:127.0.0.1:''${NIXAMURA_PORT:-8080}-:80 \
