@@ -168,6 +168,29 @@ ls -d "$work"/bind/v/* | xargs -P "$jobs" -n 1 bash -c 'set -euo pipefail; varia
 ls -d "$work"/bind/p/* | xargs -P "$jobs" -n 1 bash -c 'set -euo pipefail; start_one "$0"' || die "some start modules could not be compiled"
 
 ls "$work"/bind/v/*/module.bc "$work"/bind/p/*/start.bc > "$work/modules"
+
+# Before they are put together, each copy loses what nothing outside it
+# names: every name is bound by now, so a definition that no other module
+# and no machine code refers to, and that is not a program's entry point,
+# can only be used from inside its own module. The same is done once more
+# for the whole below, where it removes more; done here first, the whole is
+# small enough to hold in memory for a closure the size of mariadb's, and a
+# copy compiled apart from the kernel's link carries only what can be
+# reached in it.
+{
+  xargs -P "$jobs" -n 16 llvm-nm --undefined-only < "$work/modules" 2> /dev/null | awk 'NF == 2 { print $2 }'
+  ls "$work"/bind/v/*/native.o 2> /dev/null | xargs -r -n 16 llvm-nm --undefined-only 2> /dev/null | awk 'NF == 2 { print $2 }'
+  cut -f2 "$work/bind/index.tsv"
+  printf '%s\n' _Unwind_Resume nxm_unwind_resume
+} | sort -u > "$work/named"
+export NAMED=$work/named
+trim_one() {
+  opt -passes='internalize,globaldce' -internalize-public-api-file="$NAMED" "$1" -o "$1.trimmed"
+  mv "$1.trimmed" "$1"
+}
+export -f trim_one
+ls "$work"/bind/v/*/module.bc | xargs -P "$jobs" -n 1 bash -c 'set -euo pipefail; trim_one "$0"' || die "some files could not be trimmed"
+
 llvm-link "@$work/modules" -o "$work/merged.bc" || die "the modules do not link"
 if ls "$work"/bind/v/*/native.o > "$work/natives" 2> /dev/null; then
   ld.lld -r -d -o "$work/native.o" "@$work/natives"
