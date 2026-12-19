@@ -899,7 +899,7 @@ apart) and the kernel (an image of up to 1 GiB). On this tree, so far:
 - the tools' unit tests pass;
 - the stock PostgreSQL, vsftpd, redis and mariadb modules pass in source
   form;
-- 25 of the QEMU checks pass, and eleven modules of the source-form corpus
+- 25 of the QEMU checks pass, and nine modules of the source-form corpus
   so far.
 - Two boots on QEMU's `microvm` machine hung (the check of start-time
   values once, the recording boot of the Firecracker-platform image once).
