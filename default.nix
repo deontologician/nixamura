@@ -155,15 +155,23 @@ let
         "dlopen-order"
       ];
     };
+  # Corrections to nixpkgs for packages that do not build in the set that
+  # source form builds (nix/nixpkgs-fixes.nix). Not part of the compiler: a
+  # configuration adds the overlay as these tests do.
+  withFixes = {
+    nixpkgs.overlays = [ (import ./nix/nixpkgs-fixes.nix) ];
+  };
   redisSource =
     (evalNixos [
       ./tests/redis.nix
       inSourceForm
+      withFixes
     ]).config.system.build.nixamura;
   postgresqlSource =
     (evalNixos [
       ./tests/postgresql.nix
       inSourceForm
+      withFixes
     ]).config.system.build.nixamura;
 
   # Stock modules for the smoke corpus. Each is evaluated twice: once to
@@ -225,6 +233,17 @@ let
       nixamura.ring0 = true;
       nixamura.level = 0;
     }
+  ];
+  # And with the corrections to nixpkgs, for the modules whose packages do
+  # not build in the source-form set without them (vsftpd, mariadb).
+  smoke-source-fixed = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.separatePlugins = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+    withFixes
   ];
   # And with the programs that have no bitcode (Go's, static ones) kept as
   # ordinary executables next to the linked-in ones.
@@ -336,6 +355,7 @@ in
     smoke-source-enforced
     smoke-source-checked
     smoke-source-separate
+    smoke-source-fixed
     smoke-source-carried
     smoke-source-carried-separate
     ;

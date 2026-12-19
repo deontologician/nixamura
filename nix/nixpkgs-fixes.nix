@@ -1,0 +1,75 @@
+# Packages that do not build in nixpkgs' own musl-and-clang cross set, which
+# is the set source form builds, each with the change that lets it build.
+#
+# None of this is part of the compiler. It is an overlay a configuration may
+# add (`nixpkgs.overlays = [ (import .../nix/nixpkgs-fixes.nix) ]`), of
+# corrections to nixpkgs, kept in one place so that each can go upstream and
+# be deleted here. Outside that set every package is left as it is.
+final: prev:
+let
+  inherit (final) lib;
+  here = final.stdenv.hostPlatform.isMusl && (final.stdenv.hostPlatform.useLLVM or false);
+  only = name: fixed: if here then fixed else prev.${name};
+  addCflags =
+    extra: p:
+    p.overrideAttrs (o: {
+      env = (o.env or { }) // {
+        NIX_CFLAGS_COMPILE = toString (o.env.NIX_CFLAGS_COMPILE or "") + " " + extra;
+      };
+    });
+in
+{
+  # The Makefile adds a directory of stand-in headers with -idirafter. The
+  # compiler wrapper names the C library's headers the same way and later,
+  # so the empty stand-ins for sys/sendfile.h and sys/prctl.h were found
+  # first.
+  # musl has updwtmpx (which does nothing) and no WTMPX_FILE to pass it.
+  vsftpd = only "vsftpd" (addCflags ''-DWTMPX_FILE="/dev/null/wtmpx"'' (
+    prev.vsftpd.overrideAttrs (o: {
+      postPatch = (o.postPatch or "") + ''
+        substituteInPlace Makefile --replace-fail "-idirafter dummyinc" ""
+      '';
+    })
+  ));
+
+  # The test modules are compiled and linked by a hard-coded `gcc`, and the
+  # link names libstdc++, which this set's linker takes as libc++ without
+  # its directory reaching the run path.
+  redis = only "redis" (prev.redis.overrideAttrs (o: {
+    nativeBuildInputs = o.nativeBuildInputs ++ [
+      (final.buildPackages.runCommand "compiler-names" { } ''
+        mkdir -p $out/bin
+        ln -s ${final.stdenv.cc}/bin/${final.stdenv.cc.targetPrefix}cc $out/bin/gcc
+        ln -s ${final.stdenv.cc}/bin/${final.stdenv.cc.targetPrefix}c++ $out/bin/g++
+      '')
+    ];
+    env = (o.env or { }) // {
+      NIX_LDFLAGS = toString (o.env.NIX_LDFLAGS or "") + " -rpath ${final.stdenv.cc.libcxx}/lib";
+    };
+  }));
+
+  # wsrep-lib uses ssize_t without including the header that declares it;
+  # libstdc++'s headers happen to bring it in, libc++'s do not.
+  mariadb = only "mariadb" (addCflags "-include sys/types.h" prev.mariadb);
+
+  # PL/Perl needs a shared libperl, which nixpkgs does not build for a
+  # compiler with a target prefix; the JIT's bitcode is compiled by a
+  # compiler that cannot find the C library's headers in a cross build.
+  # Both are left out.
+  #
+  # nixpkgs keeps the outputs from referring to each other by letting the
+  # linker drop the unused code that names their paths. In this set a file
+  # also carries the bitcode of its whole link, which still names them, so
+  # those names are taken out the way nixpkgs already does for one program.
+  postgresql = only "postgresql" ((prev.postgresql.override {
+      perlSupport = false;
+      jitSupport = false;
+    }).overrideAttrs
+      (o: {
+        postFixup = (o.postFixup or "") + ''
+          find "$out/bin" "$out/lib" "$lib" -type f \
+            -exec remove-references-to -t "$dev" -t "$doc" -t "$man" {} +
+          find "$lib" -type f -exec remove-references-to -t "$out" {} +
+        '';
+      }));
+}
