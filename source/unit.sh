@@ -117,6 +117,34 @@ preemptible() {
 native=
 extra=
 dl=()
+# A shared object that is only data: no code, nothing for the loader to
+# relocate, and every name it exports an object in a read-only section. The
+# bytes of those sections, under the same names, are all there is to it, and
+# they are put in an object as if its link had kept one ($work/native.o).
+# Fails, leaving nothing, for a file that is anything else.
+data_only() {
+  local file=$1 objects=() index name type address offset size flags align at symbols
+  [ "$(llvm-readelf -r "$file" 2> /dev/null | grep -c '^[0-9a-f]\{8,\} ')" = 0 ] || return 1
+  llvm-readelf --dyn-syms --wide "$file" | awk '$1 ~ /^[0-9]+:$/ && $7 != "UND" { print $2, $4, $7, $8 }' | sed 's/@.*//' > "$work/data.symbols"
+  [ -s "$work/data.symbols" ] || return 1
+  if awk '$2 != "OBJECT" || $3 !~ /^[0-9]+$/ { bad = 1 } END { exit !bad }' "$work/data.symbols"; then return 1; fi
+  llvm-readelf -S --wide "$file" | sed -n 's/^ *\[ *\([0-9]*\)\] */\1 /p' > "$work/data.sections"
+  for index in $(awk '{ print $3 }' "$work/data.symbols" | sort -un); do
+    read -r _ name type address offset size _ flags _ _ align < <(awk -v i="$index" '$1 == i' "$work/data.sections")
+    [ "$type" = PROGBITS ] && [ "$flags" = A ] || return 1
+    tail -c "+$((16#$offset + 1))" "$file" | head -c "$((16#$size))" > "$work/data.$index.bin"
+    symbols=()
+    while read -r at _ _ name; do
+      symbols+=(--add-symbol "$name=.rodata:$((16#$at - 16#$address)),global,object")
+    done < <(awk -v i="$index" '$3 == i' "$work/data.symbols")
+    (cd "$work" && llvm-objcopy -I binary -O elf64-x86-64 --strip-all \
+      --rename-section .data=.rodata,alloc,load,readonly,data,contents "data.$index.bin" "data.$index.raw.o") || return 1
+    llvm-objcopy --set-section-alignment ".rodata=$align" "${symbols[@]}" "$work/data.$index.raw.o" "$work/data.$index.o" || return 1
+    objects+=("$work/data.$index.o")
+  done
+  ld.lld -r -o "$work/native.o" "${objects[@]}" || return 1
+  native=$work/native.o
+}
 case "$kind" in
   file)
     runpath=$(dynamic "$file" RUNPATH)
@@ -137,10 +165,13 @@ case "$kind" in
     if ! llvm-objcopy --dump-section ".nxm_bitcode=$work/unit.bc" "$file" /dev/null 2> /dev/null || [ ! -s "$work/unit.bc" ]; then
       :
     fi
-    if [ ! -s "$work/unit.bc" ] && [ -z "$text" ]; then
-      # A shared object without code of its own: all it does is name other
-      # libraries (libpython3.so stands for the versioned one). Its link
-      # had no module to keep; an empty one is the whole of it.
+    if [ ! -s "$work/unit.bc" ] && [ -z "$text" ] && { [ ! -s "$work/dynsym" ] || data_only "$file"; }; then
+      # A shared object without code of its own. Either all it does is
+      # name other libraries (libpython3.so stands for the versioned one),
+      # or it holds data that others refer to by name (ICU's libicudata,
+      # whose object file is written by a tool, not a compiler), which
+      # data_only has made into an object. Its link had no module to keep;
+      # an empty one is the whole of it.
       printf 'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\ntarget triple = "%s"\n' "$TARGET" \
         | llvm-as -o "$work/unit.bc"
     fi
@@ -153,7 +184,7 @@ case "$kind" in
       : > "$out/opaque"
       exit 0
     fi
-    if llvm-objcopy --dump-section ".nxm_native=$work/native.o" "$file" /dev/null 2> /dev/null && [ -s "$work/native.o" ]; then
+    if [ -z "$native" ] && llvm-objcopy --dump-section ".nxm_native=$work/native.o" "$file" /dev/null 2> /dev/null && [ -s "$work/native.o" ]; then
       native=$work/native.o
     fi
     preemptible "$file" > "$out/preempt"
