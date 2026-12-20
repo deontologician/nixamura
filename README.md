@@ -889,42 +889,35 @@ into the kernel. It answers byte for byte as the stock NixOS baseline
 does; first response 7.9 s after QEMU starts under emulation.
 
 The small images keep 167 system calls, the appliance keeps 223.
-The tree has changed since the last full verification, in code every
-image goes through: the tools (a comdat that kept the wrong name, code in
-sections a package named), the unit step (a shared library that is only
-data, objects with several sections of one name), the projection (each
-copy trimmed before the merge, the stack alignment of copies compiled
-apart) and the kernel (an image of up to 1 GiB). On this tree, so far:
+On the current tree (the one with the corrections to the tools, the unit
+step, the projection and the kernel's image size that the larger closures
+needed), in one run:
 
-- the tools' unit tests pass;
-- the stock PostgreSQL, vsftpd, redis and mariadb modules pass in source
-  form;
-- 25 of the QEMU checks pass.
-- All 19 modules of the source-form corpus pass.
-- Two boots on QEMU's `microvm` machine hung (the check of start-time
-  values once, the recording boot of the Firecracker-platform image once).
-  Under emulation on a busy host the kernel's calibration of its clock
-  against the emulated timer fails in about one boot in six (7 of 33 by
-  hand), and on that machine the kernel then waits in `calibrate_delay`
-  for a tick that never comes. The checks and the recording boot now run
-  that machine with guest time counted in instructions when there is no
-  KVM (`-icount`); 24 of 24 boots then reached their end. With KVM the
-  clock's rate comes from the hypervisor. Whether earlier trees were hit
-  less often or only by luck is not known. The checks on that machine
-  (Firecracker platform, stop, volume) have not passed on this tree yet.
-
-The rest of the check set and the ELF-form corpus are being run again; until that
-finishes, the results below are those of the tree before these changes
-(the one with the stop path and the values given at start; see "The image
-as the thing you deploy"):
-
-- The tools' unit tests and all 26 QEMU checks pass, through
-  `nix-build -A checks` and through `nix flake check path:.`.
+- The tools' unit tests and the whole check set pass through
+  `nix flake check path:.`. `nix-build -A checks` passed every check but
+  the Firecracker-platform one on the commit before, where the recording
+  boot's QEMU command line had two options joined; that is corrected, and
+  the flake's check set, which is the same set, passes with it.
 - All 19 source-form modules below pass.
+- The stock PostgreSQL, vsftpd, redis and mariadb modules pass in source
+  form with the corrections in `nix/nixpkgs-fixes.nix`.
 - All 21 modules of the ELF-form corpus (`smoke`) pass.
 
-The variants with checks compiled in (`nixamura.enforce`) were not rerun on
-this tree. On the tree before it (the Firecracker platform and volumes, no
+Boots on QEMU's `microvm` machine hung now and then during this run (the
+check of start-time values once, the recording boot of the
+Firecracker-platform image once). Under emulation on a busy host the
+kernel's calibration of its clock against the emulated timer fails in
+about one boot in six (7 of 33 by hand), and on that machine the kernel
+then waits in `calibrate_delay` for a tick that never comes. The checks
+and the recording boot now run that machine with guest time counted in
+instructions when there is no KVM (`-icount`); 24 of 24 boots by hand then
+reached their end, and the Firecracker-platform, stop, volume and
+start-time-values checks pass that way. With KVM the clock's rate comes
+from the hypervisor. Whether earlier trees were hit less often or only by
+luck is not known.
+
+The variants with checks compiled in (`nixamura.enforce`) are being rerun
+on this tree. On an earlier tree (the Firecracker platform and volumes, no
 stop path), five modules passed with store checks alone and again with all
 three checks.
 
