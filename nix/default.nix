@@ -246,7 +246,7 @@ rec {
         # Without KVM, guest time by instructions executed: on this machine
         # the kernel's clock calibration fails now and then on a busy host
         # and the boot then hangs (see microvmQemu in ../default.nix).
-        time = '' $([ -w /dev/kvm ] || echo "-icount shift=auto")'';
+        time = " $([ -w /dev/kvm ] || echo '-icount shift=auto')";
       }
     else
       { machine = "pc"; net = "virtio-net-pci"; time = ""; };
