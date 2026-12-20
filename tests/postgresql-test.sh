@@ -13,7 +13,7 @@ work=$(mktemp -d)
 console=$work/console.log
 
 "$qemu" \
-  -machine pc,accel=kvm:tcg -cpu max -m 1024 \
+  -machine pc,accel=kvm:tcg -cpu max -m "${MEMORY:-2048}" \
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
   -kernel "$image" \
@@ -46,4 +46,9 @@ ready=$(grep -n 'nixamura: postgresql ready' "$console" | cut -d: -f1)
 [ -n "$ready" ] || fail "no readiness message on the console"
 [ "$(sql residual 'create table t as select 1 as x; select count(*) from t' | tail -1)" = 1 ] || fail "cannot write"
 
-echo "PASS: stock PostgreSQL module answered after ${took}s (notify readiness, then postgresql-setup created the database)"
+# A procedural language the server loads as a plugin: PL/Perl brings
+# libperl in with it.
+perl=$(sql residual "create extension plperl; create function nxm_join(text, int) returns text as 'return join(q{-}, (\$_[0]) x \$_[1]);' language plperl; select nxm_join('ab', 3)" | tail -1)
+[ "$perl" = ab-ab-ab ] || fail "PL/Perl: expected ab-ab-ab, got '$perl'"
+
+echo "PASS: stock PostgreSQL module answered after ${took}s (notify readiness, then postgresql-setup created the database; PL/Perl ran a function)"

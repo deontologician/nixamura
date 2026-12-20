@@ -23,6 +23,8 @@
     enable = true;
     enableTCPIP = true;
     ensureDatabases = [ "residual" ];
+    # A procedural language the server loads as a plugin, libperl with it.
+    extensions = ps: [ ps.plperl ];
     authentication = "host all all 10.0.2.2/32 trust";
   };
 
