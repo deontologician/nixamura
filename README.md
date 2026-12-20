@@ -914,9 +914,9 @@ from the hypervisor. Whether earlier trees were hit less often or only by
 luck is not known.
 
 Of the variants with checks compiled in (`nixamura.enforce`), memcached,
-lighttpd, haproxy, chrony and dnsmasq pass with store checks alone, and
-the first four again with all three checks. dnsmasq with all three checks
-did not build in that run: its kernel link was killed for memory (see
+lighttpd, haproxy, chrony and dnsmasq pass with store checks alone and
+again with all three checks. dnsmasq with all three checks passed on its
+second build: in the first its kernel link was killed for memory (see
 below).
 
 knot, like openssh, unbound, mosquitto and tor, is built with
@@ -927,7 +927,9 @@ dnsmasq with all three checks is the largest link here and sits at the edge
 of the 15 GB machine this is developed on. Its kernel link was killed for
 memory twice on the earlier tree before it passed; the build that passed was
 watched at 12.5 GB, with a swap file added to the machine (which it was not
-seen to use) and nothing else running. `nixamura.enforce` cannot be
+seen to use) and nothing else running. On the current tree it was
+killed once at about 11 GB and passed when built again, alone, with a swap
+file added that again showed no use. `nixamura.enforce` cannot be
 combined with `separatePlugins`, which is what brings the larger closures'
 links down, so a machine with less memory cannot build this one.
 
