@@ -899,8 +899,8 @@ apart) and the kernel (an image of up to 1 GiB). On this tree, so far:
 - the tools' unit tests pass;
 - the stock PostgreSQL, vsftpd, redis and mariadb modules pass in source
   form;
-- 25 of the QEMU checks pass, and nine modules of the source-form corpus
-  so far.
+- 25 of the QEMU checks pass.
+- All 19 modules of the source-form corpus pass.
 - Two boots on QEMU's `microvm` machine hung (the check of start-time
   values once, the recording boot of the Firecracker-platform image once).
   Under emulation on a busy host the kernel's calibration of its clock
@@ -913,7 +913,7 @@ apart) and the kernel (an image of up to 1 GiB). On this tree, so far:
   less often or only by luck is not known. The checks on that machine
   (Firecracker platform, stop, volume) have not passed on this tree yet.
 
-The rest of the check set and both corpora are being run again; until that
+The rest of the check set and the ELF-form corpus are being run again; until that
 finishes, the results below are those of the tree before these changes
 (the one with the stop path and the values given at start; see "The image
 as the thing you deploy"):
