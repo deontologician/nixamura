@@ -893,11 +893,8 @@ On the current tree (the one with the corrections to the tools, the unit
 step, the projection and the kernel's image size that the larger closures
 needed), in one run:
 
-- The tools' unit tests and the whole check set pass through
-  `nix flake check path:.`. `nix-build -A checks` passed every check but
-  the Firecracker-platform one on the commit before, where the recording
-  boot's QEMU command line had two options joined; that is corrected, and
-  the flake's check set, which is the same set, passes with it.
+- The tools' unit tests and the whole check set pass, through
+  `nix-build -A checks` and through `nix flake check path:.`.
 - All 19 source-form modules below pass.
 - The stock PostgreSQL, vsftpd, redis and mariadb modules pass in source
   form with the corrections in `nix/nixpkgs-fixes.nix`.
@@ -916,10 +913,11 @@ start-time-values checks pass that way. With KVM the clock's rate comes
 from the hypervisor. Whether earlier trees were hit less often or only by
 luck is not known.
 
-The variants with checks compiled in (`nixamura.enforce`) are being rerun
-on this tree. On an earlier tree (the Firecracker platform and volumes, no
-stop path), five modules passed with store checks alone and again with all
-three checks.
+Of the variants with checks compiled in (`nixamura.enforce`), memcached,
+lighttpd, haproxy, chrony and dnsmasq pass with store checks alone, and
+the first four again with all three checks. dnsmasq with all three checks
+did not build in that run: its kernel link was killed for memory (see
+below).
 
 knot, like openssh, unbound, mosquitto and tor, is built with
 `separatePlugins`. Without it, its kernel link was killed at 12.5 GB by the
