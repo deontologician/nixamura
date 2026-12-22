@@ -94,6 +94,8 @@ struct State {
     /// It is only used to predict the number a call will give, and each
     /// prediction is checked where it is made.
     fdt: Option<im_rc::OrdSet<u64>>,
+    /// Whether this is a process the program forked.
+    is_child: bool,
     /// The status flags (as F_GETFL gives them) of such a descriptor.
     fd_fl: im_rc::HashMap<u64, u64>,
     /// A number such a descriptor was duplicated from and is still open
@@ -281,6 +283,18 @@ struct Ev {
     /// A run-time value that is another plus a constant.
     plus: HashMap<LLVMValueRef, (LLVMValueRef, u64)>,
     path_results: Vec<(Vec<u8>, i64)>,
+    /// The functions from which a call that starts a process or a program
+    /// can be reached by direct calls (found when first asked for).
+    starters: Option<HashSet<LLVMValueRef>>,
+    /// Calls left in the output as written (outside the code that a failed
+    /// check falls back to) to such a function, by its name.
+    unfollowed: BTreeMap<String, u64>,
+    /// How often the program's own end (its exit, or its replacement by
+    /// another program) was reached by evaluation, outside any child.
+    own_ends: u64,
+    /// (number, first argument, second argument, result, what it writes
+    /// through the third)
+    sys_out: Vec<(u64, u64, u64, i64, Vec<u8>)>,
     /// Results known to lie in [0, 2^31).
     small: HashSet<LLVMValueRef>,
     mask_set: bool,
@@ -520,7 +534,7 @@ pub unsafe fn specialize(
         gval: HashMap::new(),
         next_id: 1,
         indirect: Vec::new(),
-        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, fd_fl: im_rc::HashMap::new(), fd_shared: im_rc::HashMap::new(), fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, is_child: false, fd_fl: im_rc::HashMap::new(), fd_shared: im_rc::HashMap::new(), fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
         touched: Vec::new(),
         conts: HashMap::new(),
         visits: HashMap::new(),
@@ -553,7 +567,15 @@ pub unsafe fn specialize(
         guard_volatile: std::env::var("MIX_VOLATILE").map(|v| v != "0").unwrap_or(true),
         signals_default: std::env::var("MIX_SIGNALS_DEFAULT").is_ok(),
         sealed: std::env::var("MIX_SEALED")
-            .map(|s| s.split('\n').filter(|p| !p.is_empty()).filter_map(|p| std::fs::read(p).ok().map(|c| (p.as_bytes().to_vec(), c))).collect())
+            .map(|s| {
+                s.split('\n')
+                    .filter(|p| !p.is_empty())
+                    .filter_map(|p| {
+                        let (run, local) = p.split_once('=').unwrap_or((p, p));
+                        std::fs::read(local).ok().map(|c| (run.as_bytes().to_vec(), c))
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
         root_of: HashMap::new(),
         exits_expected: std::env::var("MIX_CHILD_STATUS_ANY").is_err(),
@@ -566,6 +588,23 @@ pub unsafe fn specialize(
         path_results: std::env::var("MIX_PATH_RESULTS")
             .map(|s| s.split('\n').filter_map(|r| r.rsplit_once('=').and_then(|(p, v)| Some((p.as_bytes().to_vec(), v.parse().ok()?)))).collect())
             .unwrap_or_default(),
+        sys_out: std::env::var("MIX_SYS_OUT")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|f| {
+                        let (call, out) = f.split_once('=')?;
+                        let mut c = call.split(':');
+                        let (nr, a1, a2) = (c.next()?.parse().ok()?, c.next()?.parse().ok()?, c.next()?.parse().ok()?);
+                        let (r, hex) = out.split_once(':')?;
+                        let bytes = (0..hex.len() / 2).map(|k| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).ok()).collect::<Option<Vec<u8>>>()?;
+                        Some((nr, a1, a2, r.parse().ok()?, bytes))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        starters: None,
+        unfollowed: BTreeMap::new(),
+        own_ends: 0,
         small: HashSet::new(),
         mask_set: false,
         announce: std::env::var("MIX_ANNOUNCE").is_ok(),
@@ -741,6 +780,15 @@ pub unsafe fn specialize(
     );
     for (how, n) in &ev.endings {
         report.push_str(&format!("mix: a path ends: {how} ({n})\n"));
+    }
+    // What --complete asks for: evaluation reached the program's own end,
+    // and no call that could start a process or a program was left as
+    // written on the way.
+    if ev.own_ends == 0 {
+        report.push_str("mix: incomplete: evaluation did not reach the program's own exit or its replacement by another program\n");
+    }
+    for (name, n) in &ev.unfollowed {
+        report.push_str(&format!("mix: incomplete: left as written, and can start a program: {name} ({n})\n"));
     }
     for (name, n) in &ev.residual {
         report.push_str(&format!("mix: call left in place: {name} ({n})\n"));
@@ -1983,9 +2031,68 @@ impl Ev {
             // slots. Here its caller is the trace, whose slots are those
             // of every function evaluated into it.
             LLVMSetTailCallKind(c, llvm_sys::LLVMTailCallKind::LLVMTailCallKindNone);
+            self.note_as_written(c);
         }
         LLVMInsertIntoBuilder(self.b, c);
         Ok(c)
+    }
+
+    /// The functions that can reach, by direct calls, a system call that
+    /// makes a process or starts a program.
+    unsafe fn find_starters(&mut self) {
+        let fs = ir::functions(self.m);
+        let mut set: HashSet<LLVMValueRef> = HashSet::new();
+        let mut callers: HashMap<LLVMValueRef, Vec<LLVMValueRef>> = HashMap::new();
+        for &f in &fs {
+            for b in ir::blocks(f) {
+                for x in ir::instructions(b) {
+                    if LLVMIsACallInst(x).is_null() {
+                        continue;
+                    }
+                    let callee = LLVMGetCalledValue(x);
+                    if !LLVMIsAFunction(callee).is_null() {
+                        callers.entry(callee).or_default().push(f);
+                    } else if !LLVMIsAInlineAsm(callee).is_null() {
+                        let mut len = 0usize;
+                        let text = LLVMGetInlineAsmAsmString(callee, &mut len);
+                        let text = std::slice::from_raw_parts(text as *const u8, len);
+                        if text == b"syscall" {
+                            let nr = LLVMGetOperand(x, 0);
+                            let known = if LLVMIsAConstantInt(nr).is_null() { None } else { Some(LLVMConstIntGetZExtValue(nr)) };
+                            if matches!(known, None | Some(56 | 57 | 58 | 59 | 322 | 435)) {
+                                set.insert(f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut work: Vec<LLVMValueRef> = set.iter().copied().collect();
+        while let Some(f) = work.pop() {
+            for &c in callers.get(&f).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if set.insert(c) {
+                    work.push(c);
+                }
+            }
+        }
+        self.starters = Some(set);
+    }
+
+    /// A call goes into the output as it was written.
+    unsafe fn note_as_written(&mut self, c: LLVMValueRef) {
+        if self.in_deopt > 0 {
+            return;
+        }
+        let callee = LLVMGetCalledValue(c);
+        if LLVMIsAFunction(callee).is_null() {
+            return;
+        }
+        if self.starters.is_none() {
+            self.find_starters();
+        }
+        if self.starters.as_ref().unwrap().contains(&callee) {
+            *self.unfollowed.entry(ir::name(callee)).or_default() += 1;
+        }
     }
 
     // ---- memory ----------------------------------------------------------
@@ -2335,6 +2442,7 @@ impl Ev {
                             self.forks += 1;
                             let mut in_child = self.st.clone();
                             in_child.children.clear();
+                            in_child.is_child = true;
                             self.st.children.push_back(pid);
                             let outs = vec![
                                 Out { state: in_child, block: cb, ret: Some(V::C(zero)), child: true, touched: HashSet::new() },
@@ -4038,6 +4146,9 @@ impl Ev {
                         self.settle();
                         self.deopt(Some(V::R(c)));
                         *self.endings.entry("another program is started".to_string()).or_default() += 1;
+                        if !self.st.is_child {
+                            self.own_ends += 1;
+                        }
                         return Err(Stop::Halt);
                     }
                     Some(true) if matches!(n, 4 | 6 | 262) && matches!(args.get(if n == 262 { 3 } else { 2 }), Some(V::P(..))) => {
@@ -4262,6 +4373,26 @@ impl Ev {
                 return Ok(Some(v));
             }
             let first = args.get(1).and_then(|v| const_int(*v));
+            let second = args.get(2).and_then(|v| const_int(*v));
+            let out = self.sys_out.iter().find(|f| f.0 == n && Some(f.1) == first && Some(f.2) == second).cloned();
+            if let (Some((_, _, _, r, bytes)), Some(&V::P(buf, off))) = (out, args.get(3)) {
+                if off >= 0 && self.check(buf, off, bytes.len()).is_ok() && !self.st.objs[&buf].read_only {
+                    // The result and what was written, both checked.
+                    self.settle();
+                    let i8t = LLVMInt8TypeInContext(self.ctx);
+                    let mut odd = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), r as u64, 0), c"".as_ptr());
+                    for (k, x) in bytes.iter().enumerate() {
+                        let at = self.address(buf, off + k as i64);
+                        let l = LLVMBuildLoad2(self.b, i8t, at, c"".as_ptr());
+                        let ne = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, LLVMConstInt(i8t, *x as u64, 0), c"".as_ptr());
+                        odd = LLVMBuildOr(self.b, odd, ne, c"".as_ptr());
+                    }
+                    self.unless(odd, Some(V::R(c)));
+                    let known: Vec<B> = bytes.iter().map(|x| B::K(*x)).collect();
+                    self.write(buf, off as usize, &known, false);
+                    return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(c), r as u64, 0))));
+                }
+            }
             let fact = self.facts.iter().find(|(nr, a, _)| *nr == n && (a.is_none() || *a == first)).map(|f| f.2);
             if let Some(expected) = fact {
                 let v = self.assume(c, expected as u64);
@@ -4299,6 +4430,9 @@ impl Ev {
             // exit and exit_group do not come back.
             LLVMBuildUnreachable(self.b);
             *self.endings.entry("the program exits".to_string()).or_default() += 1;
+            if !self.st.is_child {
+                self.own_ends += 1;
+            }
             return Err(Stop::Halt);
         }
         Ok(ret(c))
@@ -5552,6 +5686,7 @@ impl Ev {
             for &x in self.insts_of(b).iter() {
                 let c = LLVMInstructionClone(x);
                 if !LLVMIsACallInst(c).is_null() {
+                    self.note_as_written(c);
                     LLVMSetTailCallKind(c, llvm_sys::LLVMTailCallKind::LLVMTailCallKindNone);
                 }
                 LLVMInsertIntoBuilder(self.b, c);

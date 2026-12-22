@@ -7,8 +7,8 @@ tool: given an interpreter (bash) and a script, the output is that script
 compiled, in the sense that parsing, expansion and command lookup have
 already happened.
 
-It is a separate project from the rest of this repository and is not yet
-connected to the image build. See "What this is for" at the end.
+It is a separate project from the rest of this repository. A first
+connection to the image build exists: see "In the image build" below.
 
 ## What it does
 
@@ -37,10 +37,12 @@ exceptions are listed under "Assumptions".
 | `--sealed-file PATH` | A file whose content is what it is now on this machine. |
 | `--cwd DIR` | The working directory. |
 | `--sys NR[:ARG]=RESULT` | What a system call (with a given first argument) returns. |
+| `--sys-out NR:A1:A2=RESULT:HEX` | What a call returns and writes through its third argument. |
 | `--path-result PATH=RESULT` | What a call on a path returns. |
 | `--signals-default` | Signals start with their default handling. |
 | `--rlimit RES=SOFT[:HARD]` | A resource limit. |
 | `--execs OUT` | Write the `execve` calls found, with what is known of each. |
+| `--complete` | Fail unless evaluation reached the program's own end and left no call that could start a program as written. |
 
 Descriptor numbers are predicted from a table of the numbers in use (the
 kernel gives the lowest free one), and `fork` is followed down both sides.
@@ -74,7 +76,7 @@ the original with the same arguments, and compare what they print.
   (`tests/unit-start.sh`): same result, no fallback.
 - Two real NixOS unit scripts, `nginx-pre-start` and `dnsmasq-pre-start`:
   the `execve` list comes out complete at build time (one and four commands,
-  found through `PATH`). Their outputs have not been linked and run.
+  found through `PATH`). Their outputs have not been run.
 
 ## What does not work
 
@@ -114,7 +116,30 @@ arguments, so that what is left to link into the image is the sequence of
 kernel operations the unit performs.
 
 The first step exists (script to resolved `execve` calls). The second works
-on one simple command. Nothing yet feeds the result into the image build.
+on one simple command.
+
+## In the image build
+
+For a source-form configuration, `config.system.build.nixamura.scripts`
+(`nix/default.nix`, `source/scripts.sh`) takes every service command that
+is a script, as the image's init would run it: same arguments, environment,
+user, working directory, standard input and console. It specializes the
+script's interpreter (the closure's own bash, from the bitcode its package
+build left in it) to the script, and writes for each:
+
+- `scripts.json`: the programs the script runs, with their arguments;
+- `module.bc` and `program`: the interpreter specialized to the script.
+
+A script that cannot be followed to its end fails the build (`--complete`).
+It has been built for the stock dnsmasq module, whose pre-start script
+comes out as `mkdir`, `touch`, `chown` and `dnsmasq --test` with their
+arguments.
+
+The image does not use the result yet: it still starts bash on the script.
+Using it means linking `module.bc` into the kernel's link in place of bash
+for that command, which the projection (`source/project.sh`) has no way to
+do so far, because the specialized module carries its own copy of the C
+library.
 
 ## Building
 

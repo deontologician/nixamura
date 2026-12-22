@@ -1,0 +1,150 @@
+# Specialize each interpreter a service command starts to the script it is
+# given (../mix): what is left is the script compiled, with every program
+# it runs, and the arguments and environment it runs it with, worked out.
+#
+#   scripts.sh <commands.json> <store paths> <etc directory> <out directory>
+#
+# commands.json is mix-units' list of the commands the image's init runs.
+# A command is taken when its file starts with "#!" and the interpreter
+# named there is a program of the source-form set (it carries the bitcode
+# of its link) that needs no shared library but the C library. Any other
+# script fails the build: there is no partial result.
+#
+# Environment: MUSL (the C library with bitcode in its archive), BUILTINS
+# (compiler-rt's helpers), TARGET, and SERIAL_CONSOLE=1 where the image's
+# console is a serial line. On PATH: the LLVM tools, ld.lld, mix, jq.
+#
+# For each command taken, <out>/<service>.<label>/ holds:
+#   execs     one JSON object for each program the script starts
+#   module.bc the interpreter specialized to the script
+#   program   that module as a static executable
+#   log       what mix said
+# and <out>/scripts.json lists them.
+set -euo pipefail
+export LC_ALL=C
+die() { echo "scripts: $*" >&2; exit 1; }
+
+commands=$1 store_paths=$2 etc=$3 out=$4
+work=$(mktemp -d)
+mkdir -p "$out" "$work/interp"
+
+# Every path of the image's store, and what the init provides beside it.
+while IFS= read -r sp; do find "$sp" -print; done < "$store_paths" > "$work/files"
+printf '%s\n' / /nix /nix/store /dev/null /etc /etc/passwd /etc/group >> "$work/files"
+
+# The whole program an interpreter is: its own module and the C library's
+# members it uses, as one module.
+whole() {
+  local interp=$1 dir
+  dir=$work/interp/$(printf '%s' "$interp" | sha256sum | cut -c1-16)
+  if [ ! -e "$dir/whole.bc" ]; then
+    mkdir -p "$dir"
+    llvm-objcopy --dump-section ".nxm_bitcode=$dir/own.bc" "$interp" /dev/null 2> /dev/null && [ -s "$dir/own.bc" ] \
+      || die "$interp carries no bitcode"
+    if llvm-objcopy --dump-section ".nxm_native=$dir/native" "$interp" /dev/null 2> /dev/null && [ -s "$dir/native" ]; then
+      die "$interp has machine code without bitcode, which is not specialized yet"
+    fi
+    ld.lld -static --fat-lto-objects --lto-emit-llvm --lto-O0 --unresolved-symbols=ignore-all -o "$dir/whole.bc" \
+      "$MUSL/lib/crt1.o" "$MUSL/lib/crti.o" "$dir/own.bc" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o" \
+      || die "$interp and the C library do not link into one module"
+    # A shared library it names is no obstacle while nothing of the
+    # program is bound to it (the toolchain names its unwinder for every
+    # program). One it uses would have to be part of the module.
+    # (_init and _fini are the start files', and every shared library has
+    # its own.)
+    llvm-nm --undefined-only "$dir/whole.bc" | awk '{ print $NF }' | grep -v -x -e _init -e _fini | sort -u > "$dir/undefined"
+    local needed runpath lib found
+    runpath=$(llvm-readelf -d "$interp" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | tr ':' ' ')
+    while IFS= read -r needed; do
+      case "$needed" in "" | libc.so | libc.musl-*.so.1 | ld-musl-*.so.1) continue ;; esac
+      found=
+      for lib in $runpath; do
+        if [ -f "$lib/$needed" ]; then found=$lib/$needed; break; fi
+      done
+      [ -n "$found" ] || die "$interp names $needed, which is not on its RUNPATH"
+      if llvm-nm -D --defined-only "$found" | awk '{ print $NF }' | sed 's/@.*//' | sort -u | comm -12 - "$dir/undefined" | grep -q .; then
+        die "$interp uses $needed, and only the C library is linked in yet"
+      fi
+    done < <(llvm-readelf -d "$interp" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+  fi
+  echo "$dir/whole.bc"
+}
+
+rlimit_number() {
+  case "$1" in
+    CPU) echo 0 ;; FSIZE) echo 1 ;; DATA) echo 2 ;; STACK) echo 3 ;; CORE) echo 4 ;; RSS) echo 5 ;; NPROC) echo 6 ;;
+    NOFILE) echo 7 ;; MEMLOCK) echo 8 ;; AS) echo 9 ;; LOCKS) echo 10 ;; SIGPENDING) echo 11 ;; MSGQUEUE) echo 12 ;;
+    NICE) echo 13 ;; RTPRIO) echo 14 ;; RTTIME) echo 15 ;; *) die "resource limit $1 is not known" ;;
+  esac
+}
+
+echo '[' > "$work/list"
+first=1
+n=$(jq length "$commands")
+for ((i = 0; i < n; i++)); do
+  cmd() { jq -r ".[$i] | $1" "$commands"; }
+  file=$(cmd .file)
+  [ -f "$file" ] || continue
+  [ "$(head -c 2 "$file" | tr -d '\0')" = '#!' ] || continue
+  read -r interp arg rest < <(head -n 1 "$file" | cut -c3-) || true
+  [ -z "${rest:-}" ] || die "$file: more than one argument on its first line"
+  name=$(cmd .service).$(cmd .label)
+  dir=$out/$name
+  mkdir -p "$dir"
+  module=$(whole "$interp")
+
+  args=(--files "$work/files" --sealed-file "$file" --sealed-file "/etc/passwd=$etc/passwd" --execs "$dir/execs" --stats)
+  mapfile -t env < <(cmd '.env[]')
+  if [ "${#env[@]}" -eq 0 ]; then args+=(--no-env); fi
+  for e in "${env[@]}"; do args+=(--env "$e"); done
+  cwd=$(cmd '.cwd // "/"')
+  uid=$(cmd .uid) gid=$(cmd .gid)
+  # Who it runs as; its standard input is /dev/null, which is no terminal
+  # and no socket; it has no controlling terminal; signals are as a new
+  # program finds them.
+  args+=(--cwd "$cwd" --sys "102=$uid" --sys "107=$uid" --sys "104=$gid" --sys "108=$gid"
+    --sys 16:0=-25 --sys 52:0=-88 --path-result /dev/tty=-6 --signals-default)
+  # Its output and errors go to the console. On a serial line nobody has
+  # set a window size: asking for one succeeds and gives zeros.
+  if [ -n "${SERIAL_CONSOLE:-}" ]; then
+    args+=(--sys-out 16:1:21523=0:0000000000000000 --sys-out 16:2:21523=0:0000000000000000)
+  fi
+  nofile=
+  while IFS=$'\t' read -r res soft hard; do
+    [ -n "$res" ] || continue
+    [ "$soft" = infinity ] && soft=inf
+    [ "$hard" = infinity ] && hard=inf
+    args+=(--rlimit "$(rlimit_number "$res")=$soft:$hard")
+    [ "$res" = NOFILE ] && nofile=1
+  done < <(cmd '.rlimits[] | @tsv')
+  # The kernel's own limit on open files, where the unit sets none.
+  [ -n "$nofile" ] || args+=(--rlimit 7=1024:4096)
+
+  argv=("$interp")
+  [ -z "${arg:-}" ] || argv+=("$arg")
+  argv+=("$file")
+  mapfile -t more < <(cmd '.argv[1:][]')
+  argv+=("${more[@]}")
+
+  echo "scripts: $name: $interp on $file" >&2
+  # --complete: evaluation has to reach the interpreter's own end, with
+  # nothing that could start a program left as the interpreter wrote it.
+  MIX_PROGRESS=0 mix "$module" -o "$dir/module.bc" --complete "${args[@]}" -- "${argv[@]}" > "$dir/log" 2>&1 \
+    || { grep '^mix: incomplete: ' "$dir/log" >&2 || tail -n 20 "$dir/log" >&2; die "$name: $file could not be specialized"; }
+  [ -e "$dir/execs" ] || : > "$dir/execs"
+  if jq -e 'select(.argv == null or .exists != true)' "$dir/execs" > /dev/null; then
+    jq -c 'select(.argv == null or .exists != true) | {path, exists, argv}' "$dir/execs" >&2
+    die "$name: $file starts a program that is not there, or with arguments that are not known when the image is built"
+  fi
+
+  opt -O2 "$dir/module.bc" -o "$work/opt.bc"
+  llc -O2 -filetype=obj -relocation-model=static "$work/opt.bc" -o "$work/program.o"
+  ld.lld -static --unresolved-symbols=ignore-all -o "$dir/program" "$MUSL/lib/crti.o" "$work/program.o" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o"
+
+  [ -n "$first" ] || echo ',' >> "$work/list"
+  first=
+  jq -c -s --arg name "$name" --arg file "$file" --arg interp "$interp" \
+    '{name: $name, script: $file, interpreter: $interp, runs: map({path, argv})}' "$dir/execs" >> "$work/list"
+done
+echo ']' >> "$work/list"
+jq . "$work/list" > "$out/scripts.json"

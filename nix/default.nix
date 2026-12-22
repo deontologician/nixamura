@@ -133,6 +133,40 @@ rec {
           bash ${../source/project.sh} ${closure}/store-paths $out
         '';
 
+  # The specializer (../mix) and, with it, each unit script of a
+  # source-form closure compiled: the interpreter a service command starts,
+  # specialized to the script it is given (../source/scripts.sh). The
+  # result names every program the script runs with its arguments. It is a
+  # build product beside the image; the image does not use it yet.
+  mix = import ./mix.nix { inherit pkgs; };
+  scripts =
+    if !sourceForm then
+      throw "nixamura: scripts are specialized for a source-form closure only (nixamura.sourceForm)"
+    else
+      pkgs.runCommand "nixamura-scripts"
+        {
+          nativeBuildInputs = [
+            mix
+            pkgs.jq
+            llvm.llvm
+            llvm.lld
+          ];
+          MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
+          BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
+          TARGET = hostPkgs.stdenv.hostPlatform.config;
+          # What /dev/console is: the last console= on the command line,
+          # which the generator starts with console=ttyS0.
+          SERIAL_CONSOLE =
+            let
+              consoles = [ "console=ttyS0" ] ++ builtins.filter (p: lib.hasPrefix "console=" p) factsAttrs.kernelParams;
+            in
+            lib.optionalString (lib.any (k: lib.hasPrefix "console=${k}" (lib.last consoles)) [ "ttyS" "hvc" ]) "1";
+        }
+        ''
+          mix-units ${facts} > commands.json
+          bash ${../source/scripts.sh} commands.json ${closure}/store-paths ${generate "nixamura-etc" facts "${closure}/store-paths" null null}/etc $out
+        '';
+
   # Routines that generated code calls by name, one copy for the image
   # (../source/runtime.sh).
   runtime =

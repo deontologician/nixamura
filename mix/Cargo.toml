@@ -9,6 +9,10 @@ description = "A specializer for LLVM bitcode: runs a program on the inputs know
 name = "mix"
 path = "src/main.rs"
 
+[[bin]]
+name = "mix-units"
+path = "src/units.rs"
+
 [dependencies]
 llvm-sys = { version = "211.1", features = ["prefer-dynamic"] }
 im-rc = "15"

@@ -26,6 +26,7 @@ fn main() {
     let mut entry = None;
     let mut env: Option<Vec<Vec<u8>>> = None;
     let mut stats = false;
+    let mut complete = false;
     let mut facts: Vec<(u64, Option<u64>, i64)> = Vec::new();
     let mut argv: Vec<Vec<u8>> = Vec::new();
     let mut files: Option<std::collections::HashSet<Vec<u8>>> = None;
@@ -39,6 +40,9 @@ fn main() {
                 env.get_or_insert_with(Vec::new);
             }
             "--stats" => stats = true,
+            // Fail unless evaluation reached the program's own end with
+            // no call that can start a program left as written.
+            "--complete" => complete = true,
             // The files that exist, each by its absolute path: one, or a
             // list of them, one to a line. Any other absolute path is
             // then taken not to exist (checked where the program runs).
@@ -56,11 +60,14 @@ fn main() {
             // A file that exists and whose content is what it is now on
             // this machine: reads of it are evaluated.
             "--sealed-file" => {
-                let v = args.next().unwrap_or_else(|| die("--sealed-file PATH"));
-                if std::fs::read(&v).is_err() {
-                    die(&format!("cannot read {v}"));
+                // PATH, or PATH=LOCAL where the content is in another
+                // file on this machine.
+                let v = args.next().unwrap_or_else(|| die("--sealed-file PATH[=LOCAL]"));
+                let (run, local) = v.split_once('=').unwrap_or((&v, &v));
+                if std::fs::read(local).is_err() {
+                    die(&format!("cannot read {local}"));
                 }
-                files.get_or_insert_with(Default::default).insert(v.clone().into_bytes());
+                files.get_or_insert_with(Default::default).insert(run.as_bytes().to_vec());
                 let all = match std::env::var("MIX_SEALED") {
                     Ok(a) => format!("{a}\n{v}"),
                     Err(_) => v,
@@ -104,6 +111,16 @@ fn main() {
                     Some((nr.parse::<u64>().ok()?, arg, result.parse::<i64>().ok()?))
                 })();
                 facts.push(parsed.unwrap_or_else(|| die("--sys NR[:ARG]=RESULT")));
+            }
+            // What a call with two given arguments returns and writes
+            // through its third: --sys-out NR:ARG1:ARG2=RESULT:HEX
+            "--sys-out" => {
+                let v = args.next().unwrap_or_else(|| die("--sys-out NR:ARG1:ARG2=RESULT:HEX"));
+                let all = match std::env::var("MIX_SYS_OUT") {
+                    Ok(a) => format!("{a},{v}"),
+                    Err(_) => v.clone(),
+                };
+                std::env::set_var("MIX_SYS_OUT", all);
             }
             "--" => {
                 argv = args.by_ref().map(|s| s.into_bytes()).collect();
@@ -162,6 +179,14 @@ fn main() {
         }
         if stats {
             eprint!("{report}");
+        }
+        if complete && report.contains("mix: incomplete: ") {
+            if !stats {
+                for line in report.lines().filter(|l| l.starts_with("mix: incomplete: ")) {
+                    eprintln!("{line}");
+                }
+            }
+            std::process::exit(3);
         }
         ir::verify(m);
         let out = CString::new(output).unwrap();
