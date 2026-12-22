@@ -214,6 +214,18 @@ let
       nixamura.level = 0;
     }
   ];
+  # The same for closures too large to link whole on a small machine.
+  smoke-source-compiled-separate = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.separatePlugins = true;
+      nixamura.compileScripts = true;
+      nixamura.compileScriptsAnnounce = true;
+      nixamura.machineCodePrograms = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   # And with store checks compiled into every program (nixamura.enforce).
   smoke-source-enforced = smokeWith [
     {
@@ -396,6 +408,7 @@ in
     smoke
     smoke-source
     smoke-source-compiled
+    smoke-source-compiled-separate
     smoke-source-enforced
     smoke-source-checked
     smoke-source-separate

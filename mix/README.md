@@ -145,8 +145,21 @@ boots under QEMU, the compiled script runs to its end without once falling
 back to the interpreter's code (built with `compileScriptsAnnounce`, which
 would say so on the console), and dnsmasq answers a query.
 
-What has not: of five other stock modules tried, three have no script
-(chrony, lighttpd) or one that compiles but whose image was not built
-(mosquitto), and two fail the build: unbound's script uses the `echo`
-builtin after `||`, and sshd's key generation tests files that may or may
-not exist and uses `$(...)`.
+Since then two things that stopped other modules' scripts work in the
+specializer, checked by running bash and its specialized form on small
+scripts and comparing what they print (same output, no fallback):
+
+- the `echo` builtin (a write of known length is expected to complete),
+  on five scripts;
+- `[ ... ]` (bash leaves the test through `longjmp`, which is now
+  followed back to its `setjmp`), on one script with `-s` and `-d`, and
+  on `tests/t18.c`.
+
+What has not been checked: any module but dnsmasq in a booted image.
+unbound's script (`unbound-anchor ... || echo ...`) now compiles in the
+image build, but its image was not built: the build machine's disk filled
+during the kernel link. mosquitto's compiles and its image was not built
+either. chrony and lighttpd have no script. sshd's key generation still
+fails the build, because it uses `$(...)`: the specializer gives up on
+the loop that reads the command's output and then knows too little of
+bash's state to go on.
