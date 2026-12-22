@@ -183,6 +183,10 @@ struct Ev {
     slot_of: HashMap<ObjId, LLVMValueRef>,
     fork_sites: HashMap<String, u64>,
     why: Vec<String>,
+    /// Whether code may by now run between two instructions: a signal
+    /// handler or a second thread. Until the program can have set one up,
+    /// a volatile place holds what was last put there.
+    asynch: bool,
     /// Run-time values learnt to be an exact address, and the thread
     /// pointer where the program set it to a known one.
     exact_of: HashMap<LLVMValueRef, (ObjId, i64)>,
@@ -361,6 +365,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         fork_sites: HashMap::new(),
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
+        asynch: false,
         exact_of: HashMap::new(),
         tp_exact: None,
         tail: None,
@@ -1354,8 +1359,8 @@ impl Ev {
 
     unsafe fn opnd(&mut self, env: &HashMap<LLVMValueRef, V>, v: LLVMValueRef) -> V {
         if let Some(&x) = env.get(&v) {
-            if let V::R(r) | V::Q(_, r) = x {
-                if let Some(&(id, off)) = self.exact_of.get(&r) {
+            if let (V::R(r) | V::Q(_, r), false) = (x, self.exact_of.is_empty()) {
+                if let Some((id, off)) = self.exact(r, 0) {
                     return V::P(id, off);
                 }
             }
@@ -1365,6 +1370,40 @@ impl Ev {
             return self.eval_const(v);
         }
         V::R(v)
+    }
+
+    unsafe fn set_asynch(&mut self) {
+        if !self.asynch && self.log_havoc > 0 {
+            let at = LLVMGetLastInstruction(self.cur);
+            let frame = self.va_stack.last().map(|f| ir::name(f.0)).unwrap_or_default();
+            eprintln!("mix: a handler or thread may exist from here, in {} after: {}", frame, if at.is_null() { String::new() } else { ir::text(at).trim().chars().take(200).collect() });
+        }
+        self.asynch = true;
+    }
+
+    /// A run-time value that is an exact address after all: one learnt to
+    /// be, or a fixed distance from one.
+    unsafe fn exact(&mut self, r: LLVMValueRef, depth: u32) -> Option<(ObjId, i64)> {
+        if let Some(&e) = self.exact_of.get(&r) {
+            return Some(e);
+        }
+        if depth > 4 || LLVMIsAInstruction(r).is_null() {
+            return None;
+        }
+        match LLVMGetInstructionOpcode(r) {
+            LLVMOpcode::LLVMGetElementPtr => {
+                let n = LLVMGetNumOperands(r) as u32;
+                let idx: Vec<V> = (1..n).map(|k| V::C(LLVMGetOperand(r, k))).collect();
+                if idx.iter().any(|v| const_sint(*v).is_none()) {
+                    return None;
+                }
+                let d = self.gep_offset(LLVMGetGEPSourceElementType(r), &idx)?;
+                let (id, off) = self.exact(LLVMGetOperand(r, 0), depth + 1)?;
+                Some((id, off + d))
+            }
+            LLVMOpcode::LLVMIntToPtr | LLVMOpcode::LLVMPtrToInt | LLVMOpcode::LLVMBitCast => self.exact(LLVMGetOperand(r, 0), depth + 1),
+            _ => None,
+        }
     }
 
     /// Emit a copy of the instruction with its operands as they are now.
@@ -1447,8 +1486,10 @@ impl Ev {
         }
         if let B::R(v, 0, n) = bytes[0] {
             if n as usize == size && LLVMTypeOf(v) == ty && (1..size).all(|k| bytes[k] == B::R(v, k as u8, n)) {
-                if let Some(&(id, off)) = self.exact_of.get(&v) {
-                    return Ok(V::P(id, off));
+                if !self.exact_of.is_empty() {
+                    if let Some((id, off)) = self.exact(v, 0) {
+                        return Ok(V::P(id, off));
+                    }
                 }
                 return Ok(match self.q_of.get(&v) {
                     Some(&t) if self.st.objs.contains_key(&t) => V::Q(t, v),
@@ -1785,7 +1826,7 @@ impl Ev {
             LLVMLoad => {
                 let a = self.opnd(env, LLVMGetOperand(i, 0));
                 match a {
-                    V::P(id, off) if LLVMGetVolatile(i) == 0 => self.load(id, off, LLVMTypeOf(i))?,
+                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch => self.load(id, off, LLVMTypeOf(i))?,
                     V::Q(id, _) => {
                         // Somewhere in one object: only it has to be current,
                         // and a pointer read from it may be any it holds.
@@ -1806,7 +1847,7 @@ impl Ev {
                 let v = self.opnd(env, LLVMGetOperand(i, 0));
                 let a = self.opnd(env, LLVMGetOperand(i, 1));
                 match a {
-                    V::P(id, off) if LLVMGetVolatile(i) == 0 => {
+                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch => {
                         self.store(id, off, v, LLVMTypeOf(LLVMGetOperand(i, 0)))?;
                     }
                     V::Q(id, _) => {
@@ -2172,6 +2213,10 @@ impl Ev {
         ];
         const DEEP: &[u64] = &[13, 16, 19, 47, 56, 295, 299, 327];
         let quiet = matches!(number, Some(n) if QUIET.contains(&n));
+        if text == b"syscall" && !matches!(number, Some(n) if n != 13 && n != 56 && n != 435) {
+            // rt_sigaction, clone, clone3, or a call not known.
+            self.set_asynch();
+        }
         let mut wild = text == b"syscall" && !matches!(number, Some(n) if !DEEP.contains(&n));
         let pointers: Vec<(u32, ObjId)> = args
             .iter()
@@ -2243,6 +2288,14 @@ impl Ev {
         let n = LLVMGetNumArgOperands(i);
         let mut roots = Vec::new();
         let mut wild = reach.as_ref().map(|r| r.all).unwrap_or(true);
+        {
+            // Code that is not evaluated may install a handler or start a
+            // thread, unless it is one of the C library's assembly routines.
+            let callee = LLVMGetCalledValue(i);
+            if LLVMIsAFunction(callee).is_null() || LLVMCountBasicBlocks(callee) != 0 {
+                self.set_asynch();
+            }
+        }
         for k in 0..n {
             if let V::P(id, _) | V::Q(id, _) = self.opnd(env, LLVMGetOperand(i, k)) {
                 self.ensure(id)?;
@@ -2371,6 +2424,41 @@ impl Ev {
         }
         if name.starts_with("llvm.expect.") || name.starts_with("llvm.threadlocal.address") {
             return Ok(Some(args[0]));
+        }
+        // Integer intrinsics on known values.
+        let ty = LLVMTypeOf(i);
+        if LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMIntegerTypeKind && LLVMGetIntTypeWidth(ty) <= 64 && !args.is_empty() {
+            let w = LLVMGetIntTypeWidth(ty);
+            let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+            let sx = |x: u64| ((x << (64 - w)) as i64) >> (64 - w);
+            let base = name.strip_prefix("llvm.").and_then(|n| n.split('.').next()).unwrap_or("");
+            let a = const_int(args[0]).map(|x| x & mask);
+            let b = args.get(1).and_then(|v| const_int(*v)).map(|x| x & mask);
+            let r = match (base, a, b) {
+                ("smax", Some(a), Some(b)) => Some(if sx(a) > sx(b) { a } else { b }),
+                ("smin", Some(a), Some(b)) => Some(if sx(a) < sx(b) { a } else { b }),
+                ("umax", Some(a), Some(b)) => Some(a.max(b)),
+                ("umin", Some(a), Some(b)) => Some(a.min(b)),
+                ("abs", Some(a), _) => Some((sx(a).wrapping_abs() as u64) & mask),
+                ("ctpop", Some(a), _) => Some(a.count_ones() as u64),
+                ("ctlz", Some(a), _) if a != 0 => Some((a.leading_zeros() - (64 - w)) as u64),
+                ("cttz", Some(a), _) if a != 0 => Some(a.trailing_zeros() as u64),
+                ("ctlz" | "cttz", Some(0), Some(0)) => Some(w as u64),
+                ("bswap", Some(a), _) if w % 16 == 0 => Some(a.swap_bytes() >> (64 - w)),
+                ("usub", Some(a), Some(b)) if name.starts_with("llvm.usub.sat") => Some(a.saturating_sub(b)),
+                ("fshl", Some(a), Some(b)) => const_int(args[2]).map(|c| {
+                    let c = (c % w as u64) as u32;
+                    if c == 0 { a } else { ((a << c) | (b >> (w - c))) & mask }
+                }),
+                ("fshr", Some(a), Some(b)) => const_int(args[2]).map(|c| {
+                    let c = (c % w as u64) as u32;
+                    if c == 0 { b } else { ((b >> c) | (a << (w - c))) & mask }
+                }),
+                _ => None,
+            };
+            if let Some(r) = r {
+                return Ok(Some(V::C(LLVMConstInt(ty, r, 0))));
+            }
         }
         if name.starts_with("llvm.memcpy.") || name.starts_with("llvm.memmove.") {
             if let (V::P(d, doff), V::P(s, soff), Some(n)) = (args[0], args[1], const_int(args[2])) {
@@ -3009,6 +3097,9 @@ impl Ev {
         }
         // What it can write. Without calls that can be worked out from its
         // stores; with them, anything whose address has left the model.
+        if callees.iter().any(|c| c.map(|c| LLVMCountBasicBlocks(c) != 0).unwrap_or(true)) {
+            self.set_asynch();
+        }
         let writes = if calls { None } else { self.loop_writes(&blocks, &inside, &given_v) };
         match &writes {
             Some((_, leaked)) => {
@@ -3747,6 +3838,7 @@ impl Ev {
     /// values and stack slots the rest uses, and the trace calls it.
     unsafe fn finish(&mut self, f: LLVMValueRef, insts: &[LLVMValueRef], n: usize, env: &Env) -> Option<V> {
         let key = insts[n];
+        self.set_asynch();
         if !self.conts.contains_key(&key) {
             let made = self.continuation(f, insts, n);
             self.conts.insert(key, made);
