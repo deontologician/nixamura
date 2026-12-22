@@ -90,6 +90,11 @@ struct State {
     /// Open descriptors of files whose content is given: the call that
     /// opened it, the file and the position.
     fds: im_rc::HashMap<LLVMValueRef, (usize, u64)>,
+    /// The process ids (run-time values) of children forked and not yet
+    /// waited for.
+    children: im_rc::Vector<LLVMValueRef>,
+    /// The action the program last set for a signal (None: not known).
+    sig_set: im_rc::HashMap<u64, Option<V>>,
 }
 
 type Env = HashMap<LLVMValueRef, V>;
@@ -127,6 +132,18 @@ struct PathEnd {
     /// The objects the arm changed.
     touched: HashSet<ObjId>,
     ret: Option<Option<V>>,
+    /// On the child's side of a fork.
+    child: bool,
+}
+
+/// One side of a fork (or what became of it), at the end of a function:
+/// the two are different processes and are not brought together again.
+struct Out {
+    state: State,
+    block: LLVMBasicBlockRef,
+    ret: Option<V>,
+    child: bool,
+    touched: HashSet<ObjId>,
 }
 
 /// How the arms of a branch came back together.
@@ -152,6 +169,9 @@ enum Stop {
     Loop(u64, LLVMValueRef),
     /// The call (of the frame named) is not worth evaluating further.
     GiveUp(u64),
+    /// The function ended on both sides of a fork: its caller goes on
+    /// once for each.
+    Split(Vec<Out>),
 }
 type Res<T> = Result<T, Stop>;
 
@@ -234,6 +254,15 @@ struct Ev {
     sealed: Vec<(Vec<u8>, Vec<u8>)>,
     /// A value that is such a file's descriptor: the call that opened it.
     fd_of: HashMap<LLVMValueRef, LLVMValueRef>,
+    /// A value that is another (one that fits in 31 bits), widened or
+    /// narrowed to no less than 32 bits.
+    root_of: HashMap<LLVMValueRef, LLVMValueRef>,
+    /// A child waited for is expected to have exited.
+    exits_expected: bool,
+    /// The bits of a run-time value that can be set, where some cannot.
+    maybe: HashMap<LLVMValueRef, u64>,
+    /// A run-time value that is another plus a constant.
+    plus: HashMap<LLVMValueRef, (LLVMValueRef, u64)>,
     path_results: Vec<(Vec<u8>, i64)>,
     /// Results known to lie in [0, 2^31).
     small: HashSet<LLVMValueRef>,
@@ -245,7 +274,6 @@ struct Ev {
     log_execs: bool,
     /// The handler the program last set for a signal: None where that is
     /// not known (set under a run-time branch, or not a known value).
-    sig_set: HashMap<u64, Option<V>>,
     inv_of: HashMap<LLVMValueRef, (ObjId, i64, i64)>,
     note: &'static str,
     last_left: String,
@@ -307,6 +335,13 @@ struct Ev {
     /// Calls of the functions watched, with what is known of their arguments.
     calls: Vec<String>,
     watch: Vec<String>,
+    /// A fork was just made: its result, to go on from once as the child
+    /// and once as the parent.
+    pending_split: Option<LLVMValueRef>,
+    /// Where in its block `run_blocks` starts, when not at the top.
+    resume_at: Option<usize>,
+    /// Values greater than zero wherever they are used.
+    positive: HashSet<LLVMValueRef>,
 }
 
 const MAX_DEPTH: u32 = 400;
@@ -468,7 +503,7 @@ pub unsafe fn specialize(
         gval: HashMap::new(),
         next_id: 1,
         indirect: Vec::new(),
-        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, fds: im_rc::HashMap::new() },
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
         touched: Vec::new(),
         conts: HashMap::new(),
         visits: HashMap::new(),
@@ -500,11 +535,14 @@ pub unsafe fn specialize(
         xor_of: HashMap::new(),
         guard_volatile: std::env::var("MIX_VOLATILE").map(|v| v != "0").unwrap_or(true),
         signals_default: std::env::var("MIX_SIGNALS_DEFAULT").is_ok(),
-        sig_set: HashMap::new(),
         sealed: std::env::var("MIX_SEALED")
             .map(|s| s.split('\n').filter(|p| !p.is_empty()).filter_map(|p| std::fs::read(p).ok().map(|c| (p.as_bytes().to_vec(), c))).collect())
             .unwrap_or_default(),
         fd_of: HashMap::new(),
+        root_of: HashMap::new(),
+        exits_expected: std::env::var("MIX_CHILD_STATUS_ANY").is_err(),
+        maybe: HashMap::new(),
+        plus: HashMap::new(),
         path_results: std::env::var("MIX_PATH_RESULTS")
             .map(|s| s.split('\n').filter_map(|r| r.rsplit_once('=').and_then(|(p, v)| Some((p.as_bytes().to_vec(), v.parse().ok()?)))).collect())
             .unwrap_or_default(),
@@ -568,6 +606,9 @@ pub unsafe fn specialize(
         merges: 0,
         rloops: 0,
         calls: Vec::new(),
+        pending_split: None,
+        resume_at: None,
+        positive: HashSet::new(),
         watch: std::env::var("MIX_WATCH").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
     };
     ev.find_indirect();
@@ -663,6 +704,7 @@ pub unsafe fn specialize(
         Err(Stop::Abort(why)) => die(&format!("internal: abort left the entry: {why}")),
         Err(Stop::Loop(..)) => die("internal: a loop left the entry"),
         Err(Stop::GiveUp(_)) => die("internal: a call given up left the entry"),
+        Err(Stop::Split(_)) => die("internal: the sides of a fork left the entry"),
     }
     LLVMDisposeBuilder(b);
     LLVMDisposeBuilder(ab);
@@ -1916,6 +1958,12 @@ impl Ev {
         for (k, op) in ops.into_iter().enumerate() {
             LLVMSetOperand(c, k as u32, op);
         }
+        if !LLVMIsACallInst(c).is_null() {
+            // `tail` promises the call does not use its caller's stack
+            // slots. Here its caller is the trace, whose slots are those
+            // of every function evaluated into it.
+            LLVMSetTailCallKind(c, llvm_sys::LLVMTailCallKind::LLVMTailCallKindNone);
+        }
         LLVMInsertIntoBuilder(self.b, c);
         Ok(c)
     }
@@ -2000,10 +2048,27 @@ impl Ev {
             }
             _ => None,
         };
+        let mut can: Option<u64> = None;
+        if kind == LLVMTypeKind::LLVMIntegerTypeKind && size <= 8 && LLVMGetIntTypeWidth(ty) as usize == 8 * size {
+            let o = &self.st.objs[&id];
+            let mut m = 0u64;
+            for k in 0..size {
+                m |= match (o.bytes[at + k], o.dirty[at + k]) {
+                    (B::K(x), false) => x as u64,
+                    _ => 0xff,
+                } << (8 * k);
+            }
+            if size < 8 && m != (1u64 << (8 * size)) - 1 || size == 8 && m != u64::MAX {
+                can = Some(m);
+            }
+        }
         self.flush(id);
         let a = self.address(id, off);
         let l = LLVMBuildLoad2(self.b, ty, a, c"".as_ptr());
         LLVMSetAlignment(l, 1);
+        if let Some(m) = can {
+            self.maybe.insert(l, m);
+        }
         if let Some(x) = into {
             self.q_of.insert(l, x);
         }
@@ -2160,7 +2225,9 @@ impl Ev {
         let mut phis_done = false;
         loop {
             let insts = self.insts_of(bb);
-            let first = if phis_done {
+            let first = if let Some(k) = self.resume_at.take() {
+                k
+            } else if phis_done {
                 insts.iter().take_while(|&&i| LLVMGetInstructionOpcode(i) == LLVMOpcode::LLVMPHI).count()
             } else {
                 self.apply_phis(bb, prev, env)?
@@ -2217,7 +2284,29 @@ impl Ev {
                     }
                 };
                 match r {
-                    Ok(Flow::Next) => {}
+                    Ok(Flow::Next) => {
+                        if let Some(c) = self.pending_split.take() {
+                            // Child and parent, each to the function's end.
+                            let zero = LLVMConstInt(LLVMTypeOf(c), 0, 0);
+                            let is_child = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntEQ, c, zero, c"".as_ptr());
+                            let (cb, pb) = (self.new_block(), self.new_block());
+                            LLVMBuildCondBr(self.b, is_child, cb, pb);
+                            self.set_block(pb);
+                            let pid = LLVMBuildFreeze(self.b, c, c"".as_ptr());
+                            self.small.insert(pid);
+                            self.positive.insert(pid);
+                            self.forks += 1;
+                            let mut in_child = self.st.clone();
+                            in_child.children.clear();
+                            self.st.children.push_back(pid);
+                            let outs = vec![
+                                Out { state: in_child, block: cb, ret: Some(V::C(zero)), child: true, touched: HashSet::new() },
+                                Out { state: self.st.clone(), block: pb, ret: Some(V::R(pid)), child: false, touched: HashSet::new() },
+                            ];
+                            return self.continue_split(f, i, bb, n, outs, env, depth, slots, act);
+                        }
+                    }
+                    Err(Stop::Split(outs)) => return self.continue_split(f, i, bb, n, outs, env, depth, slots, act),
                     Ok(Flow::Fork) => unreachable!(),
                     Ok(Flow::Jump(b)) => {
                         next = Some(b);
@@ -2263,6 +2352,131 @@ impl Ev {
             }
             prev = bb;
             bb = next;
+        }
+    }
+
+    /// The bits of `v` that can be set, within `full`.
+    unsafe fn can_be(&self, v: V, full: u64) -> u64 {
+        match v {
+            V::C(_) => const_int(v).map(|k| k & full).unwrap_or(full),
+            V::R(r) => self.maybe.get(&r).copied().unwrap_or(full) & full,
+            _ => full,
+        }
+    }
+
+    /// A comparison with a constant decided by which bits of the value
+    /// can be set.
+    unsafe fn compare_bits(&self, pred: llvm_sys::LLVMIntPredicate, a: LLVMValueRef, k: LLVMValueRef) -> Option<bool> {
+        use llvm_sys::LLVMIntPredicate::*;
+        let w = LLVMGetIntTypeWidth(LLVMTypeOf(k));
+        let full = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let kz = LLVMConstIntGetZExtValue(k) & full;
+        if let (Some(&(x, c)), LLVMIntULT, true) = (self.plus.get(&a), pred, kz <= 4096) {
+            // x + c < k: x lies in a short run of values; none may fit.
+            let px = self.maybe.get(&x).copied().unwrap_or(full) & full;
+            let start = 0u64.wrapping_sub(c) & full;
+            if px != full && (0..kz).all(|d| (start.wrapping_add(d) & full) & !px != 0) {
+                return Some(false);
+            }
+        }
+        if let (Some(&(x, c)), LLVMIntULT, true) = (self.plus.get(&a), pred, full - kz < 4096) {
+            // x + c >= k: likewise.
+            let px = self.maybe.get(&x).copied().unwrap_or(full) & full;
+            let start = kz.wrapping_sub(c) & full;
+            if px != full && (0..=full - kz).all(|d| (start.wrapping_add(d) & full) & !px != 0) {
+                return Some(true);
+            }
+        }
+        let p = self.maybe.get(&a).copied().unwrap_or(full) & full;
+        if p == full {
+            return None;
+        }
+        let sign = 1u64 << (w - 1);
+        let unsigned = |pred| match pred {
+            LLVMIntEQ if kz & !p != 0 => Some(false),
+            LLVMIntNE if kz & !p != 0 => Some(true),
+            LLVMIntULT if kz == 0 => Some(false),
+            LLVMIntUGE if kz == 0 => Some(true),
+            LLVMIntULT if p < kz => Some(true),
+            LLVMIntULE if p <= kz => Some(true),
+            LLVMIntUGT if p <= kz => Some(false),
+            LLVMIntUGE if p < kz => Some(false),
+            _ => None,
+        };
+        match pred {
+            LLVMIntEQ | LLVMIntNE | LLVMIntULT | LLVMIntULE | LLVMIntUGT | LLVMIntUGE => unsigned(pred),
+            _ if p & sign != 0 => None,
+            LLVMIntSGT | LLVMIntSGE if kz & sign != 0 => Some(true),
+            LLVMIntSLT | LLVMIntSLE if kz & sign != 0 => Some(false),
+            LLVMIntSGT => unsigned(LLVMIntUGT),
+            LLVMIntSGE => unsigned(LLVMIntUGE),
+            LLVMIntSLT => unsigned(LLVMIntULT),
+            LLVMIntSLE => unsigned(LLVMIntULE),
+        }
+    }
+
+    /// Go on after instruction `n` of `bb` once for each side of a fork, to
+    /// the function's end.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn continue_split(
+        &mut self,
+        f: LLVMValueRef,
+        i: LLVMValueRef,
+        bb: LLVMBasicBlockRef,
+        n: usize,
+        outs: Vec<Out>,
+        env: &mut Env,
+        depth: u32,
+        slots: &mut Vec<ObjId>,
+        act: u64,
+    ) -> Res<End> {
+        let mut done: Vec<Out> = Vec::new();
+        let mut kept: Option<Vec<ObjId>> = None;
+        for o in outs {
+            self.st = o.state;
+            self.set_block(o.block);
+            self.touched.push(o.touched);
+            let mut penv = env.clone();
+            if let Some(v) = o.ret {
+                penv.insert(i, v);
+            }
+            let mut pslots = slots.clone();
+            self.resume_at = Some(n + 1);
+            let r = self.run_blocks(f, &mut penv, bb, std::ptr::null_mut(), None, depth, &mut pslots, act);
+            self.resume_at = None;
+            let touched = self.touched.pop().unwrap();
+            match r {
+                Ok(End::Ret(v)) => {
+                    done.push(Out { state: self.st.clone(), block: self.cur, ret: v, child: o.child, touched });
+                    kept = Some(pslots);
+                }
+                Ok(End::Reached) => unreachable!(),
+                Err(Stop::Halt) => {}
+                Err(Stop::Split(sub)) => {
+                    for mut s in sub {
+                        s.touched.extend(touched.iter().copied());
+                        s.child |= o.child;
+                        done.push(s);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match done.len() {
+            0 => Err(Stop::Halt),
+            1 => {
+                let o = done.pop().unwrap();
+                self.st = o.state;
+                self.set_block(o.block);
+                if let Some(t) = self.touched.last_mut() {
+                    t.extend(o.touched);
+                }
+                if let Some(s) = kept {
+                    *slots = s;
+                }
+                Ok(End::Ret(o.ret))
+            }
+            _ => Err(Stop::Split(done)),
         }
     }
 
@@ -2356,10 +2570,20 @@ impl Ev {
                             self.materialize(id);
                         }
                         self.flush(id);
+                        let held = match self.load(id, off, LLVMTypeOf(i))? {
+                            V::R(r) if LLVMTypeOf(r) == LLVMTypeOf(i) => Some(r),
+                            _ => None,
+                        };
                         let c = self.emit(i, env, false)?;
-                        match expected {
-                            Some(k) => self.assume(c, k),
-                            None => V::R(c),
+                        match (expected, held) {
+                            (Some(k), _) => self.assume(c, k),
+                            (None, Some(r)) => {
+                                self.settle();
+                                let differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, r, c"".as_ptr());
+                                self.unless(differs, Some(V::R(c)));
+                                V::R(r)
+                            }
+                            (None, None) => V::R(c),
                         }
                     }
                     V::Q(id, _) => {
@@ -2421,10 +2645,32 @@ impl Ev {
                 return Ok(Flow::Next);
             }
             LLVMAtomicRMW | LLVMAtomicCmpXchg => {
-                self.flush_all();
-                let c = self.emit(i, env, true)?;
-                self.havoc();
-                V::R(c)
+                // It reads and writes the one place it is given.
+                let place = match self.opnd(env, LLVMGetOperand(i, 0)) {
+                    V::P(id, _) | V::Q(id, _) => Some(id),
+                    _ => None,
+                };
+                for k in 1..LLVMGetNumOperands(i) as u32 {
+                    if let V::P(t, _) | V::Q(t, _) = self.opnd(env, LLVMGetOperand(i, k)) {
+                        self.ensure(t)?;
+                        self.escape(t)?;
+                    }
+                }
+                match place {
+                    Some(id) => {
+                        self.ensure(id)?;
+                        self.flush(id);
+                        let c = self.emit(i, env, false)?;
+                        self.wipe(id, None);
+                        V::R(c)
+                    }
+                    None => {
+                        self.flush_all();
+                        let c = self.emit(i, env, true)?;
+                        self.havoc();
+                        V::R(c)
+                    }
+                }
             }
             LLVMCall => match self.call(i, env, depth)? {
                 Some(v) => v,
@@ -2435,6 +2681,62 @@ impl Ev {
             }
             _ => {
                 let mut v = self.compute(i, op, env)?;
+                // Which bits of the result can be set.
+                if let (V::R(r), true) = (v, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind && LLVMGetIntTypeWidth(LLVMTypeOf(i)) <= 64) {
+                    if matches!(op, LLVMAnd | LLVMOr | LLVMXor | LLVMShl | LLVMLShr | LLVMAShr | LLVMTrunc | LLVMZExt | LLVMSExt | LLVMMul | LLVMAdd | LLVMFreeze) {
+                        let w = LLVMGetIntTypeWidth(LLVMTypeOf(i));
+                        let full = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                        let x = LLVMGetOperand(i, 0);
+                        let a = self.opnd(env, x);
+                        let aw = if LLVMGetTypeKind(LLVMTypeOf(x)) == LLVMTypeKind::LLVMIntegerTypeKind { LLVMGetIntTypeWidth(LLVMTypeOf(x)).min(64) } else { 64 };
+                        let afull = if aw == 64 { u64::MAX } else { (1u64 << aw) - 1 };
+                        let pa = self.can_be(a, afull);
+                        let b = if LLVMGetNumOperands(i) > 1 { Some(self.opnd(env, LLVMGetOperand(i, 1))) } else { None };
+                        let kb = b.and_then(|b| const_int(b));
+                        let pb = b.map(|b| self.can_be(b, full)).unwrap_or(full);
+                        let p = match op {
+                            LLVMAnd => Some(pa & pb),
+                            LLVMOr | LLVMXor => Some(pa | pb),
+                            LLVMShl => kb.filter(|k| *k < 64).map(|k| (pa << k) & full),
+                            LLVMLShr => kb.filter(|k| *k < 64).map(|k| pa >> k),
+                            LLVMAShr if pa >> (w - 1) == 0 => kb.filter(|k| *k < 64).map(|k| pa >> k),
+                            LLVMTrunc => Some(pa & full),
+                            LLVMZExt | LLVMFreeze => Some(pa),
+                            LLVMSExt if pa >> (aw - 1) == 0 => Some(pa),
+                            LLVMMul => kb.and_then(|k| {
+                                // A sum of shifted copies that do not overlap.
+                                let mut all = 0u64;
+                                for bit in 0..w {
+                                    if (k >> bit) & 1 == 1 {
+                                        let part = (pa << bit) & full;
+                                        if pa.leading_zeros() < bit && (pa << bit) >> bit != pa && w == 64 || all & part != 0 {
+                                            return None;
+                                        }
+                                        all |= part;
+                                    }
+                                }
+                                Some(all)
+                            }),
+                            _ => None,
+                        };
+                        if let Some(p) = p {
+                            if p == 0 {
+                                v = V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0));
+                            } else if p != full {
+                                self.maybe.insert(r, p);
+                            }
+                        }
+                        if let (LLVMAnd, V::R(x), Some(k)) = (op, a, kb) {
+                            // Masking off only bits that cannot be set.
+                            if pa & !k == 0 && pa != afull {
+                                v = V::R(x);
+                            }
+                        }
+                        if let (LLVMAdd, V::R(x), Some(k)) = (op, a, kb) {
+                            self.plus.insert(r, (x, k & full));
+                        }
+                    }
+                }
                 // (int)x written as a shift up and back: x itself, where
                 // x is known to fit.
                 if op == LLVMAShr && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind {
@@ -2453,10 +2755,23 @@ impl Ev {
                         v = V::R(LLVMGetOperand(sh, 0));
                     }
                 }
+                // The low 32 bits of a value that fits in them.
+                if op == LLVMAnd && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind {
+                    if let (V::R(_), V::R(a), Some(0xffff_ffff)) = (v, self.opnd(env, LLVMGetOperand(i, 0)), const_int(self.opnd(env, LLVMGetOperand(i, 1)))) {
+                        if self.small.contains(&a) {
+                            v = V::R(a);
+                        }
+                    }
+                }
                 if let (LLVMTrunc | LLVMZExt | LLVMSExt, V::R(r)) = (op, v) {
                     if let V::R(a) = self.opnd(env, LLVMGetOperand(i, 0)) {
                         if self.small.contains(&a) && LLVMGetIntTypeWidth(LLVMTypeOf(i)) >= 32 {
                             self.small.insert(r);
+                            let root = self.root_of.get(&a).copied().unwrap_or(a);
+                            self.root_of.insert(r, root);
+                            if self.positive.contains(&a) {
+                                self.positive.insert(r);
+                            }
                             if let Some(&root) = self.fd_of.get(&a) {
                                 self.fd_of.insert(r, root);
                             }
@@ -2628,6 +2943,14 @@ impl Ev {
                     }
                     _ => {}
                 }
+                // A value some of whose bits cannot be set.
+                if let (V::R(a), V::C(k)) = (vs[0], vs[1]) {
+                    if !LLVMIsAConstantInt(k).is_null() && LLVMGetIntTypeWidth(LLVMTypeOf(k)) <= 64 {
+                        if let Some(b) = self.compare_bits(pred, a, k) {
+                            return Ok(bit(b));
+                        }
+                    }
+                }
                 // A process id or the like lies in [0, 2^31).
                 if let (V::R(a), V::C(k)) = (vs[0], vs[1]) {
                     if self.small.contains(&a) && !LLVMIsAConstantInt(k).is_null() {
@@ -2641,6 +2964,8 @@ impl Ev {
                             match pred {
                                 LLVMIntSLT | LLVMIntULT => Some(false),
                                 LLVMIntSGE | LLVMIntUGE => Some(true),
+                                LLVMIntEQ | LLVMIntSLE | LLVMIntULE if self.positive.contains(&a) => Some(false),
+                                LLVMIntNE | LLVMIntSGT | LLVMIntUGT if self.positive.contains(&a) => Some(true),
                                 _ => None,
                             }
                         } else {
@@ -2654,6 +2979,9 @@ impl Ev {
                 match (vs[0], vs[1]) {
                     (V::C(a), V::C(b)) => return Ok(self.wrap(LLVMBuildICmp(self.b, pred, a, b, e))),
                     (V::R(a), V::R(b)) if a == b => return Ok(bit(by(0, 0))),
+                    (V::R(a), V::R(b)) if self.root_of.get(&a).unwrap_or(&a) == self.root_of.get(&b).unwrap_or(&b) && self.small.contains(&a) && self.small.contains(&b) => {
+                        return Ok(bit(by(0, 0)))
+                    }
                     (V::P(a, x), V::P(b, y)) if a == b => return Ok(bit(by(x, y))),
                     (V::P(..), V::P(..)) if pred == LLVMIntEQ => return Ok(bit(false)),
                     (V::P(..), V::P(..)) if pred == LLVMIntNE => return Ok(bit(true)),
@@ -3103,11 +3431,17 @@ impl Ev {
         let sets = number == Some(157) && matches!(args.get(1).and_then(|v| const_int(*v)), Some(1 | 4 | 8 | 15 | 35 | 36 | 38));
         let quiet = sets || matches!(number, Some(n) if QUIET.contains(&n));
         let query = number == Some(13) && matches!(args.get(2), Some(V::C(k)) if LLVMIsNull(*k) != 0 || const_int(V::C(*k)) == Some(0));
-        if text == b"syscall" && !query && !matches!(number, Some(n) if n != 13 && n != 56 && n != 435) {
+        // A new process with its own copy of memory (fork): nothing here
+        // is written by it, and no second flow runs in this memory.
+        let forks = number == Some(57)
+            || (number == Some(56)
+                && matches!(args.get(1).and_then(|v| const_int(*v)), Some(fl) if fl & 0x100 == 0)
+                && args.get(2).and_then(|v| const_int(*v)) == Some(0));
+        if text == b"syscall" && !query && !forks && !matches!(number, Some(n) if n != 13 && n != 56 && n != 435) {
             // rt_sigaction, clone, clone3, or a call not known.
             self.set_asynch();
         }
-        let mut wild = text == b"syscall" && !matches!(number, Some(n) if !DEEP.contains(&n));
+        let mut wild = text == b"syscall" && !forks && !matches!(number, Some(n) if !DEEP.contains(&n));
         if number == Some(16) && matches!(args.get(2).and_then(|v| const_int(*v)), Some(0x5400..=0x5460)) {
             // A terminal request writes at most what it is handed.
             wild = false;
@@ -3253,12 +3587,44 @@ impl Ev {
             }
         }
         if let (Some(n), true) = (number, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind) {
+            // A wait that blocks, with one child outstanding: it is that
+            // child the call reports (checked); its status is not known.
+            if n == 61 && self.st.children.len() == 1 && args.get(3).and_then(|v| const_int(*v)).map(|o| o & 1 == 0).unwrap_or(false) {
+                let pid = self.st.children[0];
+                let any = match args.get(1) {
+                    Some(V::R(a)) => self.root_of.get(a).unwrap_or(a) == self.root_of.get(&pid).unwrap_or(&pid),
+                    Some(v) => const_int(*v).map(|k| k as i64 == -1).unwrap_or(false),
+                    None => false,
+                };
+                if any && LLVMTypeOf(c) == LLVMTypeOf(pid) {
+                    self.settle();
+                    let differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, pid, c"".as_ptr());
+                    self.unless(differs, Some(V::R(c)));
+                    self.st.children.clear();
+                    // The child is expected to have exited (not to have
+                    // been killed or stopped): its status is its exit code
+                    // in the second byte and no more. Checked.
+                    if let (Some(V::P(so, soff)), true) = (args.get(2).copied(), self.exits_expected) {
+                        if soff >= 0 && soff as usize + 4 <= self.st.objs[&so].bytes.len() {
+                            let i32t = LLVMInt32TypeInContext(self.ctx);
+                            let at = self.address(so, soff);
+                            let l = LLVMBuildLoad2(self.b, i32t, at, c"".as_ptr());
+                            LLVMSetAlignment(l, 1);
+                            let other = LLVMBuildAnd(self.b, l, LLVMConstInt(i32t, 0xffff_00ff, 0), c"".as_ptr());
+                            let odd = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, other, LLVMConstInt(i32t, 0, 0), c"".as_ptr());
+                            self.unless(odd, Some(V::R(c)));
+                            self.write(so, soff as usize, &[B::K(0), B::U, B::K(0), B::K(0)], false);
+                        }
+                    }
+                    return Ok(Some(V::R(pid)));
+                }
+            }
             // The action a signal had before this call, where signals are
             // given as inherited at their defaults: the default for one
             // the program has not set, else what it last set. Checked.
             if let (13, true, Some(sig), Some(&act), Some(&old)) = (n, self.signals_default, args.get(1).and_then(|v| const_int(*v)), args.get(2), args.get(3)) {
                 let ptrt = self.ptrt;
-                let expected = match self.sig_set.get(&sig) {
+                let expected = match self.st.sig_set.get(&sig) {
                     None => Some(V::C(LLVMConstNull(ptrt))),
                     Some(v) => *v,
                 };
@@ -3272,7 +3638,7 @@ impl Ev {
                     _ => Some(None),
                 };
                 if let Some(now) = setting {
-                    self.sig_set.insert(sig, now);
+                    self.st.sig_set.insert(sig, now);
                 }
                 if let (Some(want), V::P(o, ooff)) = (expected, old) {
                     self.settle();
@@ -3552,6 +3918,18 @@ impl Ev {
                     }
                     return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
                 }
+            }
+            // A fork fails only for want of resources: that it gives a
+            // process (or is the child) is expected, and checked.
+            if forks {
+                self.settle();
+                let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntSLT, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                self.unless(failed, Some(V::R(c)));
+                self.small.insert(c);
+                if std::env::var("MIX_NO_SPLIT").is_err() {
+                    self.pending_split = Some(c);
+                }
+                return Ok(Some(V::R(c)));
             }
             // Ids of the program itself: these calls do not fail.
             if matches!(n, 39 | 110 | 111 | 186) || (matches!(n, 121 | 124) && args.get(1).and_then(|v| const_int(*v)) == Some(0)) {
@@ -3878,6 +4256,9 @@ impl Ev {
                 let pd = self.address(d, doff);
                 let ps = self.address(s, soff);
                 let c = LLVMInstructionClone(i);
+                if !LLVMIsACallInst(c).is_null() {
+                    LLVMSetTailCallKind(c, llvm_sys::LLVMTailCallKind::LLVMTailCallKindNone);
+                }
                 LLVMSetOperand(c, 0, pd);
                 LLVMSetOperand(c, 1, ps);
                 LLVMSetOperand(c, 2, self.mat(args[2], LLVMTypeOf(LLVMGetOperand(i, 2))));
@@ -4507,7 +4888,7 @@ impl Ev {
                             self.st = base.clone();
                         }
                         Err(e) => {
-                            if !matches!(e, Stop::Halt) {
+                            if !matches!(e, Stop::Halt | Stop::Split(_)) {
                                 self.trace_rollback(tmark);
                             }
                             return Err(e);
@@ -4518,7 +4899,7 @@ impl Ev {
                 abort("a loop that is not a loop of the function")
             }
             Err(e) => {
-                if !matches!(e, Stop::Halt) {
+                if !matches!(e, Stop::Halt | Stop::Split(_)) {
                     self.trace_rollback(tmark);
                 }
                 Err(e)
@@ -4572,8 +4953,15 @@ impl Ev {
                         End::Ret(v) => Some(v),
                         End::Reached => None,
                     },
+                    child: false,
                 }),
                 Err(Stop::Halt) => {}
+                Err(Stop::Split(outs)) => {
+                    for mut o in outs {
+                        o.touched.extend(touched.iter().copied());
+                        ends.push(PathEnd { block: o.block, env: penv.clone(), slots: pslots.clone(), state: o.state, touched: o.touched, ret: Some(o.ret), child: o.child });
+                    }
+                }
                 Err(e) => {
                     failure = Some(e);
                     break;
@@ -4607,6 +4995,12 @@ impl Ev {
                     }
                     Ok(End::Reached) => unreachable!(),
                     Err(Stop::Halt) => {}
+                    Err(Stop::Split(outs)) => {
+                        for mut o in outs {
+                            o.touched.extend(e.touched.iter().copied());
+                            done.push(PathEnd { block: o.block, env: e.env.clone(), slots: e.slots.clone(), state: o.state, touched: o.touched, ret: Some(o.ret), child: o.child });
+                        }
+                    }
                     Err(x) => {
                         self.st = base;
                         return Err(x);
@@ -4614,6 +5008,28 @@ impl Ev {
                 }
             }
             ends = done;
+        }
+        if ends.iter().any(|e| e.child) && ends.iter().any(|e| !e.child) {
+            // The sides of a fork stay apart; each side's own arms meet.
+            let mut outs = Vec::new();
+            for side in [true, false] {
+                let (group, rest): (Vec<PathEnd>, Vec<PathEnd>) = ends.into_iter().partition(|e| e.child == side);
+                ends = rest;
+                if group.is_empty() {
+                    continue;
+                }
+                let mut touched: HashSet<ObjId> = HashSet::new();
+                for e in &group {
+                    touched.extend(e.touched.iter().copied());
+                }
+                let mut genv = env.clone();
+                let mut gslots = slots.clone();
+                self.touched.push(HashSet::new());
+                let ret = self.merge(f, &base, group, &mut genv, &mut gslots);
+                touched.extend(self.touched.pop().unwrap());
+                outs.push(Out { state: self.st.clone(), block: self.cur, ret: ret.expect("a side of a fork that did not reach the function's end"), child: side, touched });
+            }
+            return Err(Stop::Split(outs));
         }
         if ends.is_empty() {
             return Err(Stop::Halt);
@@ -4805,6 +5221,9 @@ impl Ev {
             LLVMPositionBuilderAtEnd(self.b, copy[&b]);
             for &x in self.insts_of(b).iter() {
                 let c = LLVMInstructionClone(x);
+                if !LLVMIsACallInst(c).is_null() {
+                    LLVMSetTailCallKind(c, llvm_sys::LLVMTailCallKind::LLVMTailCallKindNone);
+                }
                 LLVMInsertIntoBuilder(self.b, c);
                 given.insert(x, c);
                 made.push(c);
@@ -5561,6 +5980,20 @@ impl Ev {
         let mut st = ends[0].state.clone();
         let keep: Vec<LLVMValueRef> = st.fds.iter().filter(|(k, v)| ends.iter().all(|e| e.state.fds.get(*k) == Some(*v))).map(|(k, _)| *k).collect();
         st.fds = keep.into_iter().map(|k| (k, st.fds[&k])).collect();
+        if !ends.iter().all(|e| e.state.children == st.children) {
+            st.children.clear();
+        }
+        let mut sigs: Vec<u64> = ends.iter().flat_map(|e| e.state.sig_set.keys().copied()).collect();
+        sigs.sort_unstable();
+        sigs.dedup();
+        for sig in sigs {
+            let first = ends[0].state.sig_set.get(&sig).copied();
+            if first.is_none() || !ends.iter().all(|e| e.state.sig_set.get(&sig).copied() == first) {
+                st.sig_set.insert(sig, None);
+            } else {
+                st.sig_set.insert(sig, first.unwrap());
+            }
+        }
         for &id in &ids {
             if !ends.iter().all(|e| e.state.objs.contains_key(&id)) {
                 st.objs.remove(&id);
