@@ -67,6 +67,9 @@ struct Obj {
     any_dirty: bool,
     /// Code the evaluator does not model may hold a pointer to it.
     escaped: bool,
+    /// Where its unknown bytes hold an address, it is one in this object:
+    /// what a loop left in the program carried round in it.
+    points: Option<ObjId>,
     read_only: bool,
     all_unknown: bool,
     dead: bool,
@@ -191,6 +194,7 @@ struct Ev {
     cold_arms: bool,
     tracked: Option<ObjId>,
     tame: bool,
+    carried: Vec<(ObjId, ObjId)>,
     note: &'static str,
     last_left: String,
     in_deopt: u32,
@@ -396,6 +400,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
         tracked: None,
         tame: false,
+        carried: Vec::new(),
         note: "",
         last_left: String::new(),
         in_deopt: 0,
@@ -592,6 +597,7 @@ impl Obj {
             escaped,
             read_only: false,
             all_unknown: false,
+            points: None,
             dead: false,
             rt,
             align: align.max(1),
@@ -709,7 +715,9 @@ impl Ev {
             self.track(id, "changed");
         }
         self.touch(id);
-        Rc::make_mut(self.st.objs.get_mut(&id).unwrap())
+        let o = Rc::make_mut(self.st.objs.get_mut(&id).unwrap());
+        o.points = None;
+        o
     }
 
     fn write(&mut self, id: ObjId, off: usize, new: &[B], dirty: bool) {
@@ -1483,6 +1491,10 @@ impl Ev {
     unsafe fn wipe(&mut self, id: ObjId, range: Option<(usize, usize)>) {
         self.note = "wipe";
         let Some(o) = self.st.objs.get(&id) else { return };
+        if o.points.is_some() {
+            self.obj_mut(id);
+        }
+        let o = &self.st.objs[&id];
         if o.read_only || o.dead || o.kind == Kind::Func || o.all_unknown || o.bytes.is_empty() {
             return;
         }
@@ -1826,15 +1838,31 @@ impl Ev {
             }
         }
         // The running program has to be asked.
+        let into = match self.st.objs[&id].points {
+            Some(x) if size == 8
+                && matches!(kind, LLVMTypeKind::LLVMPointerTypeKind | LLVMTypeKind::LLVMIntegerTypeKind)
+                && self.st.objs[&id].bytes[at..at + size].iter().all(|b| *b == B::U)
+                && self.st.objs.get(&x).map(|o| !o.dead).unwrap_or(false) =>
+            {
+                Some(x)
+            }
+            _ => None,
+        };
         self.flush(id);
         let a = self.address(id, off);
         let l = LLVMBuildLoad2(self.b, ty, a, c"".as_ptr());
         LLVMSetAlignment(l, 1);
+        if let Some(x) = into {
+            self.q_of.insert(l, x);
+        }
         if size <= 255 && self.st.objs[&id].visible() {
             let new: Vec<B> = (0..size).map(|k| B::R(l, k as u8, size as u8)).collect();
             self.write(id, at, &new, false);
         }
-        Ok(V::R(l))
+        Ok(match into {
+            Some(x) => V::Q(x, l),
+            None => V::R(l),
+        })
     }
 
     unsafe fn store(&mut self, id: ObjId, off: i64, v: V, ty: LLVMTypeRef) -> Res<()> {
@@ -2656,6 +2684,20 @@ impl Ev {
             *self.endings.entry("crashes on purpose".to_string()).or_default() += 1;
             return Err(Stop::Halt);
         }
+        // Bit scans of a known value.
+        if let (Some(x), false) = (args.first().and_then(|v| const_int(*v)), void) {
+            if x != 0 && args.len() == 1 && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind {
+                if text == b"bsf $1,$0" {
+                    return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), x.trailing_zeros() as u64, 0))));
+                }
+                if text == b"bsr $1,$0 ; xor $$63,$0" {
+                    return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), x.leading_zeros() as u64, 0))));
+                }
+            }
+        }
+        if text == b"pause" {
+            return Ok(None);
+        }
         // Atomic operations on a known place.
         if let (Some(&V::P(id, off)), false) = (args.first(), void) {
             let ty = LLVMTypeOf(i);
@@ -2882,7 +2924,8 @@ impl Ev {
         {
             let callee = LLVMGetCalledValue(i);
             let mods = if self.tame {
-                let all = self.reach_of(callee);
+                let target = if LLVMIsAGlobalAlias(callee).is_null() { callee } else { LLVMAliasGetAliasee(callee) };
+                let all = self.reach_of(target);
                 Rc::new(all.globals.iter().copied().filter(|g| self.private.contains(g)).collect())
             } else if wild && !LLVMIsAFunction(callee).is_null() && LLVMCountBasicBlocks(callee) == 0 {
                 // An assembly routine handed a function may call it.
@@ -3876,6 +3919,13 @@ impl Ev {
                 for id in written {
                     self.wipe(id, None);
                 }
+                if !wild_call {
+                    for (o, x) in std::mem::take(&mut self.carried) {
+                        if let Some(obj) = self.st.objs.get_mut(&o) {
+                            Rc::make_mut(obj).points = Some(x);
+                        }
+                    }
+                }
                 for r in &reaches {
                     for &g in &r.globals {
                         if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
@@ -3924,11 +3974,14 @@ impl Ev {
         #[derive(Clone, Default, PartialEq)]
         struct Pts {
             wild: bool,
+            /// It may be a value that is no address: null, a number.
+            other: bool,
             objs: BTreeSet<ObjId>,
         }
         impl Pts {
             fn add(&mut self, o: &Pts) {
                 self.wild |= o.wild;
+                self.other |= o.other;
                 self.objs.extend(o.objs.iter().copied());
             }
         }
@@ -3964,9 +4017,9 @@ impl Ev {
                     } else {
                         let v = if !LLVMIsAConstant(o).is_null() { self.eval_const(o) } else { *given.get(&o)? };
                         match v {
-                            V::P(id, _) | V::Q(id, _) => Pts { wild: false, objs: [id].into_iter().collect() },
-                            V::C(_) => Pts::default(),
-                            V::R(_) => Pts { wild: wide(self, LLVMTypeOf(o)), objs: BTreeSet::new() },
+                            V::P(id, _) | V::Q(id, _) => Pts { wild: false, other: false, objs: [id].into_iter().collect() },
+                            V::C(_) => Pts { wild: false, other: true, objs: BTreeSet::new() },
+                            V::R(_) => Pts { wild: wide(self, LLVMTypeOf(o)), other: true, objs: BTreeSet::new() },
                         }
                     };
                     of.push(p);
@@ -3996,7 +4049,7 @@ impl Ev {
                                                 c.objs.insert(self.q_of[v]);
                                             }
                                             B::U | B::R(..) => c.wild = true,
-                                            _ => {}
+                                            _ => c.other = true,
                                         }
                                     }
                                 }
@@ -4094,10 +4147,20 @@ impl Ev {
                     }
                     // An address stays in the object it was worked out from.
                     LLVMOpcode::LLVMGetElementPtr => result.add(&of[0]),
+                    LLVMOpcode::LLVMPtrToInt | LLVMOpcode::LLVMIntToPtr | LLVMOpcode::LLVMBitCast | LLVMOpcode::LLVMFreeze => result.add(&of[0]),
                     _ => {
                         if wide(self, LLVMTypeOf(x)) {
+                            // Arithmetic on an address and numbers gives an
+                            // address; on numbers alone, a number.
+                            let any = of.iter().any(|p| p.wild || !p.objs.is_empty());
                             for p in &of {
+                                if any && !p.wild && p.objs.is_empty() {
+                                    continue;
+                                }
                                 result.add(p);
+                            }
+                            if !any {
+                                result.other = true;
                             }
                         }
                     }
@@ -4122,6 +4185,28 @@ impl Ev {
                 }
             }
         }
+        // A written slot that only ever holds addresses in one object.
+        let mut carried = Vec::new();
+        for &o in &written {
+            let Some(c) = contents.get(&o) else { continue };
+            if c.wild || c.other || c.objs.len() != 1 {
+                continue;
+            }
+            let x = *c.objs.iter().next().unwrap();
+            let Some(obj) = self.st.objs.get(&o) else { continue };
+            let same = obj.kind == Kind::Alloca
+                && !obj.escaped
+                && obj.bytes.len() == 8
+                && obj.bytes.iter().all(|b| match b {
+                    B::P(t, _, _) => *t == x,
+                    B::R(v, _, _) => self.q_of.get(v) == Some(&x),
+                    _ => false,
+                });
+            if same {
+                carried.push((o, x));
+            }
+        }
+        self.carried = carried;
         Some((written.into_iter().collect(), leaked.into_iter().collect(), roots.into_iter().collect(), wild_call))
     }
 
@@ -4393,6 +4478,19 @@ impl Ev {
                 None => false,
             })
         };
+        for &id in &ids {
+            if !common(&ends, id) {
+                continue;
+            }
+            let p0 = ends[0].state.objs[&id].points;
+            if ends.iter().any(|e| e.state.objs[&id].points != p0) {
+                for e in ends.iter_mut() {
+                    if let Some(o) = e.state.objs.get_mut(&id) {
+                        Rc::make_mut(o).points = None;
+                    }
+                }
+            }
+        }
         let mut need: HashMap<ObjId, Vec<bool>> = HashMap::new();
         for &id in &ids {
             if !common(&ends, id) {
