@@ -185,6 +185,9 @@ struct Ev {
     slot_of: HashMap<ObjId, LLVMValueRef>,
     fork_sites: HashMap<String, u64>,
     why: Vec<String>,
+    /// Results the outside world is taken to give: a system call's number,
+    /// its first argument if that matters, and what it returns.
+    facts: Vec<(u64, Option<u64>, i64)>,
     private: HashSet<LLVMValueRef>,
     mods: HashMap<LLVMValueRef, Rc<Vec<LLVMValueRef>>>,
     mods_any: Rc<Vec<LLVMValueRef>>,
@@ -248,7 +251,7 @@ const MAX_DEPTH: u32 = 400;
 /// variables lie below it.
 const TP_BASE: i64 = 1 << 16;
 
-pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: Option<&[Vec<u8>]>) -> String {
+pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: Option<&[Vec<u8>]>, facts: &[(u64, Option<u64>, i64)]) -> String {
     let ctx = LLVMGetModuleContext(m);
     let centry = std::ffi::CString::new(entry).unwrap();
     let f = LLVMGetNamedFunction(m, centry.as_ptr());
@@ -383,6 +386,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         fork_sites: HashMap::new(),
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
+        facts: facts.to_vec(),
         private: HashSet::new(),
         mods: HashMap::new(),
         mods_any: Rc::new(Vec::new()),
@@ -553,6 +557,8 @@ unsafe fn demote(m: LLVMModuleRef) {
             LLVMRemoveEnumAttributeAtIndex(g, llvm_sys::LLVMAttributeFunctionIndex, optnone);
         }
     }
+    // Vector code is evaluated as the scalar code it stands for.
+    ir::run_passes(m, "function(scalarizer<load-store>)");
     ir::run_passes(m, "function(reg2mem)");
 }
 
@@ -2086,7 +2092,7 @@ impl Ev {
             LLVMLoad => {
                 let a = self.opnd(env, LLVMGetOperand(i, 0));
                 match a {
-                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch => self.load(id, off, LLVMTypeOf(i))?,
+                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch || self.own_local(id) => self.load(id, off, LLVMTypeOf(i))?,
                     V::Q(id, _) => {
                         // Somewhere in one object: only it has to be current,
                         // and a pointer read from it may be any it holds.
@@ -2107,7 +2113,7 @@ impl Ev {
                 let v = self.opnd(env, LLVMGetOperand(i, 0));
                 let a = self.opnd(env, LLVMGetOperand(i, 1));
                 match a {
-                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch => {
+                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch || self.own_local(id) => {
                         self.store(id, off, v, LLVMTypeOf(LLVMGetOperand(i, 0)))?;
                         if LLVMGetVolatile(i) != 0 {
                             // Memory has it at once, for code that comes
@@ -2217,6 +2223,49 @@ impl Ev {
                     LLVMIntULT | LLVMIntSLT => a < b,
                     LLVMIntULE | LLVMIntSLE => a <= b,
                 };
+                // An address written as a number: null, or a marker such
+                // as (void *)-1, which is where no object is.
+                unsafe fn marker(v: V) -> Option<u64> {
+                    let V::C(c) = v else { return None };
+                    if LLVMGetTypeKind(LLVMTypeOf(c)) != LLVMTypeKind::LLVMPointerTypeKind {
+                        return None;
+                    }
+                    if LLVMIsNull(c) != 0 {
+                        return Some(0);
+                    }
+                    if !LLVMIsAConstantExpr(c).is_null() && LLVMGetConstOpcode(c) == LLVMOpcode::LLVMIntToPtr {
+                        let n = LLVMGetOperand(c, 0);
+                        if !LLVMIsAConstantInt(n).is_null() {
+                            return Some(LLVMConstIntGetZExtValue(n));
+                        }
+                    }
+                    None
+                }
+                unsafe fn object(v: V) -> bool {
+                    match v {
+                        V::P(..) | V::Q(..) => true,
+                        V::C(c) => !LLVMIsAGlobalValue(c).is_null(),
+                        V::R(_) => false,
+                    }
+                }
+                let nowhere = |n: u64| n == 0 || n >= u64::MAX - 4095;
+                match (marker(vs[0]), marker(vs[1])) {
+                    (Some(a), Some(b)) => match pred {
+                        LLVMIntEQ => return Ok(bit(a == b)),
+                        LLVMIntNE => return Ok(bit(a != b)),
+                        LLVMIntUGT => return Ok(bit(a > b)),
+                        LLVMIntUGE => return Ok(bit(a >= b)),
+                        LLVMIntULT => return Ok(bit(a < b)),
+                        LLVMIntULE => return Ok(bit(a <= b)),
+                        _ => {}
+                    },
+                    (Some(n), None) | (None, Some(n)) if nowhere(n) && (object(vs[0]) || object(vs[1])) => match pred {
+                        LLVMIntEQ => return Ok(bit(false)),
+                        LLVMIntNE => return Ok(bit(true)),
+                        _ => {}
+                    },
+                    _ => {}
+                }
                 match (vs[0], vs[1]) {
                     (V::C(a), V::C(b)) => return Ok(self.wrap(LLVMBuildICmp(self.b, pred, a, b, e))),
                     (V::R(a), V::R(b)) if a == b => return Ok(bit(by(0, 0))),
@@ -2387,14 +2436,8 @@ impl Ev {
                 }
             }
             *self.residual.entry(name.to_string()).or_default() += 1;
-            let again = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
-            let back = self.new_block();
-            let on = self.new_block();
-            LLVMBuildCondBr(self.b, again, back, on);
-            self.set_block(back);
-            self.deopt(Some(V::R(c)));
-            self.set_block(on);
-            return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
+            let v = self.assume(c, 0);
+            return Ok(Some(v));
         }
         if name == "__set_thread_area" && args.len() == 1 && LLVMCountBasicBlocks(f) == 0 {
             // The C library sets the thread pointer (x86-64: to the value
@@ -2631,6 +2674,14 @@ impl Ev {
                     (Some(off), Some(size)) if off >= 0 => self.wipe(id, Some((off as usize, off as usize + size))),
                     _ => self.wipe(id, None),
                 }
+            }
+        }
+        if let (Some(n), true) = (number, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind) {
+            let first = args.get(1).and_then(|v| const_int(*v));
+            let fact = self.facts.iter().find(|(nr, a, _)| *nr == n && (a.is_none() || *a == first)).map(|f| f.2);
+            if let Some(expected) = fact {
+                let v = self.assume(c, expected as u64);
+                return Ok(Some(v));
             }
         }
         if matches!(number, Some(60) | Some(231)) {
@@ -4353,6 +4404,35 @@ impl Ev {
             t.extend(ids);
         }
         ret
+    }
+
+    /// A local variable that no other code has the address of: a handler
+    /// or another thread cannot change it, volatile or not.
+    fn own_local(&self, id: ObjId) -> bool {
+        match self.st.objs.get(&id) {
+            Some(o) => o.kind == Kind::Alloca && !o.escaped,
+            None => false,
+        }
+    }
+
+    /// Take a value the running program produced to be the one expected,
+    /// and where it is not, go on as the program was written.
+    unsafe fn assume(&mut self, c: LLVMValueRef, expected: u64) -> V {
+        let ids: Vec<ObjId> = self.st.objs.iter().filter(|(_, o)| o.rt.is_null() && !o.dead && o.kind != Kind::Func && o.kind != Kind::Global).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.materialize(id);
+        }
+        self.flush_all();
+        let want = LLVMConstInt(LLVMTypeOf(c), expected, 0);
+        let differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, want, c"".as_ptr());
+        let other = self.new_block();
+        let on = self.new_block();
+        LLVMBuildCondBr(self.b, differs, other, on);
+        self.set_block(other);
+        self.deopt(Some(V::R(c)));
+        self.set_block(on);
+        *self.endings.entry("an assumed result differs".to_string()).or_default() += 1;
+        V::C(want)
     }
 
     /// Go on as the program was written, from the calls now in progress:

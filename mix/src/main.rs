@@ -26,6 +26,7 @@ fn main() {
     let mut entry = None;
     let mut env: Option<Vec<Vec<u8>>> = None;
     let mut stats = false;
+    let mut facts: Vec<(u64, Option<u64>, i64)> = Vec::new();
     let mut argv: Vec<Vec<u8>> = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -36,6 +37,19 @@ fn main() {
                 env.get_or_insert_with(Vec::new);
             }
             "--stats" => stats = true,
+            "--sys" => {
+                // NR=RESULT or NR:ARG=RESULT
+                let a = args.next().unwrap_or_else(|| die("--sys NR[:ARG]=RESULT"));
+                let parsed = (|| {
+                    let (call, result) = a.split_once('=')?;
+                    let (nr, arg) = match call.split_once(':') {
+                        Some((nr, arg)) => (nr, Some(arg.parse::<u64>().ok()?)),
+                        None => (call, None),
+                    };
+                    Some((nr.parse::<u64>().ok()?, arg, result.parse::<i64>().ok()?))
+                })();
+                facts.push(parsed.unwrap_or_else(|| die("--sys NR[:ARG]=RESULT")));
+            }
             "--" => {
                 argv = args.by_ref().map(|s| s.into_bytes()).collect();
             }
@@ -55,7 +69,7 @@ fn main() {
             let start = llvm_sys::core::LLVMGetNamedFunction(m, c"_start_c".as_ptr());
             if !start.is_null() && llvm_sys::core::LLVMCountBasicBlocks(start) > 0 { "_start_c" } else { "main" }.to_string()
         });
-        let report = eval::specialize(m, &entry, &argv, env.as_deref());
+        let report = eval::specialize(m, &entry, &argv, env.as_deref(), &facts);
         if stats {
             eprint!("{report}");
         }
