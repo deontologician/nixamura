@@ -4,3 +4,4 @@ result-*
 __pycache__/
 tools/target/
 enforce/target/
+mix/target/

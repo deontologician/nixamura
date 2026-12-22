@@ -1,0 +1,17 @@
+[package]
+name = "nixamura-mix"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "A specializer for LLVM bitcode: runs a program on the inputs known at build time and emits what is left"
+
+[[bin]]
+name = "mix"
+path = "src/main.rs"
+
+[dependencies]
+llvm-sys = { version = "211.1", features = ["prefer-dynamic"] }
+
+[profile.release]
+opt-level = 2
+debug = 1
