@@ -137,3 +137,11 @@ pub fn c_literal(bytes: &[u8]) -> String {
     }
     s
 }
+
+/// A value as LLVM prints it.
+pub unsafe fn text(v: LLVMValueRef) -> String {
+    let p = LLVMPrintValueToString(v);
+    let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+    LLVMDisposeMessage(p);
+    s
+}
