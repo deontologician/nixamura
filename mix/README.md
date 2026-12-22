@@ -160,6 +160,14 @@ unbound's script (`unbound-anchor ... || echo ...`) now compiles in the
 image build, but its image was not built: the build machine's disk filled
 during the kernel link. mosquitto's compiles and its image was not built
 either. chrony and lighttpd have no script. sshd's key generation still
-fails the build, because it uses `$(...)`: the specializer gives up on
-the loop that reads the command's output and then knows too little of
-bash's state to go on.
+fails the build, because it uses `$(...)`.
+
+Why `$(...)` does not work: bash reads the command's output in a loop,
+and a loop the specializer cannot unroll is copied into the output as it
+was written, calls included. One of those calls (`zread`) can reach, by
+way of bash's signal checks and traps, nearly all of bash, so afterwards
+almost nothing of bash's state is known and the commands that follow are
+not found. Two ways out, neither started: evaluate the body of such a
+loop to a fixed point in place of copying it, or specialize the command
+inside `$(...)` as well and give the reader its output as known bytes,
+checked when it runs.

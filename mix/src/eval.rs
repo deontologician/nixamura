@@ -4007,6 +4007,17 @@ impl Ev {
             if let Some(whole) = whole {
                 return Ok(Some(self.assume(c, whole)));
             }
+            // A read is expected not to fail: an error (an interruption
+            // among them) goes on as the program was written. What it
+            // gives is then a count within what was asked for.
+            if n == 0 {
+                self.settle();
+                let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntSLT, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                self.unless(failed, Some(V::R(c)));
+                let most = k_arg(3).unwrap_or(i64::MAX as u64).min(i64::MAX as u64);
+                let bits = if most == 0 { 0 } else { u64::MAX >> most.leading_zeros() };
+                self.maybe.insert(c, bits);
+            }
             if let Some(table) = opened_before.clone() {
                 let lowest = |from: u64, t: &im_rc::OrdSet<u64>| (from..).find(|k| !t.contains(k)).unwrap();
                 match n {
