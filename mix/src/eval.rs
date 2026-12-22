@@ -3891,6 +3891,30 @@ impl Ev {
                     }
                 }
             }
+            // A write of a known length is expected to take all of it. A
+            // short write or an error goes on as the program was written.
+            let i64t = self.i64t;
+            let whole = match n {
+                1 => k_arg(3),
+                20 => match (args.get(2).copied(), k_arg(3)) {
+                    (Some(V::P(id, off)), Some(count)) if count <= 16 => {
+                        let mut sum = Some(0u64);
+                        for j in 0..count as i64 {
+                            let len = self.load(id, off + 16 * j + 8, i64t).ok().and_then(|v| const_int(v));
+                            sum = match (sum, len) {
+                                (Some(s), Some(l)) => Some(s + l),
+                                _ => None,
+                            };
+                        }
+                        sum
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(whole) = whole {
+                return Ok(Some(self.assume(c, whole)));
+            }
             if let Some(table) = opened_before.clone() {
                 let lowest = |from: u64, t: &im_rc::OrdSet<u64>| (from..).find(|k| !t.contains(k)).unwrap();
                 match n {
