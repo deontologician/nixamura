@@ -131,18 +131,22 @@ build left in it) to the script, and writes for each:
 - `module.bc` and `program`: the interpreter specialized to the script.
 
 A script that cannot be followed to its end fails the build (`--complete`).
-It has been built for the stock dnsmasq module, whose pre-start script
+
+With `nixamura.compileScripts = true` the image starts `program` in place
+of the interpreter, under the interpreter's name and arguments. It is a
+statically linked program with its own copy of the C library, so it is
+carried as an ordinary executable (`nixamura.machineCodePrograms`) and is
+not linked into the kernel as the closure's other programs are.
+
+What has been checked: the stock dnsmasq module, whose pre-start script
 comes out as `mkdir`, `touch`, `chown` and `dnsmasq --test` with their
-arguments.
+arguments. Its image (`smoke-source-compiled.dnsmasq` in `default.nix`)
+boots under QEMU, the compiled script runs to its end without once falling
+back to the interpreter's code (built with `compileScriptsAnnounce`, which
+would say so on the console), and dnsmasq answers a query.
 
-The image does not use the result yet: it still starts bash on the script.
-Using it means linking `module.bc` into the kernel's link in place of bash
-for that command, which the projection (`source/project.sh`) has no way to
-do so far, because the specialized module carries its own copy of the C
-library.
-
-## Building
-
-    LLVM_SYS_211_PREFIX=<llvm 21 dev output> cargo build --release
-
-It links against LLVM 21 through the `llvm-sys` crate.
+What has not: of five other stock modules tried, three have no script
+(chrony, lighttpd) or one that compiles but whose image was not built
+(mosquitto), and two fail the build: unbound's script uses the `echo`
+builtin after `||`, and sshd's key generation tests files that may or may
+not exist and uses `$(...)`.
