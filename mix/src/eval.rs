@@ -189,6 +189,9 @@ struct Ev {
     /// its first argument if that matters, and what it returns.
     facts: Vec<(u64, Option<u64>, i64)>,
     cold_arms: bool,
+    tracked: Option<ObjId>,
+    note: &'static str,
+    in_deopt: u32,
     private: HashSet<LLVMValueRef>,
     mods: HashMap<LLVMValueRef, Rc<Vec<LLVMValueRef>>>,
     mods_any: Rc<Vec<LLVMValueRef>>,
@@ -389,6 +392,9 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         why_seen: HashSet::new(),
         facts: facts.to_vec(),
         cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
+        tracked: None,
+        note: "",
+        in_deopt: 0,
         private: HashSet::new(),
         mods: HashMap::new(),
         mods_any: Rc::new(Vec::new()),
@@ -430,6 +436,13 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         watch: std::env::var("MIX_WATCH").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
     };
     ev.find_indirect();
+    if let Ok(name) = std::env::var("MIX_TRACK") {
+        let c = std::ffi::CString::new(name).unwrap();
+        let g = LLVMGetNamedGlobal(m, c.as_ptr());
+        if !g.is_null() {
+            ev.tracked = Some(ev.global_id(g));
+        }
+    }
     ev.analyse_writes();
     if !from_start {
         ev.before_entry(f);
@@ -649,7 +662,18 @@ impl Ev {
         self.touch(id);
     }
 
+    /// MIX_TRACK=GLOBAL: say where the global is written or forgotten.
+    fn track(&self, id: ObjId, what: &str) {
+        if self.tracked == Some(id) {
+            let stack: Vec<String> = self.va_stack.iter().map(|f| unsafe { ir::name(f.0) }).collect();
+            eprintln!("mix: track: {what} ({}{}); in {}", self.note, if self.in_deopt > 0 { ", on a path as written" } else { "" }, stack.join(" > "));
+        }
+    }
+
     fn obj_mut(&mut self, id: ObjId) -> &mut Obj {
+        if self.tracked == Some(id) {
+            self.track(id, "changed");
+        }
         self.touch(id);
         Rc::make_mut(self.st.objs.get_mut(&id).unwrap())
     }
@@ -1151,6 +1175,7 @@ impl Ev {
     /// Code that is not evaluated may now hold a pointer to the object, and
     /// through it to everything the object points to.
     unsafe fn escape(&mut self, id: ObjId) -> Res<()> {
+        self.note = "escape";
         let mut work = vec![id];
         while let Some(id) = work.pop() {
             self.ensure(id)?;
@@ -1353,6 +1378,7 @@ impl Ev {
     /// finds; where it finds bytes the model does not know, they may point
     /// to anything whose address has left the model.
     unsafe fn havoc_from(&mut self, roots: Vec<ObjId>) {
+        self.note = "havoc_from";
         let mut seen: HashSet<ObjId> = HashSet::new();
         let mut work = roots;
         while let Some(id) = work.pop() {
@@ -1421,6 +1447,7 @@ impl Ev {
 
     /// The object (or a range of it) is unknown from here on.
     unsafe fn wipe(&mut self, id: ObjId, range: Option<(usize, usize)>) {
+        self.note = "wipe";
         let Some(o) = self.st.objs.get(&id) else { return };
         if o.read_only || o.dead || o.kind == Kind::Func || o.all_unknown || o.bytes.is_empty() {
             return;
@@ -1443,6 +1470,7 @@ impl Ev {
 
     /// Everything whose address has left the model is unknown from here on.
     unsafe fn havoc(&mut self) {
+        self.note = "havoc";
         let ids: Vec<ObjId> = self.st.escaped.iter().copied().collect();
         if self.log_havoc > 0 {
             self.log_havoc -= 1;
@@ -1776,6 +1804,7 @@ impl Ev {
     }
 
     unsafe fn store(&mut self, id: ObjId, off: i64, v: V, ty: LLVMTypeRef) -> Res<()> {
+        self.note = "store";
         let size = LLVMStoreSizeOfType(self.td, ty) as usize;
         self.check(id, off, size)?;
         if self.st.objs[&id].read_only {
@@ -2559,6 +2588,7 @@ impl Ev {
     /// Inline assembly. The C library's system calls and atomic operations
     /// (x86-64 Linux) are understood; one thread is assumed.
     unsafe fn assembly(&mut self, i: LLVMValueRef, text: &[u8], args: &[V], env: &HashMap<LLVMValueRef, V>) -> Res<Option<V>> {
+        self.note = "assembly";
         let void = LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMVoidTypeKind;
         let ret = |c: LLVMValueRef| if void { None } else { Some(V::R(c)) };
         if text == b"hlt" {
@@ -2624,6 +2654,10 @@ impl Ev {
             self.set_asynch();
         }
         let mut wild = text == b"syscall" && !matches!(number, Some(n) if !DEEP.contains(&n));
+        if number == Some(16) && matches!(args.get(2).and_then(|v| const_int(*v)), Some(0x5400..=0x5460)) {
+            // A terminal request writes at most what it is handed.
+            wild = false;
+        }
         let pointers: Vec<(u32, ObjId)> = args
             .iter()
             .enumerate()
@@ -2667,7 +2701,27 @@ impl Ev {
                     _ => None,
                 };
                 let a = LLVMGetCallSiteEnumAttribute(i, k + 1, kind);
-                let known = if number == Some(0) && k == 2 { const_int(args[3]).map(|n| n as usize) } else { None };
+                // How much the kernel writes through this argument.
+                let arg = |n: usize| args.get(n).and_then(|v| const_int(*v)).map(|n| n as usize);
+                let known = match (number, k) {
+                    (Some(0 | 17), 2) => arg(3),
+                    (Some(4 | 5 | 6), 2) | (Some(262), 3) | (Some(61), 4) => Some(144),
+                    (Some(118 | 120), 1..=3) | (Some(61), 2) => Some(4),
+                    (Some(228), 2) | (Some(96), 1) | (Some(97), 2) | (Some(302), 4) => Some(16),
+                    (Some(14), 3) | (Some(22 | 293), 1) => Some(8),
+                    (Some(13), 3) => Some(32),
+                    (Some(63), 1) => Some(390),
+                    (Some(79), 1) => arg(2),
+                    (Some(89), 2) => arg(3),
+                    (Some(267), 3) => arg(4),
+                    (Some(16), 3) => match arg(2) {
+                        Some(0x5401) => Some(36),
+                        Some(0x5413) => Some(8),
+                        Some(0x540f | 0x541b) => Some(4),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let size = if !a.is_null() {
                     Some(LLVMStoreSizeOfType(self.td, LLVMGetTypeAttributeValue(a)) as usize)
                 } else {
@@ -2726,6 +2780,7 @@ impl Ev {
     /// Leave a call for the running program: hand it memory as it is, and
     /// forget what it may have written.
     unsafe fn leave(&mut self, i: LLVMValueRef, env: &HashMap<LLVMValueRef, V>, reach: Option<Rc<Reach>>, name: &str) -> Res<LLVMValueRef> {
+        self.note = "leave";
         let n = LLVMGetNumArgOperands(i);
         let mut roots = Vec::new();
         let mut wild = reach.as_ref().map(|r| r.all).unwrap_or(true);
@@ -2795,6 +2850,7 @@ impl Ev {
     }
 
     unsafe fn intrinsic(&mut self, i: LLVMValueRef, name: &str, args: &[V], env: &HashMap<LLVMValueRef, V>) -> Res<Option<V>> {
+        self.note = "intrinsic";
         let void = LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMVoidTypeKind;
         if ["llvm.dbg.", "llvm.lifetime.", "llvm.assume", "llvm.experimental.noalias", "llvm.donothing", "llvm.prefetch"]
             .iter()
@@ -3052,6 +3108,7 @@ impl Ev {
     /// is taken to be fresh memory nothing else points to. An allocation is
     /// taken to succeed.
     unsafe fn allocator(&mut self, i: LLVMValueRef, name: &str, args: &[V], env: &HashMap<LLVMValueRef, V>) -> Res<Option<Option<V>>> {
+        self.note = "allocator";
         let heap = |ev: &Ev, v: V| match v {
             V::P(id, 0) => ev.st.objs.get(&id).map(|o| o.kind == Kind::Heap && !o.dead).unwrap_or(false),
             _ => false,
@@ -3514,6 +3571,7 @@ impl Ev {
         slots: &mut Vec<ObjId>,
         act: u64,
     ) -> Res<Joined> {
+        self.note = "residual_loop";
         let blocks: Vec<LLVMBasicBlockRef> = ir::blocks(f).into_iter().filter(|b| region.contains(b)).collect();
         let mut inside: HashSet<LLVMValueRef> = HashSet::new();
         for &b in &blocks {
@@ -4161,6 +4219,7 @@ impl Ev {
     /// Bring the arms of a branch together: what they agree on stays known,
     /// what they differ in each arm writes out, and it is unknown after.
     unsafe fn merge(&mut self, f: LLVMValueRef, base: &State, mut ends: Vec<PathEnd>, env: &mut Env, slots: &mut Vec<ObjId>) -> Option<Option<V>> {
+        self.note = "merge";
         if ends.len() == 1 {
             let e = ends.pop().unwrap();
             self.st = e.state;
@@ -4535,6 +4594,7 @@ impl Ev {
         let asynch = self.asynch;
         let mut carried = value;
         let mut outer = inner;
+        self.in_deopt += 1;
         for (f, insts, n, env) in frames.iter().rev() {
             let mut env: Env = (**env).clone();
             if let Some(v) = carried {
@@ -4562,12 +4622,14 @@ impl Ev {
         }
         self.st = state;
         self.asynch = asynch;
+        self.in_deopt -= 1;
     }
 
     /// Finish a call from the middle: the rest of the function, from the
     /// instruction `insts[n]` on, becomes a function of its own, taking the
     /// values and stack slots the rest uses, and the trace calls it.
     unsafe fn finish(&mut self, f: LLVMValueRef, insts: &[LLVMValueRef], n: usize, env: &Env) -> Option<V> {
+        self.note = "finish";
         let key = insts[n];
         if self.may_async(f) {
             self.set_asynch();
