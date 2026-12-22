@@ -194,9 +194,7 @@ this script that took the output from 95 MB of bitcode to 30 MB, and
 `llc`'s peak from 12 GB to 2.3 GB. Then 468 000 stack slots were still
 left in the entry function after optimization; `mix-slots` moves them
 to static storage (3 MB, more than is wise on a stack). The Nix step
-(`nix-build -A smoke-source.openssh.passthru.scripts`) passed with the
-second change alone, at the 12 GB peak; it has not been rerun since the
-first.
+(`nix-build -A smoke-source.openssh.passthru.scripts`) passes with both.
 
 Without the flag: bash reads the command's output in a loop,
 and a loop the specializer cannot unroll is copied into the output as it
