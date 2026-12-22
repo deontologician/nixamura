@@ -50,9 +50,10 @@ kernel gives the lowest free one), and `fork` is followed down both sides.
 The comparison is always the same: build the output, link it, run it and
 the original with the same arguments, and compare what they print.
 
-- Sixteen small C programs against musl (`tests/`): option parsing, `setjmp`,
+- Fourteen small C programs against musl (`tests/`): option parsing, `setjmp`,
   signals, locale, reading a file, `fork` and `wait`. All behave the same,
-  including when a fact is made false on purpose.
+  including when a fact is made false on purpose. `t5.c` and `t6.c` have
+  never been run.
 - bash 5.3 (about 1.1 million instructions with musl), specialized to each
   of these scripts. The output reaches every `execve` with path, arguments
   and environment as constants, and runs without taking a fallback:
