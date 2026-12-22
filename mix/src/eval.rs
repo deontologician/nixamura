@@ -429,7 +429,16 @@ struct Ev {
     all_private: Option<Rc<Vec<LLVMValueRef>>>,
     /// The instructions being evaluated, outermost first: the function,
     /// its block's instructions, the position, and the values in scope.
-    dframes: Vec<(LLVMValueRef, Rc<Vec<LLVMValueRef>>, usize, *const Env)>,
+    dframes: Vec<(LLVMValueRef, Rc<Vec<LLVMValueRef>>, usize, *const Env, u64)>,
+    /// Counts the instructions begun, to tell one being evaluated from
+    /// the same one evaluated again.
+    dserial: u64,
+    /// Where the rest of an outer call in progress, as written, has been
+    /// put already: every failed check inside that call goes there, with
+    /// what the call inside gave back in the slot. By the frame's serial;
+    /// the block, its place among the blocks, the slot.
+    shared: HashMap<(u64, bool), (LLVMBasicBlockRef, usize, LLVMValueRef)>,
+    share: bool,
     wasted: u64,
     hforks: u64,
     frame_id: u64,
@@ -762,6 +771,9 @@ pub unsafe fn specialize(
         mods_any: Rc::new(Vec::new()),
         all_private: None,
         dframes: Vec::new(),
+        dserial: 0,
+        shared: HashMap::new(),
+        share: std::env::var("MIX_NO_SHARE").is_err(),
         wasted: 0,
         hforks: 0,
         frame_id: 0,
@@ -1634,7 +1646,7 @@ impl Ev {
             if self.log_havoc > 0 && o.kind == Kind::Arg {
                 let at = LLVMGetLastInstruction(self.cur);
                 let frame = self.va_stack.last().map(|f| ir::name(f.0)).unwrap_or_default();
-                if let Some((_, insts, n, _)) = self.dframes.last() {
+                if let Some((_, insts, n, _, _)) = self.dframes.last() {
                     eprintln!("mix: argument object {} leaves the model at: {}", id, ir::text(insts[*n]).trim().chars().take(200).collect::<String>());
                 }
                 eprintln!("mix: argument object {} leaves the model{} ({}, last left {}) in {} after: {}", id, if self.in_deopt > 0 { " on a path as written" } else { "" }, self.note, self.last_left, frame, if at.is_null() { String::new() } else { ir::text(at).trim().chars().take(150).collect() });
@@ -2556,7 +2568,8 @@ impl Ev {
                 let r = if self.steps > self.budget {
                     abort("the evaluation budget is spent")
                 } else {
-                    self.dframes.push((f, insts.clone(), n, env as *const Env));
+                    self.dserial += 1;
+                    self.dframes.push((f, insts.clone(), n, env as *const Env, self.dserial));
                     let mut flow = self.step(i, env, depth, slots);
                     self.dframes.pop();
                     if let Ok(Flow::Jump(_)) = flow {
@@ -5422,6 +5435,7 @@ impl Ev {
     /// Take back everything emitted since the mark.
     unsafe fn trace_rollback(&mut self, m: (usize, LLVMBasicBlockRef, LLVMValueRef)) {
         let doomed = self.blocks.split_off(m.0);
+        self.shared.retain(|_, e| e.1 < m.0);
         let mut insts = Vec::new();
         for &b in &doomed {
             insts.extend(ir::instructions(b));
@@ -6990,7 +7004,42 @@ impl Ev {
             }
         }
         self.in_deopt += 1;
-        for (k, (f, insts, n, env)) in frames.iter().enumerate().rev() {
+        let mut joined = false;
+        for (k, (f, insts, n, env, serial)) in frames.iter().enumerate().rev() {
+            // The rest of an outer frame is the same from every check
+            // that fails inside the call it is waiting for: written once.
+            let void = LLVMGetTypeKind(LLVMTypeOf(insts[*n])) == LLVMTypeKind::LLVMVoidTypeKind;
+            if self.share && k + 1 < frames.len() && !(void && carried.is_some()) {
+                let ty = LLVMTypeOf(insts[*n]);
+                let key = (*serial, carried.is_some());
+                let given = match carried {
+                    Some(v) => Some(self.mat(v, ty)),
+                    None => None,
+                };
+                if let Some(&(block, _, slot)) = self.shared.get(&key) {
+                    if let Some(g) = given {
+                        LLVMBuildStore(self.b, g, slot);
+                    }
+                    LLVMBuildBr(self.b, block);
+                    joined = true;
+                    break;
+                }
+                let slot = match given {
+                    Some(g) => {
+                        let slot = LLVMBuildAlloca(self.ab, ty, c"mix.back".as_ptr());
+                        LLVMBuildStore(self.b, g, slot);
+                        slot
+                    }
+                    None => std::ptr::null_mut(),
+                };
+                let block = self.new_block();
+                self.shared.insert(key, (block, self.blocks.len() - 1, slot));
+                LLVMBuildBr(self.b, block);
+                self.set_block(block);
+                if given.is_some() {
+                    carried = Some(V::R(LLVMBuildLoad2(self.b, ty, slot, c"".as_ptr())));
+                }
+            }
             let mut env: Env = (**env).clone();
             if let Some(v) = carried {
                 env.insert(insts[*n], v);
@@ -6999,7 +7048,8 @@ impl Ev {
             carried = self.finish(*f, insts, *n + 1, &env);
             outer = *f;
         }
-        if outer.is_null() {
+        if joined {
+        } else if outer.is_null() {
             LLVMBuildUnreachable(self.b);
         } else {
             let ty = LLVMGetReturnType(LLVMGlobalGetValueType(outer));

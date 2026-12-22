@@ -186,15 +186,17 @@ empty `/etc`, the specialized program made both host keys, as bash did
 there. How much of that run stayed on the compiled path was not looked
 at. The Nix step builds it too; it has not been booted in an image.
 
-Its size is a problem. The specialized entry function is 900 000
-instructions; every check carries a call that hands over the state
-needed to go on as written, and 468 000 stack slots were left after
-optimization. `mix-slots` moves the entry function's slots to static
-storage (3 MB here, more than is wise on a stack), after which `llc`
-gets through, at a peak of 12 GB. That is the edge of the machine this
-was developed on (15 GB): the same step inside the Nix build was killed
-for memory before the slots were moved, and got through once after
-(`nix-build -A smoke-source.openssh.passthru.scripts`).
+Its size needed two changes. Every check carries the calls that go on
+as written, one per function in progress; the specializer used to write
+that whole chain at each check, and now writes the rest of each outer
+function once and sends every check inside the same call there. For
+this script that took the output from 95 MB of bitcode to 30 MB, and
+`llc`'s peak from 12 GB to 2.3 GB. Then 468 000 stack slots were still
+left in the entry function after optimization; `mix-slots` moves them
+to static storage (3 MB, more than is wise on a stack). The Nix step
+(`nix-build -A smoke-source.openssh.passthru.scripts`) passed with the
+second change alone, at the 12 GB peak; it has not been rerun since the
+first.
 
 Without the flag: bash reads the command's output in a loop,
 and a loop the specializer cannot unroll is copied into the output as it
