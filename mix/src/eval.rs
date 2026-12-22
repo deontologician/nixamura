@@ -193,6 +193,8 @@ struct Ev {
     facts: Vec<(u64, Option<u64>, i64)>,
     files: Option<HashSet<Vec<u8>>>,
     cwd: Option<Vec<u8>>,
+    /// The directories the files given are in.
+    dirs: HashSet<Vec<u8>>,
     execs: Vec<Exec>,
     cold_arms: bool,
     tracked: Option<ObjId>,
@@ -228,6 +230,7 @@ struct Ev {
     /// pointer where the program set it to a known one.
     exact_of: HashMap<LLVMValueRef, (ObjId, i64)>,
     tp_exact: Option<(ObjId, i64)>,
+    tp_said: &'static str,
     /// The initial stack's pointers, their length, and what follows them.
     tail: Option<(ObjId, i64, ObjId)>,
     /// Run-time values known to point into an object.
@@ -423,6 +426,18 @@ pub unsafe fn specialize(
         why_seen: HashSet::new(),
         facts: facts.to_vec(),
         files: files.cloned(),
+        dirs: {
+            let mut dirs: HashSet<Vec<u8>> = HashSet::new();
+            dirs.insert(b"/".to_vec());
+            for f in files.into_iter().flatten() {
+                for k in 1..f.len() {
+                    if f[k] == b'/' {
+                        dirs.insert(f[..k].to_vec());
+                    }
+                }
+            }
+            dirs
+        },
         cwd: std::env::var("MIX_CWD").ok().map(|s| s.into_bytes()),
         execs: Vec::new(),
         cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
@@ -452,6 +467,7 @@ pub unsafe fn specialize(
         asynch: false,
         exact_of: HashMap::new(),
         tp_exact: None,
+        tp_said: "",
         tail: None,
         q_of: HashMap::new(),
         log_havoc: std::env::var("MIX_HAVOC").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
@@ -477,7 +493,11 @@ pub unsafe fn specialize(
     };
     ev.find_indirect();
     if let Ok(name) = std::env::var("MIX_TRACK") {
-        let c = std::ffi::CString::new(name).unwrap();
+        // A global by name, or any object by its number: #N.
+        if let Some(n) = name.strip_prefix('#').and_then(|n| n.parse().ok()) {
+            ev.tracked = Some(n);
+        }
+        let c = std::ffi::CString::new(if name == "tp" { "".to_string() } else { name }).unwrap();
         let g = LLVMGetNamedGlobal(m, c.as_ptr());
         if !g.is_null() {
             ev.tracked = Some(ev.global_id(g));
@@ -2345,6 +2365,14 @@ impl Ev {
                 (V::P(a, x), V::P(b, y)) if op == LLVMSub && a == b => {
                     return Ok(V::C(LLVMConstInt(ty, (x - y) as u64, 1)));
                 }
+                // One operand settles it, whatever the other is.
+                (V::C(k), _) | (_, V::C(k))
+                    if LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMIntegerTypeKind
+                        && ((matches!(op, LLVMAnd | LLVMMul) && LLVMIsNull(k) != 0 && LLVMIsAConstantInt(k) == k)
+                            || (op == LLVMOr && k == LLVMConstAllOnes(ty))) =>
+                {
+                    return Ok(V::C(k));
+                }
                 (V::P(id, _) | V::Q(id, _), k @ V::C(_)) if op == LLVMAnd && matches!(const_int(k), Some(m) if m < 4096) => {
                     // The low bits of an address: how it is aligned.
                     self.ensure(id)?;
@@ -2587,10 +2615,43 @@ impl Ev {
             if text == b"mov %fs:0,$0" && nargs == 0 {
                 // The thread pointer (x86-64): one thread is assumed.
                 if let Some((id, off)) = self.tp_exact {
+                    if std::env::var("MIX_TRACK").as_deref() == Ok("tp") {
+                        self.tracked = Some(id);
+                        let what = match self.st.objs.get(&id).and_then(|o| o.bytes.get(off as usize + 168)) {
+                            Some(B::K(_)) => "a number",
+                            Some(B::P(..)) => "an address",
+                            Some(B::R(..)) => "a run-time value",
+                            Some(B::U) => "unknown",
+                            Some(_) => "undefined",
+                            None => "outside",
+                        };
+                        if self.tp_said != what {
+                            self.tp_said = what;
+                            let stack: Vec<String> = self.va_stack.iter().map(|f| ir::name(f.0)).collect();
+                            eprintln!("mix: track: the thread's locale is {what} (object {id} at {off}{}); in {}", if self.in_deopt > 0 { ", on a path as written" } else { "" }, stack.join(" > "));
+                        }
+                    }
                     return Ok(Some(V::P(id, off)));
                 }
                 self.tp_asm = i;
                 self.ensure(self.tp_id)?;
+                if std::env::var("MIX_TRACK").as_deref() == Ok("tp") {
+                    let id = self.tp_id;
+                    self.tracked = Some(id);
+                    let what = match self.st.objs.get(&id).and_then(|o| o.bytes.get(TP_BASE as usize + 168)) {
+                        Some(B::K(_)) => "a number",
+                        Some(B::P(..)) => "an address",
+                        Some(B::R(..)) => "a run-time value",
+                        Some(B::U) => "unknown",
+                        Some(_) => "undefined",
+                        None => "outside",
+                    };
+                    if self.tp_said != what {
+                        self.tp_said = what;
+                        let stack: Vec<String> = self.va_stack.iter().map(|f| ir::name(f.0)).collect();
+                        eprintln!("mix: track: the thread's locale is {what}{}; in {}", if self.in_deopt > 0 { ", on a path as written" } else { "" }, stack.join(" > "));
+                    }
+                }
                 return Ok(Some(V::P(self.tp_id, TP_BASE)));
             }
             let args: Vec<V> = (0..nargs).map(|k| self.opnd(env, LLVMGetOperand(i, k))).collect();
@@ -2871,7 +2932,9 @@ impl Ev {
             1, 2, 3, 8, 9, 10, 11, 12, 20, 28, 32, 33, 39, 57, 58, 59, 60, 62, 74, 77, 80, 82, 83, 84, 86, 87, 88, 90, 92, 95, 102, 104, 107,
             108, 110, 111, 186, 200, 202, 218, 231, 234, 257, 258, 263, 273, 292,
         ];
-        const DEEP: &[u64] = &[13, 16, 19, 47, 56, 295, 299, 327];
+        // (rt_sigaction writes the old action it is handed and no more;
+        // that a handler may now run is `asynch`.)
+        const DEEP: &[u64] = &[16, 19, 47, 56, 295, 299, 327];
         // prctl requests that set something read what they are given.
         let sets = number == Some(157) && matches!(args.get(1).and_then(|v| const_int(*v)), Some(1 | 4 | 8 | 15 | 35 | 36 | 38));
         let quiet = sets || matches!(number, Some(n) if QUIET.contains(&n));
@@ -2915,6 +2978,16 @@ impl Ev {
                 self.materialize(id);
             }
         }
+        // Which argument names a file, and the name as it is now.
+        let names: Option<usize> = match number {
+            Some(2 | 4 | 6 | 21 | 59 | 89) => Some(1),
+            Some(257 | 262 | 269 | 439) => Some(2),
+            _ => None,
+        };
+        let named = match names.and_then(|k| args.get(k).copied()) {
+            Some(v) => self.known_bytes(v, None, true),
+            None => None,
+        };
         self.flush_all();
         let c = self.emit(i, env, false)?;
         let what = match number {
@@ -2927,6 +3000,10 @@ impl Ev {
         } else if !quiet {
             let kind = ir::attr_kind("elementtype");
             for &(k, id) in &pointers {
+                // The name of a file is only read.
+                if Some(k as usize) == names {
+                    continue;
+                }
                 // What it is given directly is all it writes.
                 let at = match args[k as usize] {
                     V::P(_, off) => Some(off),
@@ -2988,17 +3065,45 @@ impl Ev {
                 }
             }
             // Calls that name a file, where the files that exist are given.
-            let at = match n {
-                2 | 4 | 6 | 21 | 59 | 89 => Some(1),
-                257 | 262 | 269 | 439 => Some(2),
+            let at = names;
+            let path = named;
+            // A relative name is taken from the working directory, where
+            // that is given and the call takes it from there.
+            let from_cwd = matches!(n, 2 | 4 | 6 | 21 | 59 | 89) || args.get(1).and_then(|v| const_int(*v)).map(|d| d as i32) == Some(-100);
+            let path = path.and_then(|p| match (p.first(), &self.cwd) {
+                (Some(b'/'), _) => Some(p),
+                (Some(_), Some(cwd)) if from_cwd => {
+                    let mut full = cwd.clone();
+                    full.push(b'/');
+                    full.extend_from_slice(&p);
+                    Some(full)
+                }
                 _ => None,
-            };
-            let path = match at.and_then(|k| args.get(k).copied()) {
-                Some(v) => self.known_bytes(v, None, true).filter(|p| p.first() == Some(&b'/')),
-                None => None,
-            };
+            });
+            // Without "." and empty components (".." is left to the call).
+            let path = path.and_then(|p| {
+                let parts: Vec<&[u8]> = p.split(|c| *c == b'/').filter(|c| !c.is_empty() && *c != b".").collect();
+                if parts.iter().any(|c| *c == b"..") {
+                    return None;
+                }
+                let mut out = Vec::new();
+                for c in parts {
+                    out.push(b'/');
+                    out.extend_from_slice(c);
+                }
+                if out.is_empty() {
+                    out.push(b'/');
+                }
+                Some(out)
+            });
+            if at.is_some() && path.is_none() && std::env::var("MIX_STR").is_ok() {
+                let v = args[at.unwrap()];
+                let d = self.describe(v, 1);
+                let stack: Vec<String> = self.va_stack.iter().map(|f| ir::name(f.0)).collect();
+                eprintln!("mix: str: system call {n} names a file not known: {d} in {}", stack.join(" > "));
+            }
             if let Some(path) = path {
-                let exists = self.files.as_ref().map(|f| f.contains(&path));
+                let exists = self.files.as_ref().map(|f| f.contains(&path) || self.dirs.contains(&path));
                 // A file given as a directory on the way is ENOTDIR.
                 let through = self.files.as_ref().map_or(false, |f| {
                     (1..path.len()).any(|k| path[k] == b'/' && f.contains(&path[..k]))
@@ -3026,7 +3131,7 @@ impl Ev {
                         let v = self.assume(c, (if through { -20i64 } else { -2 }) as u64);
                         return Ok(Some(v));
                     }
-                    Some(true) if n == 59 => {
+                    Some(true) if n == 59 && !self.dirs.contains(&path) => {
                         // The program is replaced; should the call come
                         // back, it goes on as it was written.
                         self.settle();
@@ -3034,7 +3139,7 @@ impl Ev {
                         *self.endings.entry("another program is started".to_string()).or_default() += 1;
                         return Err(Stop::Halt);
                     }
-                    Some(true) if n == 21 || n == 269 || n == 439 => {
+                    Some(true) if matches!(n, 4 | 6 | 262 | 21 | 269 | 439) => {
                         let v = self.assume(c, 0);
                         return Ok(Some(v));
                     }
@@ -3143,7 +3248,14 @@ impl Ev {
             };
             self.wipe_mods(&mods);
         }
-        if wild {
+        if self.tame {
+            // It writes what it is handed, and follows no pointer in it.
+            for k in 0..n {
+                if let V::P(id, _) | V::Q(id, _) = self.opnd(env, LLVMGetOperand(i, k)) {
+                    self.wipe(id, None);
+                }
+            }
+        } else if wild {
             self.havoc();
         } else {
             for &id in &roots {
@@ -3495,6 +3607,26 @@ impl Ev {
                 let bytes: Vec<B> = a.iter().map(|c| B::K(*c)).collect();
                 self.write(d, doff as usize, &bytes, true);
                 Some(args[0])
+            }
+            ("strncpy" | "stpncpy", 3) => {
+                let (Some(n), V::P(d, doff)) = (const_int(args[2]), args[0]) else { return Ok(None) };
+                let n = n as usize;
+                if n > (1 << 20) {
+                    return Ok(None);
+                }
+                // The string may end before n, or n may end it.
+                let Some(mut a) = self.known_bytes(args[1], None, true).or_else(|| self.known_bytes(args[1], Some(n), false)) else { return Ok(None) };
+                a.truncate(n);
+                let len = a.len();
+                a.resize(n, 0);
+                self.ensure(d)?;
+                self.check(d, doff, n)?;
+                if self.st.objs[&d].read_only {
+                    return abort("write to a constant");
+                }
+                let bytes: Vec<B> = a.iter().map(|c| B::K(*c)).collect();
+                self.write(d, doff as usize, &bytes, true);
+                Some(if name == "strncpy" { args[0] } else { V::P(d, doff + len as i64) })
             }
             ("strcat", 2) => {
                 let (Some(have), Some(mut a), V::P(d, doff)) = (self.known_bytes(args[0], None, true), self.known_bytes(args[1], None, true), args[0]) else { return Ok(None) };
