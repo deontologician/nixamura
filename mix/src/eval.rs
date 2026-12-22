@@ -195,6 +195,7 @@ struct Ev {
     tracked: Option<ObjId>,
     tame: bool,
     carried: Vec<(ObjId, ObjId)>,
+    xor_of: HashMap<LLVMValueRef, (ObjId, i64, ObjId, i64)>,
     note: &'static str,
     last_left: String,
     in_deopt: u32,
@@ -401,6 +402,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         tracked: None,
         tame: false,
         carried: Vec::new(),
+        xor_of: HashMap::new(),
         note: "",
         last_left: String::new(),
         in_deopt: 0,
@@ -2291,6 +2293,34 @@ impl Ev {
                 (V::P(a, x), V::P(b, y)) if op == LLVMSub && a == b => {
                     return Ok(V::C(LLVMConstInt(ty, (x - y) as u64, 1)));
                 }
+                (V::P(id, _) | V::Q(id, _), k @ V::C(_)) if op == LLVMAnd && matches!(const_int(k), Some(m) if m < 4096) => {
+                    // The low bits of an address: how it is aligned.
+                    self.ensure(id)?;
+                    if let (V::P(_, off), Some(mask)) = (vs[0], const_int(k)) {
+                        let align = self.st.objs[&id].align as u64;
+                        if mask < align {
+                            return Ok(V::C(LLVMConstInt(ty, off as u64 & mask, 0)));
+                        }
+                    }
+                    return Ok(V::R(self.emit(i, env, false)?));
+                }
+                (V::P(a, x), V::P(b, y)) if op == LLVMXor && a != b => {
+                    // Two addresses compared bit by bit, as for how they
+                    // are aligned: a number, not an address.
+                    self.ensure(a)?;
+                    self.ensure(b)?;
+                    let r = self.emit(i, env, false)?;
+                    self.xor_of.insert(r, (a, x, b, y));
+                    return Ok(V::R(r));
+                }
+                (V::R(r), k @ V::C(_)) if op == LLVMAnd && self.xor_of.contains_key(&r) => {
+                    let (a, x, b, y) = self.xor_of[&r];
+                    if let (Some(mask), Some(oa), Some(ob)) = (const_int(k), self.st.objs.get(&a), self.st.objs.get(&b)) {
+                        if mask < (oa.align as u64).min(ob.align as u64) {
+                            return Ok(V::C(LLVMConstInt(ty, (x ^ y) as u64 & mask, 0)));
+                        }
+                    }
+                }
                 (V::P(id, off), k @ V::C(_)) if op == LLVMAnd => {
                     self.ensure(id)?;
                     let align = self.st.objs[&id].align as u64;
@@ -2522,7 +2552,10 @@ impl Ev {
         if let Some(v) = self.allocator(i, &name, &args, env)? {
             return Ok(v);
         }
-        if let Some(v) = self.string_function(i, &name, &args, env)? {
+        if let Some(v) = self.string_known(i, name.trim_start_matches("__"), &args)? {
+            return Ok(Some(v));
+        }
+        if let Some(v) = self.string_function(i, name.trim_start_matches("__"), &args, env)? {
             return Ok(Some(v));
         }
         if ["__clock_gettime", "clock_gettime"].contains(&name.as_str()) && args.len() == 2 {
@@ -3153,6 +3186,138 @@ impl Ev {
     /// String functions the C library reads a word at a time, past the end
     /// of the string: their answers are worked out on the bytes instead.
     /// Where the bytes are not known the call stays; these only read.
+    /// The known bytes at an address: up to a zero byte (not included), or
+    /// exactly `fixed` of them. None where one is not known.
+    unsafe fn known_bytes(&mut self, v: V, fixed: Option<usize>, stop_at_zero: bool) -> Option<Vec<u8>> {
+        let V::P(id, off) = v else { return None };
+        self.ensure(id).ok()?;
+        let o = &self.st.objs[&id];
+        if o.kind == Kind::Func || o.dead || off < 0 || off as usize > o.bytes.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for b in &o.bytes[off as usize..] {
+            if Some(out.len()) == fixed {
+                return Some(out);
+            }
+            match b {
+                B::K(0) if stop_at_zero => return Some(out),
+                B::K(c) => out.push(*c),
+                _ => return None,
+            }
+        }
+        if Some(out.len()) == fixed {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// The C library's string functions on strings that are known: what
+    /// they return does not depend on where the strings are, though the
+    /// way they are written does (they read a word at a time once the
+    /// address is aligned).
+    unsafe fn string_known(&mut self, i: LLVMValueRef, name: &str, args: &[V]) -> Res<Option<V>> {
+        let ity = LLVMTypeOf(i);
+        let int = |x: i64| V::C(LLVMConstInt(ity, x as u64, 1));
+        let lower = |c: u8| if c.is_ascii_uppercase() { c + 32 } else { c };
+        let diff = |a: &[u8], b: &[u8], n: usize, fold: bool| -> i64 {
+            // Both end in a zero byte unless n ends them first.
+            for k in 0..n {
+                let (x, y) = (a.get(k).copied().unwrap_or(0), b.get(k).copied().unwrap_or(0));
+                let (x, y) = if fold { (lower(x), lower(y)) } else { (x, y) };
+                if x != y || x == 0 {
+                    return x as i64 - y as i64;
+                }
+            }
+            0
+        };
+        Ok(match (name, args.len()) {
+            ("strcmp" | "strcasecmp", 2) => {
+                let (Some(a), Some(b)) = (self.known_bytes(args[0], None, true), self.known_bytes(args[1], None, true)) else { return Ok(None) };
+                Some(int(diff(&a, &b, usize::MAX.min(a.len().max(b.len()) + 1), name == "strcasecmp")))
+            }
+            ("strncmp" | "strncasecmp", 3) => {
+                let Some(n) = const_int(args[2]) else { return Ok(None) };
+                let n = n as usize;
+                if n == 0 {
+                    return Ok(Some(int(0)));
+                }
+                // A string may be shorter than n, or n may end it.
+                let get = |ev: &mut Ev, v: V| ev.known_bytes(v, None, true).or_else(|| ev.known_bytes(v, Some(n), false));
+                let (Some(a), Some(b)) = (get(self, args[0]), get(self, args[1])) else { return Ok(None) };
+                Some(int(diff(&a, &b, n, name == "strncasecmp")))
+            }
+            ("memcmp", 3) => {
+                let Some(n) = const_int(args[2]) else { return Ok(None) };
+                let n = n as usize;
+                let (Some(a), Some(b)) = (self.known_bytes(args[0], Some(n), false), self.known_bytes(args[1], Some(n), false)) else { return Ok(None) };
+                let d = a.iter().zip(b.iter()).find(|(x, y)| x != y).map(|(x, y)| *x as i64 - *y as i64).unwrap_or(0);
+                Some(int(d))
+            }
+            ("strchr" | "strrchr", 2) => {
+                let (Some(a), Some(c), V::P(id, off)) = (self.known_bytes(args[0], None, true), const_int(args[1]), args[0]) else { return Ok(None) };
+                let c = c as u8;
+                let at = if c == 0 {
+                    Some(a.len())
+                } else if name == "strchr" {
+                    a.iter().position(|x| *x == c)
+                } else {
+                    a.iter().rposition(|x| *x == c)
+                };
+                Some(match at {
+                    Some(k) => V::P(id, off + k as i64),
+                    None => V::C(LLVMConstNull(self.ptrt)),
+                })
+            }
+            ("strspn" | "strcspn", 2) => {
+                let (Some(a), Some(set)) = (self.known_bytes(args[0], None, true), self.known_bytes(args[1], None, true)) else { return Ok(None) };
+                let n = a.iter().take_while(|x| set.contains(x) == (name == "strspn")).count();
+                Some(int(n as i64))
+            }
+            ("strpbrk", 2) => {
+                let (Some(a), Some(set), V::P(id, off)) = (self.known_bytes(args[0], None, true), self.known_bytes(args[1], None, true), args[0]) else { return Ok(None) };
+                Some(match a.iter().position(|x| set.contains(x)) {
+                    Some(k) => V::P(id, off + k as i64),
+                    None => V::C(LLVMConstNull(self.ptrt)),
+                })
+            }
+            ("strstr", 2) => {
+                let (Some(a), Some(b), V::P(id, off)) = (self.known_bytes(args[0], None, true), self.known_bytes(args[1], None, true), args[0]) else { return Ok(None) };
+                let at = if b.is_empty() { Some(0) } else { a.windows(b.len()).position(|w| w == &b[..]) };
+                Some(match at {
+                    Some(k) => V::P(id, off + k as i64),
+                    None => V::C(LLVMConstNull(self.ptrt)),
+                })
+            }
+            ("strcpy", 2) => {
+                let (Some(mut a), V::P(d, doff)) = (self.known_bytes(args[1], None, true), args[0]) else { return Ok(None) };
+                a.push(0);
+                self.ensure(d)?;
+                self.check(d, doff, a.len())?;
+                if self.st.objs[&d].read_only {
+                    return abort("write to a constant");
+                }
+                let bytes: Vec<B> = a.iter().map(|c| B::K(*c)).collect();
+                self.write(d, doff as usize, &bytes, true);
+                Some(args[0])
+            }
+            ("strcat", 2) => {
+                let (Some(have), Some(mut a), V::P(d, doff)) = (self.known_bytes(args[0], None, true), self.known_bytes(args[1], None, true), args[0]) else { return Ok(None) };
+                a.push(0);
+                let at = doff + have.len() as i64;
+                self.check(d, at, a.len())?;
+                if self.st.objs[&d].read_only {
+                    return abort("write to a constant");
+                }
+                let bytes: Vec<B> = a.iter().map(|c| B::K(*c)).collect();
+                self.write(d, at as usize, &bytes, true);
+                Some(args[0])
+            }
+            _ => None,
+        })
+    }
+
     unsafe fn string_function(&mut self, i: LLVMValueRef, name: &str, args: &[V], env: &HashMap<LLVMValueRef, V>) -> Res<Option<V>> {
         let reads = matches!((name, args.len()), ("strlen", 1) | ("strchrnul", 2) | ("memchr", 3));
         if !reads && (name, args.len()) != ("stpcpy", 2) {
