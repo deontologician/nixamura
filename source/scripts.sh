@@ -29,8 +29,9 @@ work=$(mktemp -d)
 mkdir -p "$out" "$work/interp"
 
 # Every path of the image's store, and what the init provides beside it.
-while IFS= read -r sp; do find "$sp" -print; done < "$store_paths" > "$work/files"
-printf '%s\n' / /nix /nix/store /dev/null /etc /etc/passwd /etc/group >> "$work/files"
+# (a directory's name ends in a slash)
+while IFS= read -r sp; do find "$sp" -type d -printf '%p/\n' -o -print; done < "$store_paths" > "$work/files"
+printf '%s\n' / /nix/ /nix/store/ /dev/null /etc/ /etc/passwd /etc/group >> "$work/files"
 
 # The whole program an interpreter is: its own module and the C library's
 # members it uses, as one module.

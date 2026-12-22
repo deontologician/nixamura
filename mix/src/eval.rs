@@ -135,6 +135,57 @@ unsafe fn say(b: LLVMBuilderRef, i64t: LLVMTypeRef, text: &str) {
     LLVMBuildCall2(b, fty, asm, a.as_mut_ptr(), 4, c"".as_ptr());
 }
 
+/// For tests: write a run-time value to standard error, in hexadecimal
+/// (a call to a function made for it on first use).
+unsafe fn say_value(m: LLVMModuleRef, b: LLVMBuilderRef, i64t: LLVMTypeRef, v: LLVMValueRef) {
+    let ctx = LLVMGetModuleContext(m);
+    let mut params = [i64t];
+    let hty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), params.as_mut_ptr(), 1, 0);
+    let mut h = LLVMGetNamedFunction(m, c"mix.say.value".as_ptr());
+    if h.is_null() {
+        h = LLVMAddFunction(m, c"mix.say.value".as_ptr(), hty);
+        LLVMSetLinkage(h, llvm_sys::LLVMLinkage::LLVMInternalLinkage);
+        let i8t = LLVMInt8TypeInContext(ctx);
+        let aty = LLVMArrayType2(i8t, 17);
+        let g = LLVMAddGlobal(m, aty, c"mix.hex".as_ptr());
+        LLVMSetInitializer(g, LLVMConstNull(aty));
+        LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMInternalLinkage);
+        let hb = LLVMCreateBuilderInContext(ctx);
+        LLVMPositionBuilderAtEnd(hb, LLVMAppendBasicBlockInContext(ctx, h, c"".as_ptr()));
+        let v = LLVMGetParam(h, 0);
+        let base = LLVMBuildPtrToInt(hb, g, i64t, c"".as_ptr());
+        for k in 0..17u64 {
+            let ch = if k == 16 {
+                LLVMConstInt(i8t, 10, 0)
+            } else {
+                let sh = LLVMBuildLShr(hb, v, LLVMConstInt(i64t, 60 - 4 * k, 0), c"".as_ptr());
+                let n = LLVMBuildAnd(hb, sh, LLVMConstInt(i64t, 15, 0), c"".as_ptr());
+                let small = LLVMBuildICmp(hb, llvm_sys::LLVMIntPredicate::LLVMIntULT, n, LLVMConstInt(i64t, 10, 0), c"".as_ptr());
+                let add = LLVMBuildSelect(hb, small, LLVMConstInt(i64t, 48, 0), LLVMConstInt(i64t, 87, 0), c"".as_ptr());
+                LLVMBuildTrunc(hb, LLVMBuildAdd(hb, n, add, c"".as_ptr()), i8t, c"".as_ptr())
+            };
+            let at = LLVMBuildIntToPtr(hb, LLVMBuildAdd(hb, base, LLVMConstInt(i64t, k, 0), c"".as_ptr()), LLVMPointerTypeInContext(ctx, 0), c"".as_ptr());
+            LLVMBuildStore(hb, ch, at);
+        }
+        let mut params = [i64t; 4];
+        let fty = LLVMFunctionType(i64t, params.as_mut_ptr(), 4, 0);
+        let code = "syscall";
+        let cons = "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}";
+        let asm = LLVMGetInlineAsm(fty, code.as_ptr() as *mut _, code.len(), cons.as_ptr() as *mut _, cons.len(), 1, 0, llvm_sys::LLVMInlineAsmDialect::LLVMInlineAsmDialectATT, 0);
+        let mut a = [LLVMConstInt(i64t, 1, 0), LLVMConstInt(i64t, 2, 0), base, LLVMConstInt(i64t, 17, 0)];
+        LLVMBuildCall2(hb, fty, asm, a.as_mut_ptr(), 4, c"".as_ptr());
+        LLVMBuildRetVoid(hb);
+        LLVMDisposeBuilder(hb);
+    }
+    let v = if LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMTypeKind::LLVMPointerTypeKind {
+        LLVMBuildPtrToInt(b, v, i64t, c"".as_ptr())
+    } else {
+        LLVMBuildSExt(b, v, i64t, c"".as_ptr())
+    };
+    let mut a = [v];
+    LLVMBuildCall2(b, hty, h, a.as_mut_ptr(), 1, c"".as_ptr());
+}
+
 /// Where one arm of a run-time branch ended.
 struct PathEnd {
     block: LLVMBasicBlockRef,
@@ -546,11 +597,15 @@ pub unsafe fn specialize(
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
         facts: facts.to_vec(),
-        files: files.cloned(),
+        // A name in the listing that ends in a slash is a directory.
+        files: files.map(|fs| fs.iter().map(|f| if f.len() > 1 && f.ends_with(b"/") { f[..f.len() - 1].to_vec() } else { f.clone() }).collect()),
         dirs: {
             let mut dirs: HashSet<Vec<u8>> = HashSet::new();
             dirs.insert(b"/".to_vec());
             for f in files.into_iter().flatten() {
+                if f.len() > 1 && f.ends_with(b"/") {
+                    dirs.insert(f[..f.len() - 1].to_vec());
+                }
                 for k in 1..f.len() {
                     if f[k] == b'/' {
                         dirs.insert(f[..k].to_vec());
@@ -4058,7 +4113,7 @@ impl Ev {
                 let exists = self.files.as_ref().map(|f| f.contains(&path) || self.dirs.contains(&path));
                 // A file given as a directory on the way is ENOTDIR.
                 let through = self.files.as_ref().map_or(false, |f| {
-                    (1..path.len()).any(|k| path[k] == b'/' && f.contains(&path[..k]))
+                    (1..path.len()).any(|k| path[k] == b'/' && f.contains(&path[..k]) && !self.dirs.contains(&path[..k]))
                 });
                 if n == 59 {
                     let ptrt = self.ptrt;
@@ -6677,6 +6732,13 @@ impl Ev {
                 eprintln!("mix: guard #{}: in {}; the last call on a path was on {}", self.announced, stack.join(" < "), String::from_utf8_lossy(&self.last_path));
             }
             say(self.b, self.i64t, &format!("mix: as written from here (#{} in {})\n", self.announced, stack.join(" < ")));
+            if let Some(V::R(v)) = carried {
+                let kind = LLVMGetTypeKind(LLVMTypeOf(v));
+                if kind == LLVMTypeKind::LLVMIntegerTypeKind || kind == LLVMTypeKind::LLVMPointerTypeKind {
+                    say(self.b, self.i64t, "mix: with the value ");
+                    say_value(self.m, self.b, self.i64t, v);
+                }
+            }
         }
         self.in_deopt += 1;
         for (k, (f, insts, n, env)) in frames.iter().enumerate().rev() {
