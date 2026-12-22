@@ -183,6 +183,11 @@ struct Ev {
     slot_of: HashMap<ObjId, LLVMValueRef>,
     fork_sites: HashMap<String, u64>,
     why: Vec<String>,
+    wasted: u64,
+    worth_min: u64,
+    worth: u64,
+    not_worth: HashSet<(LLVMValueRef, Vec<usize>)>,
+    fork_depth: usize,
     async_fn: HashMap<LLVMValueRef, bool>,
     /// Whether code may by now run between two instructions: a signal
     /// handler or a second thread. Until the program can have set one up,
@@ -366,6 +371,11 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         fork_sites: HashMap::new(),
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
+        wasted: 0,
+        worth_min: std::env::var("MIX_WORTH_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(48),
+        worth: std::env::var("MIX_WORTH").ok().and_then(|s| s.parse().ok()).unwrap_or(120),
+        not_worth: HashSet::new(),
+        fork_depth: std::env::var("MIX_FORK_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(24),
         async_fn: HashMap::new(),
         asynch: false,
         exact_of: HashMap::new(),
@@ -2189,7 +2199,38 @@ impl Ev {
         } else {
             Vec::new()
         };
-        self.run(f, inner, depth + 1, va)
+        // Where the call's course hangs mostly on what is not known,
+        // evaluating it only copies it: the call is left instead, here and
+        // wherever it comes up again with arguments known to the same extent.
+        let key = (i, args.iter().map(|a| match a {
+            V::C(c) => *c as usize,
+            V::P(id, off) => (*id as usize) << 20 ^ (*off as usize) ^ 1,
+            V::R(_) | V::Q(..) => 0,
+        }).collect::<Vec<usize>>());
+        if self.not_worth.contains(&key) {
+            let r = self.reach_of(f);
+            let c = self.leave(i, env, Some(r), &name)?;
+            return Ok(ret(c));
+        }
+        let mark = self.trace_mark();
+        let before = self.st.clone();
+        let (steps0, merges0, wasted0) = (self.steps, self.merges, self.wasted);
+        let r = self.run(f, inner, depth + 1, va);
+        // Work on calls that were given up inside this one does not count.
+        let merges = self.merges - merges0;
+        let steps = (self.steps - steps0) - (self.wasted - wasted0);
+        if r.is_ok() && self.worth > 0 && merges >= self.worth_min && steps / merges < self.worth {
+            self.trace_rollback(mark);
+            self.st = before;
+            self.merges = merges0;
+            self.wasted = wasted0 + (self.steps - steps0);
+            self.not_worth.insert(key);
+            *self.aborted.entry(format!("{name}: its course is not known")).or_default() += 1;
+            let r = self.reach_of(f);
+            let c = self.leave(i, env, Some(r), &name)?;
+            return Ok(ret(c));
+        }
+        r
     }
 
     /// Inline assembly. The C library's system calls and atomic operations
@@ -2648,6 +2689,14 @@ impl Ev {
             _ => false,
         };
         const LIMIT: u64 = 1 << 28;
+        // The C library's own names for the same entry points.
+        let name = match name {
+            "__libc_malloc" | "__libc_malloc_impl" | "default_malloc" => "malloc",
+            "__libc_calloc" => "calloc",
+            "__libc_realloc" => "realloc",
+            "__libc_free" => "free",
+            n => n,
+        };
         match (name, args.len()) {
             ("malloc", 1) | ("calloc", 2) => {
                 let c = self.emit(i, env, false)?;
@@ -2761,6 +2810,9 @@ impl Ev {
             l = LLVMGetPreviousInstruction(l);
         }
         for &i in &insts {
+            // What was learnt about a value goes with it.
+            self.q_of.remove(&i);
+            self.exact_of.remove(&i);
             let ty = LLVMTypeOf(i);
             if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMVoidTypeKind {
                 LLVMReplaceAllUsesWith(i, LLVMGetUndef(ty));
@@ -2883,6 +2935,10 @@ impl Ev {
     ) -> Res<Joined> {
         if self.active.contains(&(act, i)) {
             return Err(Stop::Loop(act, i));
+        }
+        if self.active.len() >= self.fork_depth {
+            // Too little is known here for evaluation to pay.
+            return abort("too many run-time branches inside one another");
         }
         let j = self.ipdom(f, bb);
         let tmark = self.trace_mark();
