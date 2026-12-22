@@ -54,6 +54,8 @@ fn main() {
                 }
             }
             "--execs" => execs_out = args.next(),
+            // The working directory the program is started in.
+            "--cwd" => std::env::set_var("MIX_CWD", args.next().unwrap_or_else(|| die("--cwd DIR"))),
             "--sys" => {
                 // NR=RESULT or NR:ARG=RESULT
                 let a = args.next().unwrap_or_else(|| die("--sys NR[:ARG]=RESULT"));

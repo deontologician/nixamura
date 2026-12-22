@@ -192,12 +192,14 @@ struct Ev {
     /// its first argument if that matters, and what it returns.
     facts: Vec<(u64, Option<u64>, i64)>,
     files: Option<HashSet<Vec<u8>>>,
+    cwd: Option<Vec<u8>>,
     execs: Vec<Exec>,
     cold_arms: bool,
     tracked: Option<ObjId>,
     tame: bool,
     carried: Vec<(ObjId, ObjId)>,
     xor_of: HashMap<LLVMValueRef, (ObjId, i64, ObjId, i64)>,
+    guard_volatile: bool,
     inv_of: HashMap<LLVMValueRef, (ObjId, i64, i64)>,
     note: &'static str,
     last_left: String,
@@ -421,12 +423,14 @@ pub unsafe fn specialize(
         why_seen: HashSet::new(),
         facts: facts.to_vec(),
         files: files.cloned(),
+        cwd: std::env::var("MIX_CWD").ok().map(|s| s.into_bytes()),
         execs: Vec::new(),
         cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
         tracked: None,
         tame: false,
         carried: Vec::new(),
         xor_of: HashMap::new(),
+        guard_volatile: std::env::var("MIX_VOLATILE").map(|v| v != "0").unwrap_or(true),
         inv_of: HashMap::new(),
         note: "",
         last_left: String::new(),
@@ -1806,7 +1810,7 @@ impl Ev {
     unsafe fn check(&mut self, id: ObjId, off: i64, size: usize) -> Res<()> {
         self.ensure(id)?;
         let o = &self.st.objs[&id];
-        if o.kind == Kind::Func || off < 0 || off as usize + size > o.bytes.len() {
+        if o.kind == Kind::Func || off < 0 || (off as usize).checked_add(size).map_or(true, |end| end > o.bytes.len()) {
             return abort("access outside an object");
         }
         Ok(())
@@ -2218,6 +2222,24 @@ impl Ev {
                 let a = self.opnd(env, LLVMGetOperand(i, 0));
                 match a {
                     V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch || self.own_local(id) => self.load(id, off, LLVMTypeOf(i))?,
+                    V::P(id, off) if self.guard_volatile && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind => {
+                        // A handler may have written here. What the program
+                        // itself last stored is expected; where memory holds
+                        // something else, the program goes on as written.
+                        let expected = match self.load(id, off, LLVMTypeOf(i))? {
+                            V::C(k) => const_int(V::C(k)),
+                            _ => None,
+                        };
+                        if self.st.objs[&id].rt.is_null() && self.st.objs[&id].kind != Kind::Global {
+                            self.materialize(id);
+                        }
+                        self.flush(id);
+                        let c = self.emit(i, env, false)?;
+                        match expected {
+                            Some(k) => self.assume(c, k),
+                            None => V::R(c),
+                        }
+                    }
                     V::Q(id, _) => {
                         // Somewhere in one object: only it has to be current,
                         // and a pointer read from it may be any it holds.
@@ -2238,7 +2260,7 @@ impl Ev {
                 let v = self.opnd(env, LLVMGetOperand(i, 0));
                 let a = self.opnd(env, LLVMGetOperand(i, 1));
                 match a {
-                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch || self.own_local(id) => {
+                    V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch || self.own_local(id) || self.guard_volatile => {
                         self.store(id, off, v, LLVMTypeOf(LLVMGetOperand(i, 0)))?;
                         if LLVMGetVolatile(i) != 0 {
                             // Memory has it at once, for code that comes
@@ -2944,6 +2966,27 @@ impl Ev {
             }
         }
         if let (Some(n), true) = (number, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind) {
+            // The working directory, where it is given: the call's result
+            // and what it wrote are checked against it.
+            if let (79, Some(cwd), Some(&V::P(buf, boff)), Some(size)) = (n, self.cwd.clone(), args.get(1), args.get(2).and_then(|v| const_int(*v))) {
+                if cwd.len() < size as usize && cwd.len() < 256 {
+                    self.settle();
+                    let i8t = LLVMInt8TypeInContext(self.ctx);
+                    let mut text = cwd.clone();
+                    text.push(0);
+                    let mut differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), text.len() as u64, 0), c"".as_ptr());
+                    for (k, &ch) in text.iter().enumerate() {
+                        let at = self.address(buf, boff + k as i64);
+                        let l = LLVMBuildLoad2(self.b, i8t, at, c"".as_ptr());
+                        let ne = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, LLVMConstInt(i8t, ch as u64, 0), c"".as_ptr());
+                        differs = LLVMBuildOr(self.b, differs, ne, c"".as_ptr());
+                    }
+                    self.unless(differs, Some(V::R(c)));
+                    let bytes: Vec<B> = text.iter().map(|ch| B::K(*ch)).collect();
+                    self.write(buf, boff as usize, &bytes, false);
+                    return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), text.len() as u64, 0))));
+                }
+            }
             // Calls that name a file, where the files that exist are given.
             let at = match n {
                 2 | 4 | 6 | 21 | 59 | 89 => Some(1),
