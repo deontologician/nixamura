@@ -176,7 +176,24 @@ compiled path once, at the wait for the substituted command: bash's
 SIGCHLD handler has usually collected that child already, which the
 specializer does not model, so the wait answers "no such child" where a
 child was expected. The result is right and the rest of the script runs
-as bash wrote it. Not yet tried in the image build.
+as bash wrote it.
+
+sshd's key-generation script (two `if` blocks, four `$(dirname ...)`)
+specializes with the flag: sixteen commands with constant arguments,
+`ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""` among
+them. Run on the build machine in a private mount namespace with an
+empty `/etc`, the specialized program made both host keys, as bash did
+there. How much of that run stayed on the compiled path was not looked
+at, and it has not been booted in an image.
+
+Its size is a problem. The specialized entry function is 900 000
+instructions; every check carries a call that hands over the state
+needed to go on as written, and 468 000 stack slots were left after
+optimization. `mix-slots` moves the entry function's slots to static
+storage (3 MB here, more than is wise on a stack), after which `llc`
+gets through, at a peak of 12 GB. That is the edge of the machine this
+was developed on, where the same step inside the Nix build was killed
+for memory before the slots were moved and has not been retried since.
 
 Without the flag: bash reads the command's output in a loop,
 and a loop the specializer cannot unroll is copied into the output as it

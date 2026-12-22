@@ -141,7 +141,10 @@ for ((i = 0; i < n; i++)); do
   fi
 
   opt -O2 "$dir/module.bc" -o "$work/opt.bc"
-  llc -O2 -filetype=obj -relocation-model=static "$work/opt.bc" -o "$work/program.o"
+  # What is left of the entry function's stack slots goes to static
+  # storage: a long script leaves more of them than a stack holds.
+  mix-slots "$work/opt.bc" -o "$work/static.bc"
+  llc -O2 -filetype=obj -relocation-model=static "$work/static.bc" -o "$work/program.o"
   ld.lld -static --unresolved-symbols=ignore-all -o "$dir/program" "$MUSL/lib/crti.o" "$work/program.o" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o"
 
   [ -n "$first" ] || echo ',' >> "$work/list"

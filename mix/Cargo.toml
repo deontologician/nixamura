@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "mix-units"
 path = "src/units.rs"
 
+[[bin]]
+name = "mix-slots"
+path = "src/slots.rs"
+
 [dependencies]
 llvm-sys = { version = "211.1", features = ["prefer-dynamic"] }
 im-rc = "15"
