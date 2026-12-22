@@ -235,6 +235,10 @@ enum Stop {
     /// The function ended on both sides of a fork: its caller goes on
     /// once for each.
     Split(Vec<Out>),
+    /// A longjmp to a setjmp whose call is still being evaluated: the
+    /// stretch of blocks named goes on after that call, which gives the
+    /// value.
+    Jump(u64, LLVMValueRef, u64),
 }
 type Res<T> = Result<T, Stop>;
 
@@ -424,6 +428,15 @@ struct Ev {
     pending_split: Option<LLVMValueRef>,
     /// Where in its block `run_blocks` starts, when not at the top.
     resume_at: Option<usize>,
+    /// The stretches of blocks being evaluated, innermost last.
+    stretches: Vec<u64>,
+    next_stretch: u64,
+    /// How many run-time branches and forks evaluation is inside.
+    nest: u64,
+    /// The setjmp calls evaluated: by the value read back from the buffer
+    /// they filled, the stretch that evaluated the call, the nesting
+    /// there, and the call.
+    jumps: HashMap<LLVMValueRef, (u64, u64, LLVMValueRef)>,
     /// Values greater than zero wherever they are used.
     positive: HashSet<LLVMValueRef>,
 }
@@ -725,6 +738,10 @@ pub unsafe fn specialize(
         calls: Vec::new(),
         pending_split: None,
         resume_at: None,
+        stretches: Vec::new(),
+        next_stretch: 0,
+        nest: 0,
+        jumps: HashMap::new(),
         positive: HashSet::new(),
         watch: std::env::var("MIX_WATCH").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
     };
@@ -822,6 +839,7 @@ pub unsafe fn specialize(
         Err(Stop::Loop(..)) => die("internal: a loop left the entry"),
         Err(Stop::GiveUp(_)) => die("internal: a call given up left the entry"),
         Err(Stop::Split(_)) => die("internal: the sides of a fork left the entry"),
+        Err(Stop::Jump(..)) => die("internal: a jump left the entry"),
     }
     LLVMDisposeBuilder(b);
     LLVMDisposeBuilder(ab);
@@ -2417,12 +2435,33 @@ impl Ev {
         &mut self,
         f: LLVMValueRef,
         env: &mut Env,
+        bb: LLVMBasicBlockRef,
+        prev: LLVMBasicBlockRef,
+        stop: Option<LLVMBasicBlockRef>,
+        depth: u32,
+        slots: &mut Vec<ObjId>,
+        act: u64,
+    ) -> Res<End> {
+        self.next_stretch += 1;
+        let stretch = self.next_stretch;
+        self.stretches.push(stretch);
+        let r = self.run_stretch(f, env, bb, prev, stop, depth, slots, act, stretch);
+        self.stretches.pop();
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_stretch(
+        &mut self,
+        f: LLVMValueRef,
+        env: &mut Env,
         mut bb: LLVMBasicBlockRef,
         mut prev: LLVMBasicBlockRef,
         stop: Option<LLVMBasicBlockRef>,
         depth: u32,
         slots: &mut Vec<ObjId>,
         act: u64,
+        stretch: u64,
     ) -> Res<End> {
         let mut phis_done = false;
         loop {
@@ -2470,7 +2509,12 @@ impl Ev {
                     }
                     let long = matches!(flow, Ok(Flow::Long));
                     match flow {
-                        Ok(Flow::Fork) | Ok(Flow::Long) => match self.fork(f, i, env, bb, depth, slots, act, long) {
+                        Ok(Flow::Fork) | Ok(Flow::Long) => match {
+                            self.nest += 1;
+                            let r = self.fork(f, i, env, bb, depth, slots, act, long);
+                            self.nest -= 1;
+                            r
+                        } {
                             Ok(Joined::At(j)) => {
                                 // The arms met again; go on from there.
                                 if Some(j) == stop {
@@ -2506,10 +2550,30 @@ impl Ev {
                                 Out { state: in_child, block: cb, ret: Some(V::C(zero)), child: true, touched: HashSet::new() },
                                 Out { state: self.st.clone(), block: pb, ret: Some(V::R(pid)), child: false, touched: HashSet::new() },
                             ];
-                            return self.continue_split(f, i, bb, n, outs, env, depth, slots, act);
+                            self.nest += 1;
+                            let r = self.continue_split(f, i, bb, n, outs, env, depth, slots, act);
+                            self.nest -= 1;
+                            return r;
                         }
                     }
-                    Err(Stop::Split(outs)) => return self.continue_split(f, i, bb, n, outs, env, depth, slots, act),
+                    Err(Stop::Split(outs)) => {
+                        self.nest += 1;
+                        let r = self.continue_split(f, i, bb, n, outs, env, depth, slots, act);
+                        self.nest -= 1;
+                        return r;
+                    }
+                    Err(Stop::Jump(to, site, value)) if to == stretch => {
+                        // Back after the setjmp call, which now gives the
+                        // value jumped with.
+                        let at = LLVMGetInstructionParent(site);
+                        let k = self.insts_of(at).iter().position(|&x| x == site).unwrap();
+                        env.insert(site, V::C(LLVMConstInt(LLVMTypeOf(site), value, 0)));
+                        self.resume_at = Some(k + 1);
+                        *self.endings.entry("a jump back to a setjmp, followed".to_string()).or_default() += 1;
+                        next = Some(at);
+                        phis_done = true;
+                        break;
+                    }
                     Ok(Flow::Fork) => unreachable!(),
                     Ok(Flow::Jump(b)) => {
                         next = Some(b);
@@ -3503,6 +3567,24 @@ impl Ev {
             self.tame = false;
             return Ok(ret(c?));
         }
+        if ["longjmp", "_longjmp", "siglongjmp"].contains(&name.as_str()) && args.len() == 2 {
+            // To a setjmp evaluated in a call still in progress, with no
+            // run-time branch entered since: evaluation goes on there.
+            if let (V::P(id, off), Some(value)) = (args[0], const_int(args[1])) {
+                let i64t = self.i64t;
+                let known = self.st.objs.get(&id).map_or(false, |o| !o.all_unknown && off >= 0 && off as usize + 8 <= o.bytes.len());
+                if known {
+                    if let Ok(V::R(mark)) = self.load(id, off, i64t) {
+                        if let Some(&(stretch, nest, site)) = self.jumps.get(&mark) {
+                            if nest == self.nest && self.stretches.contains(&stretch) && self.in_deopt == 0 {
+                                let value = if value as u32 == 0 { 1 } else { value as u32 as u64 };
+                                return Err(Stop::Jump(stretch, site, value));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if ["setjmp", "_setjmp", "sigsetjmp"].contains(&name.as_str()) && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind {
             // The first return is the one evaluated on. Where the call
             // returns again, by a jump back, the program goes on as it was
@@ -3521,6 +3603,16 @@ impl Ev {
             }
             *self.residual.entry(name.to_string()).or_default() += 1;
             let v = self.assume(c, 0);
+            // What the buffer now holds is read back and kept as its mark:
+            // a longjmp on a buffer that still holds it comes back here.
+            // (Not where the signal mask is saved with it.)
+            let plain = name != "sigsetjmp" || matches!(args.get(1).and_then(|v| const_int(*v)), Some(0));
+            if let (true, Some(&V::P(id, off)), Some(&stretch)) = (plain, args.first(), self.stretches.last()) {
+                let i64t = self.i64t;
+                if let Ok(V::R(mark)) = self.load(id, off, i64t) {
+                    self.jumps.insert(mark, (stretch, self.nest, i));
+                }
+            }
             return Ok(Some(v));
         }
         if name == "__set_thread_area" && args.len() == 1 && LLVMCountBasicBlocks(f) == 0 {
