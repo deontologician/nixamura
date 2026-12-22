@@ -120,6 +120,8 @@ enum Stop {
     /// The branch (of the activation named) was reached again from one of
     /// its own arms: a loop that cannot be unrolled.
     Loop(u64, LLVMValueRef),
+    /// The call (of the frame named) is not worth evaluating further.
+    GiveUp(u64),
 }
 type Res<T> = Result<T, Stop>;
 
@@ -184,6 +186,9 @@ struct Ev {
     fork_sites: HashMap<String, u64>,
     why: Vec<String>,
     wasted: u64,
+    hforks: u64,
+    frame_id: u64,
+    frames: Vec<(u64, u64, u64, u64)>,
     worth_min: u64,
     worth: u64,
     not_worth: HashSet<(LLVMValueRef, Vec<usize>)>,
@@ -372,6 +377,9 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
         wasted: 0,
+        hforks: 0,
+        frame_id: 0,
+        frames: Vec::new(),
         worth_min: std::env::var("MIX_WORTH_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(48),
         worth: std::env::var("MIX_WORTH").ok().and_then(|s| s.parse().ok()).unwrap_or(120),
         not_worth: HashSet::new(),
@@ -483,6 +491,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         Ok(_) | Err(Stop::Halt) => {}
         Err(Stop::Abort(why)) => die(&format!("internal: abort left the entry: {why}")),
         Err(Stop::Loop(..)) => die("internal: a loop left the entry"),
+        Err(Stop::GiveUp(_)) => die("internal: a call given up left the entry"),
     }
     LLVMDisposeBuilder(b);
     LLVMDisposeBuilder(ab);
@@ -2214,8 +2223,31 @@ impl Ev {
         }
         let mark = self.trace_mark();
         let before = self.st.clone();
-        let (steps0, merges0, wasted0) = (self.steps, self.merges, self.wasted);
+        let (steps0, merges0, wasted0, forks0) = (self.steps, self.merges, self.wasted, self.hforks);
+        self.frame_id += 1;
+        let frame = self.frame_id;
+        self.frames.push((frame, steps0, forks0, wasted0));
         let r = self.run(f, inner, depth + 1, va);
+        self.frames.pop();
+        let r = match r {
+            Err(Stop::GiveUp(id)) if id == frame => {
+                self.trace_rollback(mark);
+                self.st = before;
+                self.merges = merges0;
+                self.hforks = forks0;
+                self.wasted = wasted0 + (self.steps - steps0);
+                self.not_worth.insert(key);
+                if std::env::var("MIX_GIVEUP").is_ok() {
+                    let stack: Vec<String> = self.va_stack.iter().map(|f| ir::name(f.0)).collect();
+                    eprintln!("mix: given up in progress: {} at depth {} after {} steps; in {}", name, depth, self.steps - steps0, stack.join(" > "));
+                }
+                *self.aborted.entry(format!("{name}: its course is not known")).or_default() += 1;
+                let r = self.reach_of(f);
+                let c = self.leave(i, env, Some(r), &name)?;
+                return Ok(ret(c));
+            }
+            r => r,
+        };
         // Work on calls that were given up inside this one does not count.
         let merges = self.merges - merges0;
         let steps = (self.steps - steps0) - (self.wasted - wasted0);
@@ -2223,8 +2255,12 @@ impl Ev {
             self.trace_rollback(mark);
             self.st = before;
             self.merges = merges0;
+            self.hforks = forks0;
             self.wasted = wasted0 + (self.steps - steps0);
             self.not_worth.insert(key);
+            if std::env::var("MIX_GIVEUP").is_ok() {
+                eprintln!("mix: given up afterwards: {} at depth {} after {} steps, {} merges", name, depth, steps, merges);
+            }
             *self.aborted.entry(format!("{name}: its course is not known")).or_default() += 1;
             let r = self.reach_of(f);
             let c = self.leave(i, env, Some(r), &name)?;
@@ -2935,6 +2971,18 @@ impl Ev {
     ) -> Res<Joined> {
         if self.active.contains(&(act, i)) {
             return Err(Stop::Loop(act, i));
+        }
+        self.hforks += 1;
+        if self.worth > 0 {
+            // A call in progress whose branches nearly all hang on what is
+            // not known is given up, innermost first.
+            for &(id, steps0, forks0, wasted0) in self.frames.iter().skip(2).rev() {
+                let forks = self.hforks - forks0;
+                let steps = (self.steps - steps0).saturating_sub(self.wasted - wasted0);
+                if forks >= 4 * self.worth_min && steps / forks < self.worth / 3 {
+                    return Err(Stop::GiveUp(id));
+                }
+            }
         }
         if self.active.len() >= self.fork_depth {
             // Too little is known here for evaluation to pay.
