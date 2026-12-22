@@ -87,9 +87,13 @@ struct State {
     dirty: im_rc::OrdSet<ObjId>,
     escaped: im_rc::OrdSet<ObjId>,
     all_escaped: bool,
-    /// Open descriptors of files whose content is given: the call that
-    /// opened it, the file and the position.
-    fds: im_rc::HashMap<LLVMValueRef, (usize, u64)>,
+    /// Open descriptors of files whose content is given: the number, the
+    /// file and the position.
+    fds: im_rc::HashMap<u64, (usize, u64)>,
+    /// The numbers of the open descriptors, where the evaluator can tell.
+    /// It is only used to predict the number a call will give, and each
+    /// prediction is checked where it is made.
+    fdt: Option<im_rc::OrdSet<u64>>,
     /// The process ids (run-time values) of children forked and not yet
     /// waited for.
     children: im_rc::Vector<LLVMValueRef>,
@@ -253,12 +257,13 @@ struct Ev {
     /// Files whose content is given: path and bytes.
     sealed: Vec<(Vec<u8>, Vec<u8>)>,
     /// A value that is such a file's descriptor: the call that opened it.
-    fd_of: HashMap<LLVMValueRef, LLVMValueRef>,
     /// A value that is another (one that fits in 31 bits), widened or
     /// narrowed to no less than 32 bits.
     root_of: HashMap<LLVMValueRef, LLVMValueRef>,
     /// A child waited for is expected to have exited.
     exits_expected: bool,
+    /// Which frame `finish` is finishing, when not the innermost.
+    finish_frame: Option<usize>,
     /// The bits of a run-time value that can be set, where some cannot.
     maybe: HashMap<LLVMValueRef, u64>,
     /// A run-time value that is another plus a constant.
@@ -503,7 +508,7 @@ pub unsafe fn specialize(
         gval: HashMap::new(),
         next_id: 1,
         indirect: Vec::new(),
-        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
         touched: Vec::new(),
         conts: HashMap::new(),
         visits: HashMap::new(),
@@ -538,9 +543,9 @@ pub unsafe fn specialize(
         sealed: std::env::var("MIX_SEALED")
             .map(|s| s.split('\n').filter(|p| !p.is_empty()).filter_map(|p| std::fs::read(p).ok().map(|c| (p.as_bytes().to_vec(), c))).collect())
             .unwrap_or_default(),
-        fd_of: HashMap::new(),
         root_of: HashMap::new(),
         exits_expected: std::env::var("MIX_CHILD_STATUS_ANY").is_err(),
+        finish_frame: None,
         maybe: HashMap::new(),
         plus: HashMap::new(),
         path_results: std::env::var("MIX_PATH_RESULTS")
@@ -2772,9 +2777,6 @@ impl Ev {
                             if self.positive.contains(&a) {
                                 self.positive.insert(r);
                             }
-                            if let Some(&root) = self.fd_of.get(&a) {
-                                self.fd_of.insert(r, root);
-                            }
                         }
                     }
                 }
@@ -3478,8 +3480,8 @@ impl Ev {
             }
         }
         // A call on the descriptor of a file whose content is given.
-        let fd_root = match args.get(1) {
-            Some(V::R(v)) if text == b"syscall" => self.fd_of.get(v).copied().filter(|r| self.st.fds.contains_key(r)),
+        let fd_root: Option<u64> = match args.get(1).and_then(|v| const_int(*v)) {
+            Some(k) if text == b"syscall" && self.st.fds.contains_key(&k) => Some(k),
             _ => None,
         };
         // Where a read puts what it reads.
@@ -3587,6 +3589,96 @@ impl Ev {
             }
         }
         if let (Some(n), true) = (number, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind) {
+            // The descriptor table: which numbers are in use.
+            let opened_before = self.st.fdt.clone();
+            let k_arg = |k: usize| args.get(k).and_then(|v| const_int(*v));
+            if let Some(table) = opened_before.clone() {
+                let lowest = |from: u64, t: &im_rc::OrdSet<u64>| (from..).find(|k| !t.contains(k)).unwrap();
+                match n {
+                    3 => {
+                        match k_arg(1) {
+                            Some(fd) => {
+                                let mut t = table.clone();
+                                t.remove(&fd);
+                                self.st.fdt = Some(t);
+                            }
+                            None => self.st.fdt = None,
+                        }
+                    }
+                    33 | 292 => match (k_arg(1), k_arg(2)) {
+                        (Some(old), Some(new)) if table.contains(&old) && (old != new || n == 33) => {
+                            let v = self.assume(c, new);
+                            let mut t = table.clone();
+                            t.insert(new);
+                            self.st.fdt = Some(t);
+                            self.st.fds.remove(&new);
+                            return Ok(Some(v));
+                        }
+                        _ => self.st.fdt = None,
+                    },
+                    32 => match k_arg(1) {
+                        Some(old) if table.contains(&old) => {
+                            let k = lowest(0, &table);
+                            let v = self.assume(c, k);
+                            let mut t = table.clone();
+                            t.insert(k);
+                            self.st.fdt = Some(t);
+                            self.st.fds.remove(&k);
+                            return Ok(Some(v));
+                        }
+                        _ => self.st.fdt = None,
+                    },
+                    72 => match (k_arg(1), k_arg(2), k_arg(3)) {
+                        (Some(old), Some(0 | 1030), Some(min)) if table.contains(&old) => {
+                            let k = lowest(min, &table);
+                            let v = self.assume(c, k);
+                            let mut t = table.clone();
+                            t.insert(k);
+                            self.st.fdt = Some(t);
+                            self.st.fds.remove(&k);
+                            return Ok(Some(v));
+                        }
+                        (_, Some(0 | 1030), _) | (_, None, _) => self.st.fdt = None,
+                        _ => {}
+                    },
+                    22 | 293 => match args.get(1).copied() {
+                        Some(V::P(buf, off)) if off >= 0 && self.check(buf, off, 8).is_ok() && !self.st.objs[&buf].read_only => {
+                            // Two numbers, written where the call was told.
+                            let k1 = lowest(0, &table);
+                            let mut t = table.clone();
+                            t.insert(k1);
+                            let k2 = lowest(0, &t);
+                            t.insert(k2);
+                            self.settle();
+                            let i32t = LLVMInt32TypeInContext(self.ctx);
+                            let mut odd = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                            for (j, k) in [(0i64, k1), (4, k2)] {
+                                let at = self.address(buf, off + j);
+                                let l = LLVMBuildLoad2(self.b, i32t, at, c"".as_ptr());
+                                LLVMSetAlignment(l, 1);
+                                let ne = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, LLVMConstInt(i32t, k, 0), c"".as_ptr());
+                                odd = LLVMBuildOr(self.b, odd, ne, c"".as_ptr());
+                            }
+                            self.unless(odd, Some(V::R(c)));
+                            let bytes: Vec<B> = (k1 as u32).to_le_bytes().iter().chain((k2 as u32).to_le_bytes().iter()).map(|x| B::K(*x)).collect();
+                            self.write(buf, off as usize, &bytes, false);
+                            self.st.fdt = Some(t);
+                            self.st.fds.remove(&k1);
+                            self.st.fds.remove(&k2);
+                            return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(c), 0, 0))));
+                        }
+                        _ => self.st.fdt = None,
+                    },
+                    // Opens are predicted below, where the path is known.
+                    2 | 257 | 85 | 437 => self.st.fdt = None,
+                    41 | 43 | 288 | 53 | 213 | 291 | 284 | 290 | 253 | 294 | 283 | 282 | 289 | 319 | 425 | 434 | 436 => self.st.fdt = None,
+                    _ => {}
+                }
+            }
+            if opened_before.is_some() && self.st.fdt.is_none() && !matches!(n, 2 | 257 | 85) && std::env::var("MIX_FDT").is_ok() {
+                let stack: Vec<String> = self.va_stack.iter().rev().take(4).map(|f| ir::name(f.0)).collect();
+                eprintln!("mix: fdt: lost at system call {n} in {}", stack.join(" < "));
+            }
             // A wait that blocks, with one child outstanding: it is that
             // child the call reports (checked); its status is not known.
             if n == 61 && self.st.children.len() == 1 && args.get(3).and_then(|v| const_int(*v)).map(|o| o & 1 == 0).unwrap_or(false) {
@@ -3755,29 +3847,49 @@ impl Ev {
                 // (--path-result), such as -ENXIO for /dev/tty where the
                 // program has no terminal. Checked.
                 if let Some(&(_, r)) = self.path_results.iter().find(|(p, _)| *p == path) {
+                    if (r as i64) < 0 {
+                        // No descriptor was made.
+                        self.st.fdt = opened_before.clone();
+                    }
                     let v = self.assume(c, r as u64);
                     return Ok(Some(v));
                 }
+                // An open that is expected to work (the file is there, or
+                    // is to be made) gives the lowest number not in use.
+                let oflags = match n {
+                    2 => args.get(2).and_then(|v| const_int(*v)),
+                    257 => args.get(3).and_then(|v| const_int(*v)),
+                    85 => Some(0o1101),
+                    _ => None,
+                };
+                if std::env::var("MIX_FDT").is_ok() && oflags.is_some() {
+                    eprintln!("mix: fdt: open of {} (exists {:?}, flags {:?}), table {:?}", String::from_utf8_lossy(&path), exists, oflags, opened_before.as_ref().map(|t| t.iter().copied().collect::<Vec<u64>>()));
+                }
+                let opens = matches!((exists, oflags), (Some(true), Some(_))) && !self.dirs.contains(&path)
+                    || matches!((exists, oflags), (Some(false), Some(fl)) if fl & 0o100 != 0 && !through);
+                if let (true, Some(table)) = (opens, opened_before.clone()) {
+                    let k = (0u64..).find(|k| !table.contains(k)).unwrap();
+                    let v = self.assume(c, k);
+                    let mut table = table;
+                    table.insert(k);
+                    self.st.fdt = Some(table);
+                    self.st.fds.remove(&k);
+                    if let (Some(idx), Some(fl)) = (self.sealed.iter().position(|f| f.0 == path), oflags) {
+                        if fl & 3 == 0 && fl & 0o1000 == 0 {
+                            // Opened for reading, its content given.
+                            self.st.fds.insert(k, (idx, 0));
+                        }
+                    }
+                    return Ok(Some(v));
+                }
+                if opened_before.is_some() && std::env::var("MIX_FDT").is_ok() {
+                    eprintln!("mix: fdt: lost at open of {} (exists {:?}, flags {:?})", String::from_utf8_lossy(&path), exists, oflags);
+                }
                 match exists {
-                    Some(false) => {
+                    Some(false) if !matches!(oflags, Some(fl) if fl & 0o100 != 0) => {
+                        self.st.fdt = opened_before.clone();
                         let v = self.assume(c, (if through { -20i64 } else { -2 }) as u64);
                         return Ok(Some(v));
-                    }
-                    Some(true)
-                        if matches!(n, 2 | 257)
-                            && self.sealed.iter().any(|f| f.0 == path)
-                            && matches!(args.get(if n == 2 { 2 } else { 3 }).and_then(|v| const_int(*v)), Some(fl) if fl & 3 == 0 && fl & 0o1000 == 0) =>
-                    {
-                        // Opened for reading: a descriptor, which one is
-                        // not known; that it is one is checked.
-                        let idx = self.sealed.iter().position(|f| f.0 == path).unwrap();
-                        self.settle();
-                        let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntSLT, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
-                        self.unless(failed, Some(V::R(c)));
-                        self.small.insert(c);
-                        self.fd_of.insert(c, c);
-                        self.st.fds.insert(c, (idx, 0));
-                        return Ok(Some(V::R(c)));
                     }
                     Some(true) if n == 59 && !self.dirs.contains(&path) => {
                         // The program is replaced; should the call come
@@ -5978,7 +6090,14 @@ impl Ev {
         let mut from: Vec<LLVMBasicBlockRef> = ends.iter().map(|e| e.block).collect();
         let ids = union(&ends);
         let mut st = ends[0].state.clone();
-        let keep: Vec<LLVMValueRef> = st.fds.iter().filter(|(k, v)| ends.iter().all(|e| e.state.fds.get(*k) == Some(*v))).map(|(k, _)| *k).collect();
+        if !ends.iter().all(|e| e.state.fdt == st.fdt) {
+            // Where one arm left the table as it was before the branch,
+            // that is the table predictions go on from: an arm that opened
+            // or closed something finds its next prediction refused at
+            // run time and goes on as written.
+            st.fdt = if ends.iter().any(|e| e.state.fdt == base.fdt) { base.fdt.clone() } else { None };
+        }
+        let keep: Vec<u64> = st.fds.iter().filter(|(k, v)| ends.iter().all(|e| e.state.fds.get(*k) == Some(*v))).map(|(k, _)| *k).collect();
         st.fds = keep.into_iter().map(|k| (k, st.fds[&k])).collect();
         if !ends.iter().all(|e| e.state.children == st.children) {
             st.children.clear();
@@ -6183,11 +6302,12 @@ impl Ev {
             say(self.b, self.i64t, &format!("mix: as written from here (#{} in {})\n", self.announced, stack.join(" < ")));
         }
         self.in_deopt += 1;
-        for (f, insts, n, env) in frames.iter().rev() {
+        for (k, (f, insts, n, env)) in frames.iter().enumerate().rev() {
             let mut env: Env = (**env).clone();
             if let Some(v) = carried {
                 env.insert(insts[*n], v);
             }
+            self.finish_frame = Some(k);
             carried = self.finish(*f, insts, *n + 1, &env);
             outer = *f;
         }
@@ -6218,6 +6338,7 @@ impl Ev {
     /// values and stack slots the rest uses, and the trace calls it.
     unsafe fn finish(&mut self, f: LLVMValueRef, insts: &[LLVMValueRef], n: usize, env: &Env) -> Option<V> {
         self.note = "finish";
+        let frame = self.finish_frame.take().unwrap_or(self.va_stack.len().saturating_sub(1));
         let key = insts[n];
         if self.may_async(f) {
             self.set_asynch();
@@ -6236,6 +6357,22 @@ impl Ev {
                 }
             }
             args.push(self.mat(v, LLVMTypeOf(sv)));
+        }
+        if LLVMIsFunctionVarArg(LLVMGlobalGetValueType(f)) != 0 {
+            // The rest may start its variable argument list: it is handed
+            // the call's variable arguments as its own.
+            let va = match self.va_stack.get(frame) {
+                Some((vf, va, _)) if *vf == f => va.clone(),
+                _ => Rc::new(Vec::new()),
+            };
+            for &(v, ty) in va.iter() {
+                if let V::P(id, _) | V::Q(id, _) = v {
+                    if self.ensure(id).is_ok() {
+                        let _ = self.escape(id);
+                    }
+                }
+                args.push(self.mat(v, ty));
+            }
         }
         let r = self.reach_of(f);
         let _ = self.escape_reach(Some(r));
@@ -6299,7 +6436,8 @@ impl Ev {
             }
         }
         let mut ptys: Vec<LLVMTypeRef> = sources.iter().map(|&v| LLVMTypeOf(v)).collect();
-        let fty = LLVMFunctionType(LLVMGetReturnType(LLVMGlobalGetValueType(f)), ptys.as_mut_ptr(), ptys.len() as u32, 0);
+        let variadic = LLVMIsFunctionVarArg(LLVMGlobalGetValueType(f));
+        let fty = LLVMFunctionType(LLVMGetReturnType(LLVMGlobalGetValueType(f)), ptys.as_mut_ptr(), ptys.len() as u32, variadic);
         let g = LLVMAddFunction(self.m, c"mix.rest".as_ptr(), fty);
         LLVMSetLinkage(g, LLVMLinkage::LLVMInternalLinkage);
         let param: HashMap<LLVMValueRef, LLVMValueRef> = sources.iter().enumerate().map(|(k, &v)| (v, LLVMGetParam(g, k as u32))).collect();
