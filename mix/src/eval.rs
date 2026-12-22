@@ -202,6 +202,11 @@ struct Ev {
     carried: Vec<(ObjId, ObjId)>,
     xor_of: HashMap<LLVMValueRef, (ObjId, i64, ObjId, i64)>,
     guard_volatile: bool,
+    signals_default: bool,
+    log_execs: bool,
+    /// The handler the program last set for a signal: None where that is
+    /// not known (set under a run-time branch, or not a known value).
+    sig_set: HashMap<u64, Option<V>>,
     inv_of: HashMap<LLVMValueRef, (ObjId, i64, i64)>,
     note: &'static str,
     last_left: String,
@@ -446,6 +451,9 @@ pub unsafe fn specialize(
         carried: Vec::new(),
         xor_of: HashMap::new(),
         guard_volatile: std::env::var("MIX_VOLATILE").map(|v| v != "0").unwrap_or(true),
+        signals_default: std::env::var("MIX_SIGNALS_DEFAULT").is_ok(),
+        sig_set: HashMap::new(),
+        log_execs: std::env::var("MIX_EXECS").is_ok(),
         inv_of: HashMap::new(),
         note: "",
         last_left: String::new(),
@@ -883,7 +891,23 @@ impl Ev {
             LLVMTypeKind::LLVMPointerTypeKind if !LLVMIsAConstantPointerNull(c).is_null() => {
                 return Some(vec![0; size]);
             }
+            // An address written as a number, such as (void *)-1.
+            LLVMTypeKind::LLVMPointerTypeKind
+                if !LLVMIsAConstantExpr(c).is_null()
+                    && LLVMGetConstOpcode(c) == LLVMOpcode::LLVMIntToPtr
+                    && !LLVMIsAConstantInt(LLVMGetOperand(c, 0)).is_null()
+                    && LLVMGetIntTypeWidth(LLVMTypeOf(LLVMGetOperand(c, 0))) == 64 =>
+            {
+                LLVMGetOperand(c, 0)
+            }
             LLVMTypeKind::LLVMFloatTypeKind | LLVMTypeKind::LLVMDoubleTypeKind => {
+                let bits = LLVMSizeOfTypeInBits(self.td, ty) as u32;
+                LLVMBuildBitCast(self.b, c, LLVMIntTypeInContext(self.ctx, bits), c"".as_ptr())
+            }
+            // A vector of numbers is its bits, the first element lowest.
+            LLVMTypeKind::LLVMVectorTypeKind
+                if LLVMGetTypeKind(LLVMGetElementType(ty)) == LLVMTypeKind::LLVMIntegerTypeKind && LLVMSizeOfTypeInBits(self.td, ty) <= 128 =>
+            {
                 let bits = LLVMSizeOfTypeInBits(self.td, ty) as u32;
                 LLVMBuildBitCast(self.b, c, LLVMIntTypeInContext(self.ctx, bits), c"".as_ptr())
             }
@@ -1863,6 +1887,9 @@ impl Ev {
                 LLVMTypeKind::LLVMFloatTypeKind | LLVMTypeKind::LLVMDoubleTypeKind => {
                     Some(LLVMBuildBitCast(self.b, c, ty, c"".as_ptr()))
                 }
+                LLVMTypeKind::LLVMVectorTypeKind if LLVMGetTypeKind(LLVMGetElementType(ty)) == LLVMTypeKind::LLVMIntegerTypeKind => {
+                    Some(LLVMBuildBitCast(self.b, c, ty, c"".as_ptr()))
+                }
                 _ => None,
             };
             if let Some(c) = c {
@@ -2480,11 +2507,19 @@ impl Ev {
                         LLVMIntULE => return Ok(bit(a <= b)),
                         _ => {}
                     },
-                    (Some(n), None) | (None, Some(n)) if nowhere(n) && (object(vs[0]) || object(vs[1])) => match pred {
-                        LLVMIntEQ => return Ok(bit(false)),
-                        LLVMIntNE => return Ok(bit(true)),
-                        _ => {}
-                    },
+                    (Some(n), None) | (None, Some(n)) if nowhere(n) && (object(vs[0]) || object(vs[1])) => {
+                        // An object lies above null and below the markers.
+                        let marker_first = marker(vs[0]).is_some();
+                        let object_less = n != 0;
+                        let less = object_less != marker_first;
+                        match pred {
+                            LLVMIntEQ => return Ok(bit(false)),
+                            LLVMIntNE => return Ok(bit(true)),
+                            LLVMIntULT | LLVMIntULE => return Ok(bit(less)),
+                            LLVMIntUGT | LLVMIntUGE => return Ok(bit(!less)),
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
                 match (vs[0], vs[1]) {
@@ -3043,6 +3078,41 @@ impl Ev {
             }
         }
         if let (Some(n), true) = (number, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind) {
+            // The action a signal had before this call, where signals are
+            // given as inherited at their defaults: the default for one
+            // the program has not set, else what it last set. Checked.
+            if let (13, true, Some(sig), Some(&act), Some(&old)) = (n, self.signals_default, args.get(1).and_then(|v| const_int(*v)), args.get(2), args.get(3)) {
+                let ptrt = self.ptrt;
+                let expected = match self.sig_set.get(&sig) {
+                    None => Some(V::C(LLVMConstNull(ptrt))),
+                    Some(v) => *v,
+                };
+                // What it sets now, if it sets anything.
+                let setting = match act {
+                    V::C(k) if LLVMIsNull(k) != 0 => None,
+                    V::P(a, aoff) => Some(match self.load(a, aoff, ptrt) {
+                        Ok(v @ (V::C(_) | V::P(..))) if self.active.is_empty() => Some(v),
+                        _ => None,
+                    }),
+                    _ => Some(None),
+                };
+                if let Some(now) = setting {
+                    self.sig_set.insert(sig, now);
+                }
+                if let (Some(want), V::P(o, ooff)) = (expected, old) {
+                    self.settle();
+                    let at = self.address(o, ooff);
+                    let l = LLVMBuildLoad2(self.b, ptrt, at, c"".as_ptr());
+                    LLVMSetAlignment(l, 1);
+                    let w = self.mat(want, ptrt);
+                    let other = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, w, c"".as_ptr());
+                    let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                    let differs = LLVMBuildOr(self.b, other, failed, c"".as_ptr());
+                    self.unless(differs, Some(V::R(c)));
+                    self.store(o, ooff, want, ptrt)?;
+                    return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
+                }
+            }
             // The working directory, where it is given: the call's result
             // and what it wrote are checked against it.
             if let (79, Some(cwd), Some(&V::P(buf, boff)), Some(size)) = (n, self.cwd.clone(), args.get(1), args.get(2).and_then(|v| const_int(*v))) {
@@ -3124,6 +3194,20 @@ impl Ev {
                     };
                     let argv = vector(self, args.get(2).copied());
                     let envp = vector(self, args.get(3).copied());
+                    if self.log_execs {
+                        let show = |v: &Option<Vec<Vec<u8>>>| match v {
+                            Some(v) => v.iter().map(|a| format!("{:?}", String::from_utf8_lossy(a))).collect::<Vec<_>>().join(" "),
+                            None => "?".to_string(),
+                        };
+                        eprintln!(
+                            "mix: exec: {} [{}] argv {} env {} under {} run-time branches",
+                            String::from_utf8_lossy(&path),
+                            match exists { Some(true) => "exists", Some(false) => "absent", None => "not known" },
+                            show(&argv),
+                            show(&envp),
+                            self.active.len()
+                        );
+                    }
                     self.execs.push(Exec { path: path.clone(), argv, envp, exists, under: self.active.len() });
                 }
                 match exists {
@@ -3138,6 +3222,34 @@ impl Ev {
                         self.deopt(Some(V::R(c)));
                         *self.endings.entry("another program is started".to_string()).or_default() += 1;
                         return Err(Stop::Halt);
+                    }
+                    Some(true) if matches!(n, 4 | 6 | 262) && matches!(args.get(if n == 262 { 3 } else { 2 }), Some(V::P(..))) => {
+                        // What it is and its permission bits, as on the
+                        // machine that specializes where the file is
+                        // there, else a directory or program anyone may
+                        // use. Checked with the call's result.
+                        let Some(&V::P(buf, boff)) = args.get(if n == 262 { 3 } else { 2 }) else { unreachable!() };
+                        let dir = self.dirs.contains(&path);
+                        let real = {
+                            use std::os::unix::ffi::OsStrExt;
+                            use std::os::unix::fs::MetadataExt;
+                            let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
+                            let m = if n == 6 { std::fs::symlink_metadata(p) } else { std::fs::metadata(p) };
+                            m.ok().map(|m| m.mode()).filter(|m| (m & 0o170000 == 0o040000) == dir)
+                        };
+                        let mode = real.unwrap_or(if dir { 0o040755 } else { 0o100755 });
+                        self.settle();
+                        let i32t = LLVMInt32TypeInContext(self.ctx);
+                        let want = LLVMConstInt(i32t, mode as u64, 0);
+                        let at = self.address(buf, boff + 24);
+                        let l = LLVMBuildLoad2(self.b, i32t, at, c"".as_ptr());
+                        LLVMSetAlignment(l, 1);
+                        let other = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, want, c"".as_ptr());
+                        let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                        let differs = LLVMBuildOr(self.b, other, failed, c"".as_ptr());
+                        self.unless(differs, Some(V::R(c)));
+                        self.store(buf, boff + 24, V::C(want), i32t)?;
+                        return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
                     }
                     Some(true) if matches!(n, 4 | 6 | 262 | 21 | 269 | 439) => {
                         let v = self.assume(c, 0);
@@ -4027,7 +4139,7 @@ impl Ev {
         }
         self.forks += 1;
         *self.fork_sites.entry(ir::name(f)).or_default() += 1;
-        if self.why.iter().any(|w| *w == ir::name(f)) && self.why_seen.insert(i) {
+        if self.why.iter().any(|w| *w == ir::name(f) || (w == "*" && self.in_deopt == 0)) && self.why_seen.insert(i) {
             // Say what the branch depends on, back through its block.
             eprintln!("mix: why: in {}: {}", ir::name(f), ir::text(i).trim());
             if let V::R(r) = self.opnd(env, LLVMGetOperand(i, 0)) {

@@ -54,6 +54,8 @@ fn main() {
                 }
             }
             "--execs" => execs_out = args.next(),
+            // The program is started with every signal at its default.
+            "--signals-default" => std::env::set_var("MIX_SIGNALS_DEFAULT", "1"),
             // The working directory the program is started in.
             "--cwd" => std::env::set_var("MIX_CWD", args.next().unwrap_or_else(|| die("--cwd DIR"))),
             "--sys" => {
