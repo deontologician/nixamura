@@ -202,6 +202,18 @@ let
       nixamura.level = 0;
     }
   ];
+  # And with each unit script compiled (nixamura.compileScripts). A compiled
+  # script says on the console when it leaves the compiled path.
+  smoke-source-compiled = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.compileScripts = true;
+      nixamura.compileScriptsAnnounce = true;
+      nixamura.machineCodePrograms = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   # And with store checks compiled into every program (nixamura.enforce).
   smoke-source-enforced = smokeWith [
     {
@@ -383,6 +395,7 @@ in
   inherit
     smoke
     smoke-source
+    smoke-source-compiled
     smoke-source-enforced
     smoke-source-checked
     smoke-source-separate

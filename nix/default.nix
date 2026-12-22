@@ -33,9 +33,56 @@ rec {
 
   # Configuration extractor output. Its string context is the closure: every
   # store path the appliance needs is a reference of this file.
-  facts = pkgs.writeText "nixamura-facts.json" (builtins.toJSON factsAttrs);
+  factsPlain = pkgs.writeText "nixamura-facts.json" (builtins.toJSON factsAttrs);
+
+  # With compileScripts, the same facts with each command that is a script
+  # replaced by its compiled form, started under the name and with the
+  # arguments the interpreter would have had ("@" before a command gives its
+  # file first and then the name it is started under).
+  facts =
+    if !config.nixamura.compileScripts then
+      factsPlain
+    else if !(sourceForm && config.nixamura.machineCodePrograms) then
+      throw "nixamura: compileScripts needs sourceForm and machineCodePrograms"
+    else
+      pkgs.runCommand "nixamura-facts.json" { nativeBuildInputs = [ pkgs.jq ]; } ''
+        jq -c --slurpfile scripts ${scripts}/scripts.json --arg programs ${scriptPrograms} '
+          def compiled($service; $key):
+            ($key | sub("^ExecStartPre$"; "pre") | sub("^ExecStartPost$"; "post") | sub("^ExecStart$"; "start")) as $kind
+            | type as $shape
+            | (if $shape == "array" then . else [.] end) as $list
+            | [ range(0; $list | length) as $n
+                | ([ $scripts[0][] | select(.name == "\($service).\($kind)\($n)") ] | first) as $s
+                | if $s == null then $list[$n]
+                  else ($list[$n] | capture("^(?<prefix>[-+!:]*)(?<rest>.*)$")) as $c
+                    | if ($c.rest | startswith($s.script)) | not then error("\($s.name): the command does not start with \($s.script)")
+                      else "\($c.prefix)@\($programs)/\($s.name) \($s.interpreter)\(if $s.argument then " " + $s.argument else "" end) \($c.rest)"
+                      end
+                  end ]
+            | if $shape == "array" then . else .[0] end;
+          .services |= map(
+            .name as $service
+            | .serviceConfig |= with_entries(
+                if (.key | test("^ExecStart(Pre|Post)?$")) then .key as $key | .value |= compiled($service; $key) else . end))
+        ' ${factsPlain} > $out
+      '';
+
+  # The compiled scripts alone, as the image carries them.
+  scriptPrograms = pkgs.runCommand "nixamura-script-programs" { } ''
+    mkdir $out
+    for d in ${scripts}/*/; do
+      cp "$d/program" "$out/$(basename "$d")"
+    done
+  '';
 
   closureInfo = pkgs.closureInfo { rootPaths = [ facts ]; };
+  plainClosure =
+    if !config.nixamura.compileScripts then
+      closure
+    else
+      pkgs.runCommand "nixamura-source-closure" { nativeBuildInputs = [ tools ]; } ''
+        nixamura source-closure --store-paths ${pkgs.closureInfo { rootPaths = [ factsPlain ]; }}/store-paths --out $out
+      '';
 
   # What the image carries. A source-form closure also names store paths of
   # the machine that built the packages (a package that records the compiler
@@ -137,7 +184,8 @@ rec {
   # source-form closure compiled: the interpreter a service command starts,
   # specialized to the script it is given (../source/scripts.sh). The
   # result names every program the script runs with its arguments. It is a
-  # build product beside the image; the image does not use it yet.
+  # build product beside the image, which uses it with
+  # nixamura.compileScripts.
   mix = import ./mix.nix { inherit pkgs; };
   scripts =
     if !sourceForm then
@@ -163,8 +211,9 @@ rec {
             lib.optionalString (lib.any (k: lib.hasPrefix "console=${k}" (lib.last consoles)) [ "ttyS" "hvc" ]) "1";
         }
         ''
-          mix-units ${facts} > commands.json
-          bash ${../source/scripts.sh} commands.json ${closure}/store-paths ${generate "nixamura-etc" facts "${closure}/store-paths" null null}/etc $out
+          ${lib.optionalString config.nixamura.compileScriptsAnnounce "export MIX_ANNOUNCE=1"}
+          mix-units ${factsPlain} > commands.json
+          bash ${../source/scripts.sh} commands.json ${plainClosure}/store-paths ${generate "nixamura-etc" factsPlain "${plainClosure}/store-paths" null null}/etc $out
         '';
 
   # Routines that generated code calls by name, one copy for the image

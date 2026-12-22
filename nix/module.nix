@@ -67,6 +67,37 @@
       '';
     };
 
+    compileScripts = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With sourceForm: compile every service command that is a script.
+        The script's interpreter (the closure's own, from the bitcode of
+        its package build) is specialized to the script and to what the
+        image's init gives the command: its arguments, environment, user,
+        working directory and descriptors. What is left has the script's
+        parsing, expansion and command lookup done, and goes straight to
+        the programs the script runs. The image starts that in place of
+        the interpreter. Each fact the result relies on is checked when it
+        runs, and where one does not hold it goes on as the interpreter
+        would have. A script that cannot be followed to its end fails the
+        build.
+
+        The compiled script is a statically linked program: it needs
+        `machineCodePrograms`.
+      '';
+    };
+
+    compileScriptsAnnounce = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With compileScripts, for tests: a compiled script writes a line to
+        its standard error where it leaves the compiled path and goes on
+        as the interpreter.
+      '';
+    };
+
     machineCodePrograms = lib.mkOption {
       type = lib.types.bool;
       default = false;

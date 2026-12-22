@@ -144,7 +144,9 @@ for ((i = 0; i < n; i++)); do
   [ -n "$first" ] || echo ',' >> "$work/list"
   first=
   jq -c -s --arg name "$name" --arg file "$file" --arg interp "$interp" \
-    '{name: $name, script: $file, interpreter: $interp, runs: map({path, argv})}' "$dir/execs" >> "$work/list"
+    --arg argument "${arg:-}" \
+    '{name: $name, script: $file, interpreter: $interp, argument: (if $argument == "" then null else $argument end), runs: map({path, argv})}' \
+    "$dir/execs" >> "$work/list"
 done
 echo ']' >> "$work/list"
 jq . "$work/list" > "$out/scripts.json"
