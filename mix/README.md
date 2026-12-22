@@ -1,0 +1,122 @@
+# mix: a specializer for LLVM bitcode
+
+`mix` takes a program as LLVM bitcode, plus the inputs that are known at
+build time, and writes the program that is left once everything depending
+only on those inputs has been run. It is the first Futamura projection as a
+tool: given an interpreter (bash) and a script, the output is that script
+compiled, in the sense that parsing, expansion and command lookup have
+already happened.
+
+It is a separate project from the rest of this repository and is not yet
+connected to the image build. See "What this is for" at the end.
+
+## What it does
+
+    mix IN.bc -o OUT.bc [facts] -- ARGV0 ARG1 ...
+
+The module is a whole program, the C library included (the source-form
+package set in this repository produces such modules). `mix` evaluates it
+from its entry with the given arguments. Memory is modelled byte by byte.
+An instruction whose inputs are known is computed; any other is emitted
+into the output. At a branch on a value known only when the program runs,
+both arms are evaluated and meet again afterwards.
+
+Everything `mix` relies on is checked in the output. The entry compares the
+real arguments and environment with the ones given; each system call whose
+result was predicted compares the real result. Where a check fails, the
+output writes what it knows back to memory and continues in the original
+code from that point, so a wrong fact costs speed and not correctness. Two
+exceptions are listed under "Assumptions".
+
+## Facts
+
+| Flag | Meaning |
+| --- | --- |
+| `--env K=V`, `--no-env` | The environment, exactly. |
+| `--file PATH`, `--files LIST` | The absolute paths that exist. Others are taken not to. |
+| `--sealed-file PATH` | A file whose content is what it is now on this machine. |
+| `--cwd DIR` | The working directory. |
+| `--sys NR[:ARG]=RESULT` | What a system call (with a given first argument) returns. |
+| `--path-result PATH=RESULT` | What a call on a path returns. |
+| `--signals-default` | Signals start with their default handling. |
+| `--rlimit RES=SOFT[:HARD]` | A resource limit. |
+| `--execs OUT` | Write the `execve` calls found, with what is known of each. |
+
+Descriptor numbers are predicted from a table of the numbers in use (the
+kernel gives the lowest free one), and `fork` is followed down both sides.
+
+## What has been checked
+
+The comparison is always the same: build the output, link it, run it and
+the original with the same arguments, and compare what they print.
+
+- Sixteen small C programs against musl (`tests/`): option parsing, `setjmp`,
+  signals, locale, reading a file, `fork` and `wait`. All behave the same,
+  including when a fact is made false on purpose.
+- bash 5.3 (about 1.1 million instructions with musl), specialized to each
+  of these scripts. The output reaches every `execve` with path, arguments
+  and environment as constants, and runs without taking a fallback:
+
+      hello a; hello b c
+      d=/var/lib/x; hello "$d" && hello done
+      for x in a b; do hello $x; done
+      if hello a; then hello yes; else hello no; fi
+      hello a > /dev/null; hello b
+      hello a 2>&1 < /dev/null
+      hello a | hello b
+      hello a || hello b
+      f() { hello "$1" x; }; f a; f b
+      case abc in a*) hello a;; *) hello b;; esac
+      exec hello a
+
+- bash given a script file in the shape NixOS gives unit scripts
+  (`tests/unit-start.sh`): same result, no fallback.
+- Two real NixOS unit scripts, `nginx-pre-start` and `dnsmasq-pre-start`:
+  the `execve` list comes out complete at build time (one and four commands,
+  found through `PATH`). Their outputs have not been linked and run.
+
+## What does not work
+
+- Command substitution, `$(...)`. The output of a command is not known at
+  build time, and bash's reading of it has not been made to specialize.
+- A script that tests files which may or may not be there (`[ -s FILE ]`)
+  has not been tried.
+- Specializing the commands a script runs to their own arguments works for
+  a simple one (`env FOO=1 hello a b`) and not for `mkdir -p`: every system
+  call that can fail leads to an error message, and following all of those
+  makes the output larger than the input.
+- Only x86-64 Linux with musl. Threads are not modelled. C++ exceptions and
+  indirect branches stop the evaluation.
+- A run on bash takes five to seven minutes and up to 6 GB.
+
+## Assumptions that are not checked
+
+- The bytes of a `--sealed-file` are trusted. The output checks how many
+  bytes a read returned, and the file's size and mode, and nothing else. A
+  file of the same size with other content gives the behaviour of the
+  content seen at build time. In an image whose store is read-only this is
+  a property of the image; anywhere else it is a real hazard.
+- A child that reads from a descriptor it shares with its parent moves the
+  parent's position, and that is not followed.
+- A child process is expected to exit normally. One killed by a signal is
+  checked for and sends the parent to the original code.
+
+## What this is for
+
+A NixOS unit's commands are a tower of interpreters: systemd's unit
+language, then bash for `script =` bodies, then each tool's argument
+parser, then the kernel's system call layer. The rest of this repository
+specializes the bottom of that tower to a closure. `mix` is the piece for
+the layers above: from a unit script to the list of programs it runs with
+their arguments, and from there to those programs specialized to their
+arguments, so that what is left to link into the image is the sequence of
+kernel operations the unit performs.
+
+The first step exists (script to resolved `execve` calls). The second works
+on one simple command. Nothing yet feeds the result into the image build.
+
+## Building
+
+    LLVM_SYS_211_PREFIX=<llvm 21 dev output> cargo build --release
+
+It links against LLVM 21 through the `llvm-sys` crate.
