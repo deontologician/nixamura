@@ -53,6 +53,20 @@ fn main() {
                     set.insert(line.to_vec());
                 }
             }
+            // A file that exists and whose content is what it is now on
+            // this machine: reads of it are evaluated.
+            "--sealed-file" => {
+                let v = args.next().unwrap_or_else(|| die("--sealed-file PATH"));
+                if std::fs::read(&v).is_err() {
+                    die(&format!("cannot read {v}"));
+                }
+                files.get_or_insert_with(Default::default).insert(v.clone().into_bytes());
+                let all = match std::env::var("MIX_SEALED") {
+                    Ok(a) => format!("{a}\n{v}"),
+                    Err(_) => v,
+                };
+                std::env::set_var("MIX_SEALED", all);
+            }
             "--execs" => execs_out = args.next(),
             // A resource limit the program is started with:
             // --rlimit RESOURCE=SOFT[:HARD], numbers or "inf".
@@ -63,6 +77,16 @@ fn main() {
                     Err(_) => v.clone(),
                 };
                 std::env::set_var("MIX_RLIMITS", all);
+            }
+            // What a system call that names PATH answers:
+            // --path-result PATH=RESULT (a negative errno, or 0).
+            "--path-result" => {
+                let v = args.next().unwrap_or_else(|| die("--path-result PATH=RESULT"));
+                let all = match std::env::var("MIX_PATH_RESULTS") {
+                    Ok(a) => format!("{a}\n{v}"),
+                    Err(_) => v.clone(),
+                };
+                std::env::set_var("MIX_PATH_RESULTS", all);
             }
             // The program is started with every signal at its default.
             "--signals-default" => std::env::set_var("MIX_SIGNALS_DEFAULT", "1"),

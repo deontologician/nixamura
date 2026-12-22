@@ -87,9 +87,36 @@ struct State {
     dirty: im_rc::OrdSet<ObjId>,
     escaped: im_rc::OrdSet<ObjId>,
     all_escaped: bool,
+    /// Open descriptors of files whose content is given: the call that
+    /// opened it, the file and the position.
+    fds: im_rc::HashMap<LLVMValueRef, (usize, u64)>,
 }
 
 type Env = HashMap<LLVMValueRef, V>;
+
+/// Emit a write of `text` to standard error (x86-64 Linux).
+unsafe fn say(b: LLVMBuilderRef, i64t: LLVMTypeRef, text: &str) {
+    let ctext = std::ffi::CString::new(text).unwrap();
+    let msg = LLVMBuildGlobalString(b, ctext.as_ptr(), c"mix.say".as_ptr());
+    let mut params = [i64t; 4];
+    let fty = LLVMFunctionType(i64t, params.as_mut_ptr(), 4, 0);
+    let code = "syscall";
+    let cons = "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}";
+    let asm = LLVMGetInlineAsm(
+        fty,
+        code.as_ptr() as *mut _,
+        code.len(),
+        cons.as_ptr() as *mut _,
+        cons.len(),
+        1,
+        0,
+        llvm_sys::LLVMInlineAsmDialect::LLVMInlineAsmDialectATT,
+        0,
+    );
+    let at = LLVMBuildPtrToInt(b, msg, i64t, c"".as_ptr());
+    let mut a = [LLVMConstInt(i64t, 1, 0), LLVMConstInt(i64t, 2, 0), at, LLVMConstInt(i64t, text.len() as u64, 0)];
+    LLVMBuildCall2(b, fty, asm, a.as_mut_ptr(), 4, c"".as_ptr());
+}
 
 /// Where one arm of a run-time branch ended.
 struct PathEnd {
@@ -203,6 +230,11 @@ struct Ev {
     xor_of: HashMap<LLVMValueRef, (ObjId, i64, ObjId, i64)>,
     guard_volatile: bool,
     signals_default: bool,
+    /// Files whose content is given: path and bytes.
+    sealed: Vec<(Vec<u8>, Vec<u8>)>,
+    /// A value that is such a file's descriptor: the call that opened it.
+    fd_of: HashMap<LLVMValueRef, LLVMValueRef>,
+    path_results: Vec<(Vec<u8>, i64)>,
     /// Results known to lie in [0, 2^31).
     small: HashSet<LLVMValueRef>,
     mask_set: bool,
@@ -402,7 +434,16 @@ pub unsafe fn specialize(
     };
     let mut gargs = [rt_argc, rt_argv];
     let ok = LLVMBuildCall2(ab, LLVMGlobalGetValueType(guard), guard, gargs.as_mut_ptr(), 2, c"".as_ptr());
-    LLVMBuildCondBr(ab, ok, trace, old_entry);
+    if std::env::var("MIX_ANNOUNCE").is_ok() {
+        // For tests: say that the arguments or environment are others.
+        let other = LLVMAppendBasicBlockInContext(ctx, f, c"mix.other".as_ptr());
+        LLVMBuildCondBr(ab, ok, trace, other);
+        LLVMPositionBuilderAtEnd(ab, other);
+        say(ab, i64t, "mix: as written from the start (other arguments or environment)\n");
+        LLVMBuildBr(ab, old_entry);
+    } else {
+        LLVMBuildCondBr(ab, ok, trace, old_entry);
+    }
     LLVMPositionBuilderBefore(ab, ok);
     LLVMPositionBuilderAtEnd(b, trace);
 
@@ -427,7 +468,7 @@ pub unsafe fn specialize(
         gval: HashMap::new(),
         next_id: 1,
         indirect: Vec::new(),
-        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false },
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, fds: im_rc::HashMap::new() },
         touched: Vec::new(),
         conts: HashMap::new(),
         visits: HashMap::new(),
@@ -460,6 +501,13 @@ pub unsafe fn specialize(
         guard_volatile: std::env::var("MIX_VOLATILE").map(|v| v != "0").unwrap_or(true),
         signals_default: std::env::var("MIX_SIGNALS_DEFAULT").is_ok(),
         sig_set: HashMap::new(),
+        sealed: std::env::var("MIX_SEALED")
+            .map(|s| s.split('\n').filter(|p| !p.is_empty()).filter_map(|p| std::fs::read(p).ok().map(|c| (p.as_bytes().to_vec(), c))).collect())
+            .unwrap_or_default(),
+        fd_of: HashMap::new(),
+        path_results: std::env::var("MIX_PATH_RESULTS")
+            .map(|s| s.split('\n').filter_map(|r| r.rsplit_once('=').and_then(|(p, v)| Some((p.as_bytes().to_vec(), v.parse().ok()?)))).collect())
+            .unwrap_or_default(),
         small: HashSet::new(),
         mask_set: false,
         announce: std::env::var("MIX_ANNOUNCE").is_ok(),
@@ -1959,6 +2007,10 @@ impl Ev {
         if let Some(x) = into {
             self.q_of.insert(l, x);
         }
+        if self.log_havoc > 0 && into.is_none() && kind == LLVMTypeKind::LLVMPointerTypeKind {
+            let o = &self.st.objs[&id];
+            eprintln!("mix: an address read from object {id} ({:?}, {} bytes, points {:?}) has no known target", o.kind, o.bytes.len(), o.points);
+        }
         if size <= 255 && self.st.objs[&id].visible() {
             let new: Vec<B> = (0..size).map(|k| B::R(l, k as u8, size as u8)).collect();
             self.write(id, at, &new, false);
@@ -2382,11 +2434,32 @@ impl Ev {
                 return abort("an instruction the evaluator does not model");
             }
             _ => {
-                let v = self.compute(i, op, env)?;
+                let mut v = self.compute(i, op, env)?;
+                // (int)x written as a shift up and back: x itself, where
+                // x is known to fit.
+                if op == LLVMAShr && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind {
+                    let sh = match (v, self.opnd(env, LLVMGetOperand(i, 0)), const_int(self.opnd(env, LLVMGetOperand(i, 1)))) {
+                        (V::R(_), V::R(sh), Some(32)) => sh,
+                        _ => std::ptr::null_mut(),
+                    };
+                    if !sh.is_null()
+                        && !LLVMIsAInstruction(sh).is_null()
+                        && LLVMGetInstructionOpcode(sh) == LLVMShl
+                        && LLVMGetIntTypeWidth(LLVMTypeOf(sh)) == 64
+                        && !LLVMIsAConstantInt(LLVMGetOperand(sh, 1)).is_null()
+                        && LLVMConstIntGetZExtValue(LLVMGetOperand(sh, 1)) == 32
+                        && self.small.contains(&LLVMGetOperand(sh, 0))
+                    {
+                        v = V::R(LLVMGetOperand(sh, 0));
+                    }
+                }
                 if let (LLVMTrunc | LLVMZExt | LLVMSExt, V::R(r)) = (op, v) {
                     if let V::R(a) = self.opnd(env, LLVMGetOperand(i, 0)) {
                         if self.small.contains(&a) && LLVMGetIntTypeWidth(LLVMTypeOf(i)) >= 32 {
                             self.small.insert(r);
+                            if let Some(&root) = self.fd_of.get(&a) {
+                                self.fd_of.insert(r, root);
+                            }
                         }
                     }
                 }
@@ -3070,6 +3143,51 @@ impl Ev {
                 self.materialize(id);
             }
         }
+        // A call on the descriptor of a file whose content is given.
+        let fd_root = match args.get(1) {
+            Some(V::R(v)) if text == b"syscall" => self.fd_of.get(v).copied().filter(|r| self.st.fds.contains_key(r)),
+            _ => None,
+        };
+        // Where a read puts what it reads.
+        let mut read_into: Option<Vec<(ObjId, i64, u64)>> = None;
+        if fd_root.is_some() {
+            let ptrt = self.ptrt;
+            let i64t = self.i64t;
+            read_into = match (number, &args[..]) {
+                (Some(0), [_, _, V::P(b, o), n, ..]) => const_int(*n).map(|n| vec![(*b, *o, n)]),
+                (Some(19), [_, _, V::P(iov, ioff), cnt, ..]) => match const_int(*cnt) {
+                    Some(cnt) if cnt <= 8 => {
+                        let mut out = Some(Vec::new());
+                        for j in 0..cnt as i64 {
+                            let base = self.load(*iov, ioff + 16 * j, ptrt).ok();
+                            let len = self.load(*iov, ioff + 16 * j + 8, i64t).ok().and_then(|v| const_int(v));
+                            match (base, len, &mut out) {
+                                (Some(V::P(b, o)), Some(n), Some(v)) => v.push((b, o, n)),
+                                (Some(V::C(_)), Some(0), Some(_)) => {}
+                                _ => out = None,
+                            }
+                        }
+                        out
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if matches!(number, Some(0 | 19)) && read_into.is_none() {
+                // A read the model cannot follow: the position is lost.
+                self.st.fds.remove(&fd_root.unwrap());
+            }
+        }
+        if read_into.is_some() {
+            wild = false;
+            for (b, _, _) in read_into.clone().unwrap() {
+                self.ensure(b)?;
+                let o = &self.st.objs[&b];
+                if o.rt.is_null() && !o.dead && o.kind != Kind::Func && o.kind != Kind::Global {
+                    self.materialize(b);
+                }
+            }
+        }
         // Which argument names a file, and the name as it is now.
         let names: Option<usize> = match number {
             Some(2 | 4 | 6 | 21 | 59 | 89) => Some(1),
@@ -3267,10 +3385,33 @@ impl Ev {
                     }
                     self.execs.push(Exec { path: path.clone(), argv, envp, exists, under: self.active.len() });
                 }
+                // What a call that names this path is given to answer
+                // (--path-result), such as -ENXIO for /dev/tty where the
+                // program has no terminal. Checked.
+                if let Some(&(_, r)) = self.path_results.iter().find(|(p, _)| *p == path) {
+                    let v = self.assume(c, r as u64);
+                    return Ok(Some(v));
+                }
                 match exists {
                     Some(false) => {
                         let v = self.assume(c, (if through { -20i64 } else { -2 }) as u64);
                         return Ok(Some(v));
+                    }
+                    Some(true)
+                        if matches!(n, 2 | 257)
+                            && self.sealed.iter().any(|f| f.0 == path)
+                            && matches!(args.get(if n == 2 { 2 } else { 3 }).and_then(|v| const_int(*v)), Some(fl) if fl & 3 == 0 && fl & 0o1000 == 0) =>
+                    {
+                        // Opened for reading: a descriptor, which one is
+                        // not known; that it is one is checked.
+                        let idx = self.sealed.iter().position(|f| f.0 == path).unwrap();
+                        self.settle();
+                        let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntSLT, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                        self.unless(failed, Some(V::R(c)));
+                        self.small.insert(c);
+                        self.fd_of.insert(c, c);
+                        self.st.fds.insert(c, (idx, 0));
+                        return Ok(Some(V::R(c)));
                     }
                     Some(true) if n == 59 && !self.dirs.contains(&path) => {
                         // The program is replaced; should the call come
@@ -3318,6 +3459,76 @@ impl Ev {
             if n == 302 && std::env::var("MIX_STR").is_ok() {
                 let d: Vec<String> = args.iter().map(|a| self.describe(*a, 1)).collect();
                 eprintln!("mix: str: prlimit64 {} ; limits {:?}", d.join(" | "), self.rlimits);
+            }
+            // A file whose content is given (--sealed-file): what a read
+            // delivers is known. The count is checked; the bytes are
+            // taken on trust.
+            if let (Some(root), Some(into)) = (fd_root, &read_into) {
+                if let Some(&(idx, pos)) = self.st.fds.get(&root) {
+                    let content = self.sealed[idx].1.clone();
+                    let mut left = &content[(pos as usize).min(content.len())..];
+                    let mut total = 0u64;
+                    let mut ok = true;
+                    for &(b, o, n) in into {
+                        let k = (n as usize).min(left.len());
+                        if k > 0 {
+                            if self.check(b, o, k).is_err() || self.st.objs[&b].read_only {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        left = &left[k..];
+                        total += k as u64;
+                    }
+                    if ok {
+                        let v = self.assume(c, total);
+                        let mut left = &content[(pos as usize).min(content.len())..];
+                        for &(b, o, n) in into {
+                            let k = (n as usize).min(left.len());
+                            if k > 0 {
+                                let new: Vec<B> = left[..k].iter().map(|x| B::K(*x)).collect();
+                                self.write(b, o as usize, &new, false);
+                            }
+                            left = &left[k..];
+                        }
+                        self.st.fds.insert(root, (idx, pos + total));
+                        return Ok(Some(v));
+                    }
+                    self.st.fds.remove(&root);
+                    for &(b, _, _) in into {
+                        self.wipe(b, None);
+                    }
+                }
+            }
+            if let Some(root) = fd_root {
+                match n {
+                    3 => {
+                        self.st.fds.remove(&root);
+                        let v = self.assume(c, 0);
+                        return Ok(Some(v));
+                    }
+                    8 => {
+                        // lseek: the position moves.
+                        let at = match (args.get(2).and_then(|v| const_int(*v)), args.get(3).and_then(|v| const_int(*v)), self.st.fds.get(&root)) {
+                            (Some(off), Some(0), Some(_)) => Some(off),
+                            (Some(off), Some(1), Some(&(_, pos))) => Some(pos.wrapping_add(off)),
+                            (Some(off), Some(2), Some(&(idx, _))) => Some((self.sealed[idx].1.len() as u64).wrapping_add(off)),
+                            _ => None,
+                        };
+                        match at {
+                            Some(at) if (at as i64) >= 0 => {
+                                let idx = self.st.fds[&root].0;
+                                self.st.fds.insert(root, (idx, at));
+                                let v = self.assume(c, at);
+                                return Ok(Some(v));
+                            }
+                            _ => {
+                                self.st.fds.remove(&root);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             // A resource limit given with --rlimit: what the query finds,
             // checked. (prlimit64 of the program itself, nothing set.)
@@ -4910,6 +5121,13 @@ impl Ev {
         // A written slot that only ever holds addresses in one object.
         let mut carried = Vec::new();
         for &o in &written {
+            if self.log_havoc > 0 {
+                let d = self.st.objs.get(&o).map(|ob| format!("{:?} escaped {} len {} first {}", ob.kind, ob.escaped, ob.bytes.len(), match ob.bytes.first() { Some(B::P(t, o, _)) => format!("P({t},{o})"), Some(B::R(v, _, _)) => format!("R q {:?}", self.q_of.get(v)), Some(B::K(_)) => "K".into(), Some(B::U) => "U".into(), _ => "-".into() }));
+                match contents.get(&o) {
+                    Some(c) => eprintln!("mix: loop slot {o}: wild {} other {} objs {:?}; {:?}", c.wild, c.other, c.objs, d),
+                    None => eprintln!("mix: loop slot {o}: no contents; {:?}", d),
+                }
+            }
             let Some(c) = contents.get(&o) else { continue };
             if c.wild || c.other || c.objs.len() != 1 {
                 continue;
@@ -5341,6 +5559,8 @@ impl Ev {
         let mut from: Vec<LLVMBasicBlockRef> = ends.iter().map(|e| e.block).collect();
         let ids = union(&ends);
         let mut st = ends[0].state.clone();
+        let keep: Vec<LLVMValueRef> = st.fds.iter().filter(|(k, v)| ends.iter().all(|e| e.state.fds.get(*k) == Some(*v))).map(|(k, _)| *k).collect();
+        st.fds = keep.into_iter().map(|k| (k, st.fds[&k])).collect();
         for &id in &ids {
             if !ends.iter().all(|e| e.state.objs.contains_key(&id)) {
                 st.objs.remove(&id);
@@ -5369,6 +5589,20 @@ impl Ev {
                 }
                 mo.any_dirty = mo.dirty.iter().any(|&d| d);
                 mo.all_unknown = !mo.bytes.is_empty() && mo.bytes.iter().all(|b| *b == B::U);
+                // A slot that holds an address in the same object on
+                // every arm still holds one there.
+                if mo.all_unknown && mo.bytes.len() == 8 {
+                    let aim = |o: &Obj| -> Option<ObjId> {
+                        match o.bytes[0] {
+                            B::P(t, _, 0) if (1..8).all(|k| matches!(o.bytes[k], B::P(t2, _, k2) if t2 == t && k2 as usize == k)) => Some(t),
+                            B::R(v, 0, 8) if (1..8).all(|k| o.bytes[k] == B::R(v, k as u8, 8)) => self.q_of.get(&v).copied(),
+                            B::U if o.bytes.iter().all(|b| *b == B::U) => o.points,
+                            _ => None,
+                        }
+                    };
+                    let first = aim(vs[0]);
+                    mo.points = if first.is_some() && vs.iter().all(|v| aim(v) == first) { first } else { None };
+                }
             }
             mo.escaped = vs.iter().any(|v| v.escaped);
             mo.rt = vs.iter().map(|v| v.rt).find(|r| !r.is_null()).unwrap_or(std::ptr::null_mut());
@@ -5513,27 +5747,7 @@ impl Ev {
             // as it was written, and where it left.
             self.announced += 1;
             let stack: Vec<String> = self.va_stack.iter().rev().take(3).map(|f| ir::name(f.0)).collect();
-            let text = std::ffi::CString::new(format!("mix: as written from here (#{} in {})\n", self.announced, stack.join(" < "))).unwrap();
-            let msg = LLVMBuildGlobalString(self.b, text.as_ptr(), c"mix.say".as_ptr());
-            let i64t = self.i64t;
-            let mut params = [i64t; 4];
-            let fty = LLVMFunctionType(i64t, params.as_mut_ptr(), 4, 0);
-            let code = "syscall";
-            let cons = "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}";
-            let asm = LLVMGetInlineAsm(
-                fty,
-                code.as_ptr() as *mut _,
-                code.len(),
-                cons.as_ptr() as *mut _,
-                cons.len(),
-                1,
-                0,
-                llvm_sys::LLVMInlineAsmDialect::LLVMInlineAsmDialectATT,
-                0,
-            );
-            let at = LLVMBuildPtrToInt(self.b, msg, i64t, c"".as_ptr());
-            let mut a = [LLVMConstInt(i64t, 1, 0), LLVMConstInt(i64t, 2, 0), at, LLVMConstInt(i64t, text.as_bytes().len() as u64, 0)];
-            LLVMBuildCall2(self.b, fty, asm, a.as_mut_ptr(), 4, c"".as_ptr());
+            say(self.b, self.i64t, &format!("mix: as written from here (#{} in {})\n", self.announced, stack.join(" < ")));
         }
         self.in_deopt += 1;
         for (f, insts, n, env) in frames.iter().rev() {
