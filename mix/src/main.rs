@@ -1,9 +1,12 @@
 //! mix: run a program's bitcode on the inputs known at build time and emit
 //! what is left.
 //!
-//!   mix IN.bc -o OUT.bc [--entry main] [--stats] -- ARGV0 ARG1 ...
+//!   mix IN.bc -o OUT.bc [--entry NAME] [--env K=V]... [--no-env] [--stats] -- ARGV0 ARG1 ...
 //!
-//! The entry function is evaluated with the given argument vector. Memory
+//! The entry function (the C library's `_start_c` when the module has one,
+//! else `main`) is evaluated with the given argument vector. With `--env`
+//! or `--no-env` the environment is exactly the one given; otherwise it is
+//! not known. Memory
 //! is modelled byte by byte; an instruction whose inputs are all known is
 //! computed here, any other is emitted into a trace. Where evaluation has
 //! to give up (a branch on a value only known when the program runs), the
@@ -20,13 +23,18 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut input = None;
     let mut output = None;
-    let mut entry = "main".to_string();
+    let mut entry = None;
+    let mut env: Option<Vec<Vec<u8>>> = None;
     let mut stats = false;
     let mut argv: Vec<Vec<u8>> = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
             "-o" => output = args.next(),
-            "--entry" => entry = args.next().expect("--entry NAME"),
+            "--entry" => entry = args.next(),
+            "--env" => env.get_or_insert_with(Vec::new).push(args.next().expect("--env K=V").into_bytes()),
+            "--no-env" => {
+                env.get_or_insert_with(Vec::new);
+            }
             "--stats" => stats = true,
             "--" => {
                 argv = args.by_ref().map(|s| s.into_bytes()).collect();
@@ -40,9 +48,14 @@ fn main() {
     if argv.is_empty() {
         die("no argument vector given (after --)");
     }
-    unsafe {
+    // Evaluation nests as deep as the program's calls and branches do.
+    let work = std::thread::Builder::new().stack_size(2 << 30).spawn(move || unsafe {
         let m = ir::read_module(&input);
-        let report = eval::specialize(m, &entry, &argv);
+        let entry = entry.unwrap_or_else(|| {
+            let start = llvm_sys::core::LLVMGetNamedFunction(m, c"_start_c".as_ptr());
+            if !start.is_null() && llvm_sys::core::LLVMCountBasicBlocks(start) > 0 { "_start_c" } else { "main" }.to_string()
+        });
+        let report = eval::specialize(m, &entry, &argv, env.as_deref());
         if stats {
             eprint!("{report}");
         }
@@ -51,6 +64,9 @@ fn main() {
         if llvm_sys::bit_writer::LLVMWriteBitcodeToFile(m, out.as_ptr()) != 0 {
             die("cannot write the output");
         }
+    });
+    if work.expect("cannot start a thread").join().is_err() {
+        std::process::exit(101);
     }
 }
 

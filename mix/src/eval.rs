@@ -70,9 +70,39 @@ struct Obj {
     align: u32,
 }
 
-enum Undo {
-    Bytes(ObjId, usize, Vec<B>, Vec<bool>, bool),
-    Whole(ObjId, Option<Box<Obj>>),
+/// The memory model. Cloning it is cheap: objects are shared until written.
+#[derive(Clone)]
+struct State {
+    objs: im_rc::HashMap<ObjId, Rc<Obj>>,
+    /// Objects with an address that may hold dirty bytes.
+    dirty: im_rc::OrdSet<ObjId>,
+    escaped: im_rc::OrdSet<ObjId>,
+    all_escaped: bool,
+}
+
+type Env = HashMap<LLVMValueRef, V>;
+
+/// Where one arm of a run-time branch ended.
+struct PathEnd {
+    block: LLVMBasicBlockRef,
+    env: Env,
+    slots: Vec<ObjId>,
+    state: State,
+    /// The objects the arm changed.
+    touched: HashSet<ObjId>,
+    ret: Option<Option<V>>,
+}
+
+/// How the arms of a branch came back together.
+enum Joined {
+    At(LLVMBasicBlockRef),
+    Ret(Option<V>),
+}
+
+enum End {
+    /// Arrived at the block asked for, its phis applied.
+    Reached,
+    Ret(Option<V>),
 }
 
 enum Stop {
@@ -81,6 +111,9 @@ enum Stop {
     /// The trace has ended (a call that does not return, or the entry's
     /// own return or hand-over).
     Halt,
+    /// The branch (of the activation named) was reached again from one of
+    /// its own arms: a loop that cannot be unrolled.
+    Loop(u64, LLVMValueRef),
 }
 type Res<T> = Result<T, Stop>;
 
@@ -91,6 +124,10 @@ fn abort<T>(why: &str) -> Res<T> {
 enum Flow {
     Next,
     Jump(LLVMBasicBlockRef),
+    /// A branch on a run-time value.
+    Fork,
+    /// A branch of a loop that has gone round too often to unroll.
+    Long,
     Ret(Option<V>),
 }
 
@@ -110,19 +147,35 @@ struct Ev {
     i8t: LLVMTypeRef,
     i64t: LLVMTypeRef,
     ptrt: LLVMTypeRef,
-    trace: LLVMBasicBlockRef,
+    /// The entry function, and the blocks of the trace in it.
+    f: LLVMValueRef,
+    cur: LLVMBasicBlockRef,
+    blocks: Vec<LLVMBasicBlockRef>,
+    /// The run-time branches being explored: activation and instruction.
+    active: Vec<(u64, LLVMValueRef)>,
+    next_act: u64,
+    ipdoms: HashMap<LLVMValueRef, Rc<HashMap<LLVMBasicBlockRef, LLVMBasicBlockRef>>>,
+    /// For each block of a function, the loops it is in, innermost first.
+    loops: HashMap<LLVMValueRef, Rc<HashMap<LLVMBasicBlockRef, Vec<Rc<HashSet<LLVMBasicBlockRef>>>>>>,
+    /// Addresses of objects as one arm of a branch has them, while that
+    /// arm's memory is written out.
+    rt_override: HashMap<ObjId, LLVMValueRef>,
 
     gid: HashMap<LLVMValueRef, ObjId>,
     gval: HashMap<ObjId, LLVMValueRef>,
     next_id: ObjId,
-    writable: Vec<LLVMValueRef>,
+    /// The functions a call through a pointer may reach.
+    indirect: Vec<LLVMValueRef>,
 
-    objs: HashMap<ObjId, Obj>,
-    dirty_ids: Vec<ObjId>,
-    escaped_ids: Vec<ObjId>,
-    all_escaped: bool,
-    journal: Vec<Undo>,
-    speculating: u32,
+    st: State,
+    /// One set per arm being explored: the objects changed in it.
+    touched: Vec<HashSet<ObjId>>,
+    /// Functions made to finish a call from the middle, by where.
+    conts: HashMap<LLVMValueRef, (LLVMValueRef, Vec<LLVMValueRef>)>,
+    visits: HashMap<(u64, LLVMValueRef), u32>,
+    progress: u64,
+    slot_of: HashMap<ObjId, LLVMValueRef>,
+    loop_limit: u32,
 
     reach: HashMap<LLVMValueRef, Rc<Reach>>,
     insts: HashMap<LLVMBasicBlockRef, Rc<Vec<LLVMValueRef>>>,
@@ -133,51 +186,82 @@ struct Ev {
     budget: u64,
     residual: BTreeMap<String, u64>,
     aborted: BTreeMap<String, u64>,
-    ending: String,
+    endings: BTreeMap<String, u64>,
+    forks: u64,
+    merges: u64,
+    rloops: u64,
+    /// Calls of the functions watched, with what is known of their arguments.
+    calls: Vec<String>,
+    watch: Vec<String>,
 }
 
 const MAX_DEPTH: u32 = 400;
 
-pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>]) -> String {
+pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: Option<&[Vec<u8>]>) -> String {
     let ctx = LLVMGetModuleContext(m);
     let centry = std::ffi::CString::new(entry).unwrap();
     let f = LLVMGetNamedFunction(m, centry.as_ptr());
     if f.is_null() || LLVMCountBasicBlocks(f) == 0 {
         die(&format!("no definition of {entry} in the module"));
     }
-    if LLVMCountParams(f) < 2 {
+    // The C library's own entry takes the initial stack; anything else is
+    // taken to have main's arguments.
+    let from_start = LLVMCountParams(f) == 1;
+    if !from_start && LLVMCountParams(f) < 2 {
         die(&format!("{entry} takes no argument vector"));
     }
-    demote_entry(m, f);
+    demote(m);
 
-    // The guard: the real argument vector is the one evaluated here.
+    // The guard: the real arguments are the ones evaluated here.
     let mut text = format!(
         "target datalayout = \"{}\"\ntarget triple = \"{}\"\n",
         std::ffi::CStr::from_ptr(LLVMGetDataLayoutStr(m)).to_string_lossy(),
         std::ffi::CStr::from_ptr(LLVMGetTarget(m)).to_string_lossy()
     );
     text.push_str(
-        "define i1 @mix.streq(ptr %a, ptr %b) {\ne:\n  br label %l\nl:\n  %i = phi i64 [ 0, %e ], [ %n, %c ]\n  %pa = getelementptr i8, ptr %a, i64 %i\n  %pb = getelementptr i8, ptr %b, i64 %i\n  %ca = load i8, ptr %pa\n  %cb = load i8, ptr %pb\n  %eq = icmp eq i8 %ca, %cb\n  br i1 %eq, label %c, label %no\nc:\n  %z = icmp eq i8 %ca, 0\n  %n = add i64 %i, 1\n  br i1 %z, label %yes, label %l\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}\n",
+        "define i1 @mix.streq(ptr %a, ptr %b) {\ne:\n  %an = icmp eq ptr %a, null\n  br i1 %an, label %no, label %l\nl:\n  %i = phi i64 [ 0, %e ], [ %n, %c ]\n  %pa = getelementptr i8, ptr %a, i64 %i\n  %pb = getelementptr i8, ptr %b, i64 %i\n  %ca = load i8, ptr %pa\n  %cb = load i8, ptr %pb\n  %eq = icmp eq i8 %ca, %cb\n  br i1 %eq, label %c, label %no\nc:\n  %z = icmp eq i8 %ca, 0\n  %n = add i64 %i, 1\n  br i1 %z, label %yes, label %l\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}\n",
     );
-    for (i, a) in argv.iter().enumerate() {
+    let mut strings: Vec<&Vec<u8>> = argv.iter().collect();
+    if let Some(e) = envp {
+        strings.extend(e.iter());
+    }
+    for (i, a) in strings.iter().enumerate() {
         text.push_str(&format!(
             "@mix.arg{i} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n",
             a.len() + 1,
             ir::c_literal(a)
         ));
     }
-    let argc_bits = LLVMGetIntTypeWidth(LLVMTypeOf(LLVMGetParam(f, 0)));
+    // The vector checked is argv, its null, and (when the environment is
+    // given) the environment and its null, as they lie on the stack.
     text.push_str(&format!(
-        "define i1 @mix.guard(i{argc_bits} %argc, ptr %argv) {{\n  %c = icmp eq i{argc_bits} %argc, {}\n  br i1 %c, label %a0, label %no\n",
+        "define i1 @mix.guard(i64 %argc, ptr %argv) {{\n  %c = icmp eq i64 %argc, {}\n  br i1 %c, label %a0, label %no\n",
         argv.len()
     ));
-    for i in 0..argv.len() {
+    let mut label = 0;
+    let mut slot = 0;
+    for i in 0..strings.len() {
+        if i == argv.len() {
+            slot += 1;
+        }
         text.push_str(&format!(
-            "a{i}:\n  %p{i} = getelementptr ptr, ptr %argv, i64 {i}\n  %s{i} = load ptr, ptr %p{i}\n  %e{i} = call i1 @mix.streq(ptr %s{i}, ptr @mix.arg{i})\n  br i1 %e{i}, label %a{}, label %no\n",
-            i + 1
+            "a{label}:\n  %p{label} = getelementptr ptr, ptr %argv, i64 {slot}\n  %s{label} = load ptr, ptr %p{label}\n  %e{label} = call i1 @mix.streq(ptr %s{label}, ptr @mix.arg{i})\n  br i1 %e{label}, label %a{}, label %no\n",
+            label + 1
         ));
+        label += 1;
+        slot += 1;
     }
-    text.push_str(&format!("a{}:\n  ret i1 true\nno:\n  ret i1 false\n}}\n", argv.len()));
+    if envp.is_some() {
+        if strings.len() == argv.len() {
+            slot += 1;
+        }
+        text.push_str(&format!(
+            "a{label}:\n  %p{label} = getelementptr ptr, ptr %argv, i64 {slot}\n  %s{label} = load ptr, ptr %p{label}\n  %e{label} = icmp eq ptr %s{label}, null\n  br i1 %e{label}, label %a{}, label %no\n",
+            label + 1
+        ));
+        label += 1;
+    }
+    text.push_str(&format!("a{label}:\n  ret i1 true\nno:\n  ret i1 false\n}}\n"));
     ir::link_text(m, &text);
     let guard = LLVMGetNamedFunction(m, c"mix.guard".as_ptr());
     LLVMSetLinkage(guard, LLVMLinkage::LLVMInternalLinkage);
@@ -185,6 +269,8 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>]) -> Str
 
     let b = LLVMCreateBuilderInContext(ctx);
     let ab = LLVMCreateBuilderInContext(ctx);
+    let i64t = LLVMInt64TypeInContext(ctx);
+    let ptrt = LLVMPointerTypeInContext(ctx, 0);
     let old_entry = LLVMGetEntryBasicBlock(f);
     let entry0 = LLVMInsertBasicBlockInContext(ctx, old_entry, c"mix.entry".as_ptr());
     let trace = LLVMAppendBasicBlockInContext(ctx, f, c"mix.trace".as_ptr());
@@ -199,7 +285,18 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>]) -> Str
             slots.push(i);
         }
     }
-    let mut gargs = [LLVMGetParam(f, 0), LLVMGetParam(f, 1)];
+    // Where the argument count and vector are, as run-time values.
+    let (rt_argc, rt_argv) = if from_start {
+        let p = LLVMGetParam(f, 0);
+        let argc = LLVMBuildLoad2(ab, i64t, p, c"".as_ptr());
+        let mut one = [LLVMConstInt(i64t, 1, 0)];
+        (argc, LLVMBuildGEP2(ab, ptrt, p, one.as_mut_ptr(), 1, c"".as_ptr()))
+    } else {
+        let argc = LLVMGetParam(f, 0);
+        let wide = if LLVMGetIntTypeWidth(LLVMTypeOf(argc)) < 64 { LLVMBuildSExt(ab, argc, i64t, c"".as_ptr()) } else { argc };
+        (wide, LLVMGetParam(f, 1))
+    };
+    let mut gargs = [rt_argc, rt_argv];
     let ok = LLVMBuildCall2(ab, LLVMGlobalGetValueType(guard), guard, gargs.as_mut_ptr(), 2, c"".as_ptr());
     LLVMBuildCondBr(ab, ok, trace, old_entry);
     LLVMPositionBuilderBefore(ab, ok);
@@ -212,19 +309,27 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>]) -> Str
         b,
         ab,
         i8t: LLVMInt8TypeInContext(ctx),
-        i64t: LLVMInt64TypeInContext(ctx),
-        ptrt: LLVMPointerTypeInContext(ctx, 0),
-        trace,
+        i64t,
+        ptrt,
+        f,
+        cur: trace,
+        blocks: vec![trace],
+        active: Vec::new(),
+        next_act: 0,
+        ipdoms: HashMap::new(),
+        loops: HashMap::new(),
+        rt_override: HashMap::new(),
         gid: HashMap::new(),
         gval: HashMap::new(),
         next_id: 1,
-        writable: Vec::new(),
-        objs: HashMap::new(),
-        dirty_ids: Vec::new(),
-        escaped_ids: Vec::new(),
-        all_escaped: false,
-        journal: Vec::new(),
-        speculating: 0,
+        indirect: Vec::new(),
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false },
+        touched: Vec::new(),
+        conts: HashMap::new(),
+        visits: HashMap::new(),
+        loop_limit: std::env::var("MIX_LOOP_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000_000),
+        slot_of: HashMap::new(),
+        progress: std::env::var("MIX_PROGRESS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
         reach: HashMap::new(),
         insts: HashMap::new(),
         k_noreturn: ir::attr_kind("noreturn"),
@@ -233,39 +338,70 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>]) -> Str
         budget: std::env::var("MIX_BUDGET").ok().and_then(|s| s.parse().ok()).unwrap_or(200_000_000),
         residual: BTreeMap::new(),
         aborted: BTreeMap::new(),
-        ending: String::new(),
+        endings: BTreeMap::new(),
+        forks: 0,
+        merges: 0,
+        rloops: 0,
+        calls: Vec::new(),
+        watch: std::env::var("MIX_WATCH").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
     };
-    for g in ir::globals(m) {
-        if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
-            ev.writable.push(g);
-        }
+    ev.find_indirect();
+    if !from_start {
+        ev.before_entry(f);
     }
-    ev.before_entry(f);
 
-    // The arguments: the vector and its strings, as the guard found them.
-    let mut env: HashMap<LLVMValueRef, V> = HashMap::new();
-    let argc_ty = LLVMTypeOf(LLVMGetParam(f, 0));
-    env.insert(LLVMGetParam(f, 0), V::C(LLVMConstInt(argc_ty, argv.len() as u64, 0)));
-    let vec_id = ev.fresh();
+    // The argument vector and its strings, as the guard found them.
+    let mut env: Env = HashMap::new();
     let mut vec_bytes = Vec::new();
-    for (i, a) in argv.iter().enumerate() {
-        let mut idx = [LLVMConstInt(ev.i64t, i as u64, 0)];
-        let slot = LLVMBuildGEP2(b, ev.ptrt, LLVMGetParam(f, 1), idx.as_mut_ptr(), 1, c"".as_ptr());
-        let s = LLVMBuildLoad2(b, ev.ptrt, slot, c"".as_ptr());
+    if from_start {
+        vec_bytes.extend((argv.len() as u64).to_le_bytes().map(B::K));
+    }
+    let mut slot = 0u64;
+    let add_string = |ev: &mut Ev, bytes: &[u8], slot: u64, escaped: bool, vec_bytes: &mut Vec<B>| {
+        let mut idx = [LLVMConstInt(ev.i64t, slot, 0)];
+        let at = LLVMBuildGEP2(b, ev.ptrt, rt_argv, idx.as_mut_ptr(), 1, c"".as_ptr());
+        let s = LLVMBuildLoad2(b, ev.ptrt, at, c"".as_ptr());
         let id = ev.fresh();
-        let mut bytes: Vec<B> = a.iter().map(|&c| B::K(c)).collect();
-        bytes.push(B::K(0));
-        // The C library keeps the program's name: a pointer to the first.
-        ev.insert(id, Obj::new(Kind::Arg, bytes, s, 1, i == 0));
+        let mut obj: Vec<B> = bytes.iter().map(|&c| B::K(c)).collect();
+        obj.push(B::K(0));
+        ev.insert(id, Obj::new(Kind::Arg, obj, s, 1, escaped));
         for k in 0..8 {
             vec_bytes.push(B::P(id, 0, k));
         }
+    };
+    for a in argv {
+        add_string(&mut ev, a, slot, false, &mut vec_bytes);
+        slot += 1;
     }
     vec_bytes.extend([B::K(0); 8]);
-    ev.insert(vec_id, Obj::new(Kind::Arg, vec_bytes, LLVMGetParam(f, 1), 8, false));
-    env.insert(LLVMGetParam(f, 1), V::P(vec_id, 0));
-    for i in 2..LLVMCountParams(f) {
-        env.insert(LLVMGetParam(f, i), V::R(LLVMGetParam(f, i)));
+    slot += 1;
+    match envp {
+        Some(e) => {
+            for a in e {
+                add_string(&mut ev, a, slot, false, &mut vec_bytes);
+                slot += 1;
+            }
+            vec_bytes.extend([B::K(0); 8]);
+        }
+        None => {}
+    }
+    if from_start {
+        // The rest of the initial stack is the running machine's.
+        vec_bytes.extend([B::U; 4096]);
+    }
+    let vec_id = ev.fresh();
+    if from_start {
+        let p = LLVMGetParam(f, 0);
+        ev.insert(vec_id, Obj::new(Kind::Arg, vec_bytes, p, 8, false));
+        env.insert(p, V::P(vec_id, 0));
+    } else {
+        ev.insert(vec_id, Obj::new(Kind::Arg, vec_bytes, LLVMGetParam(f, 1), 8, false));
+        let argc_ty = LLVMTypeOf(LLVMGetParam(f, 0));
+        env.insert(LLVMGetParam(f, 0), V::C(LLVMConstInt(argc_ty, argv.len() as u64, 0)));
+        env.insert(LLVMGetParam(f, 1), V::P(vec_id, 0));
+        for i in 2..LLVMCountParams(f) {
+            env.insert(LLVMGetParam(f, i), V::R(LLVMGetParam(f, i)));
+        }
     }
     for s in slots {
         let size = LLVMABISizeOfType(ev.td, LLVMGetAllocatedType(s))
@@ -278,50 +414,47 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>]) -> Str
     match ev.run(f, env, 0) {
         Ok(_) | Err(Stop::Halt) => {}
         Err(Stop::Abort(why)) => die(&format!("internal: abort left the entry: {why}")),
+        Err(Stop::Loop(..)) => die("internal: a loop left the entry"),
     }
     LLVMDisposeBuilder(b);
     LLVMDisposeBuilder(ab);
 
+    let left: usize = ev.blocks.iter().map(|&b| ir::instructions(b).len()).sum();
     let mut report = format!(
-        "mix: {} instructions evaluated, {} left in the trace\nmix: the trace ends: {}\n",
+        "mix: {} instructions evaluated, {} left in the trace ({} blocks, {} run-time branches, {} merges, {} loops left as loops)\n",
         ev.steps,
-        ir::instructions(trace).len(),
-        ev.ending
+        left,
+        ev.blocks.len(),
+        ev.forks,
+        ev.merges,
+        ev.rloops
     );
+    for (how, n) in &ev.endings {
+        report.push_str(&format!("mix: a path ends: {how} ({n})\n"));
+    }
     for (name, n) in &ev.residual {
         report.push_str(&format!("mix: call left in place: {name} ({n})\n"));
     }
     for (why, n) in &ev.aborted {
         report.push_str(&format!("mix: not evaluated: {why} ({n})\n"));
     }
+    for c in &ev.calls {
+        report.push_str(&format!("mix: call: {c}\n"));
+    }
     report
 }
 
-/// Give every value of the entry function that lives across blocks a stack
-/// slot, so that the original blocks can be entered from the trace with
-/// nothing but memory to hand over.
-unsafe fn demote_entry(m: LLVMModuleRef, f: LLVMValueRef) {
+/// Give every value that lives across blocks a stack slot, in every
+/// function. Blocks can then be entered from the trace, and loops copied
+/// into it, with nothing but memory to hand over.
+unsafe fn demote(m: LLVMModuleRef) {
     let optnone = ir::attr_kind("optnone");
-    let noinline = ir::attr_kind("noinline");
-    let ctx = LLVMGetModuleContext(m);
-    let idx = llvm_sys::LLVMAttributeFunctionIndex;
-    let mut marked = Vec::new();
     for g in ir::functions(m) {
-        if g == f || LLVMCountBasicBlocks(g) == 0 || ir::has_fn_attr(g, optnone) {
-            continue;
+        if ir::has_fn_attr(g, optnone) {
+            LLVMRemoveEnumAttributeAtIndex(g, llvm_sys::LLVMAttributeFunctionIndex, optnone);
         }
-        let had_noinline = ir::has_fn_attr(g, noinline);
-        LLVMAddAttributeAtIndex(g, idx, LLVMCreateEnumAttribute(ctx, optnone, 0));
-        LLVMAddAttributeAtIndex(g, idx, LLVMCreateEnumAttribute(ctx, noinline, 0));
-        marked.push((g, had_noinline));
     }
     ir::run_passes(m, "function(reg2mem)");
-    for (g, had_noinline) in marked {
-        LLVMRemoveEnumAttributeAtIndex(g, idx, optnone);
-        if !had_noinline {
-            LLVMRemoveEnumAttributeAtIndex(g, idx, noinline);
-        }
-    }
 }
 
 impl Obj {
@@ -383,86 +516,47 @@ impl Ev {
         self.next_id
     }
 
-    // ---- the journal -------------------------------------------------
+    // ---- the state -----------------------------------------------------
+
+    fn touch(&mut self, id: ObjId) {
+        if let Some(t) = self.touched.last_mut() {
+            t.insert(id);
+        }
+    }
 
     fn insert(&mut self, id: ObjId, o: Obj) {
         if o.escaped {
-            self.escaped_ids.push(id);
+            self.st.escaped.insert(id);
         }
-        let old = self.objs.insert(id, o);
-        if self.speculating > 0 {
-            self.journal.push(Undo::Whole(id, old.map(Box::new)));
+        if o.any_dirty {
+            self.st.dirty.insert(id);
         }
+        self.st.objs.insert(id, Rc::new(o));
+        self.touch(id);
     }
 
     fn remove(&mut self, id: ObjId) {
-        let old = self.objs.remove(&id);
-        if self.speculating > 0 {
-            self.journal.push(Undo::Whole(id, old.map(Box::new)));
-        }
+        self.st.objs.remove(&id);
+        self.st.dirty.remove(&id);
+        self.st.escaped.remove(&id);
+        self.touch(id);
     }
 
-    /// The object, about to be changed in some way other than a write of
-    /// bytes.
-    fn whole(&mut self, id: ObjId) -> &mut Obj {
-        if self.speculating > 0 {
-            let old = self.objs.get(&id).cloned().map(Box::new);
-            self.journal.push(Undo::Whole(id, old));
-        }
-        self.objs.get_mut(&id).unwrap()
+    fn obj_mut(&mut self, id: ObjId) -> &mut Obj {
+        self.touch(id);
+        Rc::make_mut(self.st.objs.get_mut(&id).unwrap())
     }
 
     fn write(&mut self, id: ObjId, off: usize, new: &[B], dirty: bool) {
-        let spec = self.speculating > 0;
-        let o = self.objs.get_mut(&id).unwrap();
-        if spec {
-            self.journal.push(Undo::Bytes(
-                id,
-                off,
-                o.bytes[off..off + new.len()].to_vec(),
-                o.dirty[off..off + new.len()].to_vec(),
-                o.any_dirty,
-            ));
-        }
+        let o = self.obj_mut(id);
         o.bytes[off..off + new.len()].copy_from_slice(new);
         for d in &mut o.dirty[off..off + new.len()] {
             *d = dirty;
         }
         o.all_unknown = false;
-        if dirty && !o.any_dirty {
+        if dirty {
             o.any_dirty = true;
-            self.dirty_ids.push(id);
-        }
-    }
-
-    fn rollback(&mut self, mark: usize) {
-        while self.journal.len() > mark {
-            match self.journal.pop().unwrap() {
-                Undo::Bytes(id, off, bytes, dirty, any) => {
-                    if let Some(o) = self.objs.get_mut(&id) {
-                        o.bytes[off..off + bytes.len()].copy_from_slice(&bytes);
-                        o.dirty[off..off + dirty.len()].copy_from_slice(&dirty);
-                        o.any_dirty = any;
-                        if any {
-                            self.dirty_ids.push(id);
-                        }
-                    }
-                }
-                Undo::Whole(id, old) => match old {
-                    Some(o) => {
-                        if o.any_dirty {
-                            self.dirty_ids.push(id);
-                        }
-                        if o.escaped {
-                            self.escaped_ids.push(id);
-                        }
-                        self.objs.insert(id, *o);
-                    }
-                    None => {
-                        self.objs.remove(&id);
-                    }
-                },
-            }
+            self.st.dirty.insert(id);
         }
     }
 
@@ -481,7 +575,7 @@ impl Ev {
     /// Make sure the object exists; a global is built from its initializer
     /// the first time it is touched.
     unsafe fn ensure(&mut self, id: ObjId) -> Res<()> {
-        if let Some(o) = self.objs.get(&id) {
+        if let Some(o) = self.st.objs.get(&id) {
             return if o.dead { abort("use of an object after its end") } else { Ok(()) };
         }
         let Some(&g) = self.gval.get(&id) else {
@@ -683,22 +777,39 @@ impl Ev {
         }
     }
 
-    /// The globals a function and everything it calls can name. `indirect`
-    /// says what a call through a pointer may reach: everything, or (for
-    /// the code that runs before the entry) nothing more.
-    unsafe fn closure(&mut self, roots: &[LLVMValueRef], skip: LLVMValueRef, indirect_all: bool) -> Reach {
+    /// A call through a pointer may reach any function whose address is
+    /// taken somewhere.
+    unsafe fn find_indirect(&mut self) {
+        for f in ir::functions(self.m) {
+            let mut u = LLVMGetFirstUse(f);
+            let mut taken = false;
+            while !u.is_null() {
+                let user = LLVMGetUser(u);
+                let direct = !LLVMIsACallInst(user).is_null()
+                    && LLVMGetCalledValue(user) == f
+                    && (0..LLVMGetNumArgOperands(user)).all(|k| LLVMGetOperand(user, k) != f);
+                if !direct {
+                    taken = true;
+                    break;
+                }
+                u = LLVMGetNextUse(u);
+            }
+            if taken && LLVMCountBasicBlocks(f) > 0 {
+                self.indirect.push(f);
+            }
+        }
+    }
+
+    /// The globals a function and everything it calls directly can name,
+    /// and whether it calls through a pointer. Code outside the module
+    /// (assembly) is taken to write only what its arguments point to.
+    unsafe fn closure(&mut self, roots: &[LLVMValueRef], skip: LLVMValueRef) -> Reach {
         let mut globals = HashSet::new();
         let mut seen = HashSet::new();
         let mut work: Vec<LLVMValueRef> = roots.to_vec();
         let mut all = false;
         while let Some(f) = work.pop() {
             if f == skip || !seen.insert(f) {
-                continue;
-            }
-            if LLVMCountBasicBlocks(f) == 0 {
-                if LLVMGetIntrinsicID(f) == 0 && indirect_all {
-                    all = true;
-                }
                 continue;
             }
             for bb in ir::blocks(f) {
@@ -708,7 +819,6 @@ impl Ev {
                         if LLVMIsAFunction(callee).is_null()
                             && LLVMIsAInlineAsm(callee).is_null()
                             && LLVMIsAGlobalAlias(callee).is_null()
-                            && indirect_all
                         {
                             all = true;
                         }
@@ -729,7 +839,7 @@ impl Ev {
         if let Some(r) = self.reach.get(&f) {
             return r.clone();
         }
-        let r = Rc::new(self.closure(&[f], std::ptr::null_mut(), true));
+        let r = Rc::new(self.closure(&[f], std::ptr::null_mut()));
         self.reach.insert(f, r.clone());
         r
     }
@@ -754,7 +864,7 @@ impl Ev {
             let mut g = HashSet::new();
             self.collect(LLVMGetInitializer(ctors), &mut g, &mut roots);
         }
-        let r = self.closure(&roots, entry, false);
+        let r = self.closure(&roots, entry);
         for g in r.globals {
             if LLVMIsGlobalConstant(g) != 0 || LLVMIsThreadLocal(g) != 0 {
                 continue;
@@ -775,7 +885,7 @@ impl Ev {
         let mut work = vec![id];
         while let Some(id) = work.pop() {
             self.ensure(id)?;
-            let o = &self.objs[&id];
+            let o = &self.st.objs[&id];
             if o.escaped || o.read_only && o.kind == Kind::Global && false {
                 continue;
             }
@@ -790,30 +900,43 @@ impl Ev {
             if o.rt.is_null() {
                 self.materialize(id);
             }
-            self.whole(id).escaped = true;
-            self.escaped_ids.push(id);
+            self.obj_mut(id).escaped = true;
+            self.st.escaped.insert(id);
         }
         Ok(())
     }
 
     unsafe fn materialize(&mut self, id: ObjId) {
-        let size = self.objs[&id].bytes.len() as u64;
-        let align = self.objs[&id].align;
-        let a = LLVMBuildArrayAlloca(self.ab, self.i8t, LLVMConstInt(self.i64t, size.max(1), 0), c"mix.slot".as_ptr());
-        LLVMSetAlignment(a, align);
-        let o = self.whole(id);
+        let size = self.st.objs[&id].bytes.len();
+        let align = self.st.objs[&id].align;
+        // One slot per object, whichever arm of a branch asks first.
+        let a = match self.slot_of.get(&id) {
+            Some(&a) => a,
+            None => {
+                let a = self.new_slot(size, align);
+                self.slot_of.insert(id, a);
+                a
+            }
+        };
+        let o = self.obj_mut(id);
         o.rt = a;
         if o.any_dirty {
-            self.dirty_ids.push(id);
+            self.st.dirty.insert(id);
         }
     }
 
     /// The object's address in the running program.
     unsafe fn address(&mut self, id: ObjId, off: i64) -> LLVMValueRef {
-        if self.objs[&id].rt.is_null() {
-            self.materialize(id);
-        }
-        let base = self.objs[&id].rt;
+        let base = if let Some(&rt) = self.rt_override.get(&id) {
+            rt
+        } else {
+            match self.st.objs.get(&id) {
+                None => return LLVMGetUndef(self.ptrt),
+                Some(o) if o.rt.is_null() => self.materialize(id),
+                _ => {}
+            }
+            self.st.objs[&id].rt
+        };
         if off == 0 {
             return base;
         }
@@ -823,13 +946,22 @@ impl Ev {
 
     /// Write the object's dirty bytes into the running program's memory.
     unsafe fn flush(&mut self, id: ObjId) {
-        let Some(o) = self.objs.get(&id) else { return };
+        let Some(o) = self.st.objs.get(&id) else { return };
         if !o.any_dirty || !o.visible() || o.dead {
             return;
         }
         let bytes = o.bytes.clone();
         let dirty = o.dirty.clone();
         let exposes = o.escaped || o.kind == Kind::Global;
+        self.emit_bytes(id, &bytes, &dirty, exposes);
+        let o = self.obj_mut(id);
+        o.dirty.fill(false);
+        o.any_dirty = false;
+        self.st.dirty.remove(&id);
+    }
+
+    /// Emit stores for the bytes marked.
+    unsafe fn emit_bytes(&mut self, id: ObjId, bytes: &[B], dirty: &[bool], exposes: bool) {
         let n = bytes.len();
         let mut i = 0;
         while i < n {
@@ -897,9 +1029,6 @@ impl Ev {
                 B::U | B::Undef => i += 1,
             }
         }
-        let o = self.whole(id);
-        o.dirty.fill(false);
-        o.any_dirty = false;
     }
 
     unsafe fn store_byte_of(&mut self, wide: LLVMValueRef, k: u8, id: ObjId, at: usize) {
@@ -913,53 +1042,91 @@ impl Ev {
     unsafe fn flush_all(&mut self) {
         // Writing a pointer out can give a stack slot its address, and
         // with it new dirty bytes: go round until nothing is left.
-        while !self.dirty_ids.is_empty() {
-            let ids = std::mem::take(&mut self.dirty_ids);
-            for id in ids {
-                self.flush(id);
-            }
+        while let Some(id) = self.st.dirty.get_min().copied() {
+            self.st.dirty.remove(&id);
+            self.flush(id);
         }
     }
 
-    /// Everything code that is not evaluated could have written is unknown
-    /// from here on.
+    /// What code that is not evaluated could have written, given what it
+    /// starts from, is unknown from here on. It can follow the pointers it
+    /// finds; where it finds bytes the model does not know, they may point
+    /// to anything whose address has left the model.
+    unsafe fn havoc_from(&mut self, roots: Vec<ObjId>) {
+        let mut seen: HashSet<ObjId> = HashSet::new();
+        let mut work = roots;
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(o) = self.st.objs.get(&id) else { continue };
+            if o.kind == Kind::Func || o.dead {
+                continue;
+            }
+            if o.all_unknown {
+                return self.havoc();
+            }
+            for b in &o.bytes {
+                match b {
+                    B::P(t, _, 0) => work.push(*t),
+                    B::U | B::R(..) => return self.havoc(),
+                    _ => {}
+                }
+            }
+        }
+        for id in seen {
+            let Some(o) = self.st.objs.get(&id) else { continue };
+            if o.read_only || o.dead || o.kind == Kind::Func || o.bytes.is_empty() {
+                continue;
+            }
+            let o = self.obj_mut(id);
+            o.bytes.fill(B::U);
+            o.dirty.fill(false);
+            o.any_dirty = false;
+            o.all_unknown = true;
+            self.st.dirty.remove(&id);
+        }
+    }
+
+    /// Everything whose address has left the model is unknown from here on.
     unsafe fn havoc(&mut self) {
-        let mut ids = std::mem::take(&mut self.escaped_ids);
-        ids.sort_unstable();
-        ids.dedup();
-        for &id in &ids {
-            let Some(o) = self.objs.get(&id) else { continue };
+        let ids: Vec<ObjId> = self.st.escaped.iter().copied().collect();
+        for id in ids {
+            let Some(o) = self.st.objs.get(&id) else {
+                self.st.escaped.remove(&id);
+                continue;
+            };
             if !o.escaped || o.all_unknown || o.read_only || o.dead || o.kind == Kind::Func {
                 continue;
             }
-            let o = self.whole(id);
+            let o = self.obj_mut(id);
             o.bytes.fill(B::U);
             o.dirty.fill(false);
             o.any_dirty = false;
             o.all_unknown = true;
         }
-        self.escaped_ids = ids;
     }
 
     unsafe fn escape_reach(&mut self, r: Option<Rc<Reach>>) -> Res<()> {
         let all = r.as_ref().map(|r| r.all).unwrap_or(true);
-        if all {
-            if !self.all_escaped {
-                for g in self.writable.clone() {
-                    let id = self.global_id(g);
-                    self.escape(id)?;
-                }
-                // Not journalled: a rolled-back call leaves the globals
-                // escaped, which only loses knowledge.
-                self.all_escaped = true;
-            }
-        } else if let Some(r) = r {
+        if let Some(r) = r {
             for &g in &r.globals {
                 if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
                     let id = self.global_id(g);
                     self.escape(id)?;
                 }
             }
+        }
+        if all && !self.st.all_escaped {
+            let roots = self.indirect.clone();
+            let r = self.closure(&roots, std::ptr::null_mut());
+            for g in r.globals {
+                if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
+                    let id = self.global_id(g);
+                    self.escape(id)?;
+                }
+            }
+            self.st.all_escaped = true;
         }
         Ok(())
     }
@@ -1039,7 +1206,7 @@ impl Ev {
 
     unsafe fn check(&mut self, id: ObjId, off: i64, size: usize) -> Res<()> {
         self.ensure(id)?;
-        let o = &self.objs[&id];
+        let o = &self.st.objs[&id];
         if o.kind == Kind::Func || off < 0 || off as usize + size > o.bytes.len() {
             return abort("access outside an object");
         }
@@ -1050,7 +1217,7 @@ impl Ev {
         let size = LLVMStoreSizeOfType(self.td, ty) as usize;
         self.check(id, off, size)?;
         let at = off as usize;
-        let bytes = &self.objs[&id].bytes[at..at + size];
+        let bytes = &self.st.objs[&id].bytes[at..at + size];
         let kind = LLVMGetTypeKind(ty);
         if bytes.iter().all(|b| matches!(b, B::K(_) | B::Undef)) && size <= 16 {
             if bytes.iter().all(|b| *b == B::Undef) {
@@ -1098,7 +1265,7 @@ impl Ev {
         let a = self.address(id, off);
         let l = LLVMBuildLoad2(self.b, ty, a, c"".as_ptr());
         LLVMSetAlignment(l, 1);
-        if size <= 255 && self.objs[&id].visible() {
+        if size <= 255 && self.st.objs[&id].visible() {
             let new: Vec<B> = (0..size).map(|k| B::R(l, k as u8, size as u8)).collect();
             self.write(id, at, &new, false);
         }
@@ -1108,7 +1275,7 @@ impl Ev {
     unsafe fn store(&mut self, id: ObjId, off: i64, v: V, ty: LLVMTypeRef) -> Res<()> {
         let size = LLVMStoreSizeOfType(self.td, ty) as usize;
         self.check(id, off, size)?;
-        if self.objs[&id].read_only {
+        if self.st.objs[&id].read_only {
             return abort("write to a constant");
         }
         let at = off as usize;
@@ -1116,7 +1283,7 @@ impl Ev {
             V::P(t, o) if size == 8 => {
                 let new: Vec<B> = (0..8).map(|k| B::P(t, o, k)).collect();
                 self.write(id, at, &new, true);
-                let target = &self.objs[&id];
+                let target = &self.st.objs[&id];
                 if target.escaped || target.kind == Kind::Global {
                     self.escape(t)?;
                 }
@@ -1138,7 +1305,7 @@ impl Ev {
                 }
                 if size <= 255 {
                     let new: Vec<B> = (0..size).map(|k| B::R(val, k as u8, size as u8)).collect();
-                    if self.objs[&id].visible() {
+                    if self.st.objs[&id].visible() {
                         let a = self.address(id, off);
                         let s = LLVMBuildStore(self.b, val, a);
                         LLVMSetAlignment(s, 1);
@@ -1172,74 +1339,165 @@ impl Ev {
         v
     }
 
-    unsafe fn run(&mut self, f: LLVMValueRef, mut env: HashMap<LLVMValueRef, V>, depth: u32) -> Res<Option<V>> {
+    unsafe fn run(&mut self, f: LLVMValueRef, mut env: Env, depth: u32) -> Res<Option<V>> {
         let mut bb = LLVMGetEntryBasicBlock(f);
         if depth == 0 {
             // The entry block is the guard now; the body starts after it.
             bb = LLVMGetNextBasicBlock(bb);
         }
-        let mut prev: LLVMBasicBlockRef = std::ptr::null_mut();
         let mut slots: Vec<ObjId> = Vec::new();
+        self.next_act += 1;
+        let act = self.next_act;
+        match self.run_blocks(f, &mut env, bb, std::ptr::null_mut(), None, depth, &mut slots, act)? {
+            End::Ret(v) => {
+                for id in slots {
+                    if self.st.objs.get(&id).map(|o| o.rt.is_null()).unwrap_or(false) {
+                        self.remove(id);
+                    }
+                }
+                Ok(v)
+            }
+            End::Reached => unreachable!(),
+        }
+    }
+
+    unsafe fn apply_phis(&mut self, bb: LLVMBasicBlockRef, prev: LLVMBasicBlockRef, env: &mut Env) -> Res<usize> {
+        let insts = self.insts_of(bb);
+        let mut phis = Vec::new();
+        for &i in insts.iter() {
+            if LLVMGetInstructionOpcode(i) != LLVMOpcode::LLVMPHI {
+                break;
+            }
+            let k = (0..LLVMCountIncoming(i)).find(|&k| LLVMGetIncomingBlock(i, k) == prev);
+            let Some(k) = k else { return abort("phi without the edge taken") };
+            phis.push((i, self.opnd(env, LLVMGetIncomingValue(i, k))));
+        }
+        let n = phis.len();
+        env.extend(phis);
+        Ok(n)
+    }
+
+    /// Evaluate from `bb` until the function returns or `stop` is entered.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_blocks(
+        &mut self,
+        f: LLVMValueRef,
+        env: &mut Env,
+        mut bb: LLVMBasicBlockRef,
+        mut prev: LLVMBasicBlockRef,
+        stop: Option<LLVMBasicBlockRef>,
+        depth: u32,
+        slots: &mut Vec<ObjId>,
+        act: u64,
+    ) -> Res<End> {
+        let mut phis_done = false;
         loop {
             let insts = self.insts_of(bb);
-            let mut phis = Vec::new();
-            for &i in insts.iter() {
-                if LLVMGetInstructionOpcode(i) != LLVMOpcode::LLVMPHI {
-                    break;
-                }
-                let k = (0..LLVMCountIncoming(i)).find(|&k| LLVMGetIncomingBlock(i, k) == prev);
-                let Some(k) = k else { return abort("phi without the edge taken") };
-                phis.push((i, self.opnd(&env, LLVMGetIncomingValue(i, k))));
-            }
-            let first = phis.len();
-            env.extend(phis);
+            let first = if phis_done {
+                insts.iter().take_while(|&&i| LLVMGetInstructionOpcode(i) == LLVMOpcode::LLVMPHI).count()
+            } else {
+                self.apply_phis(bb, prev, env)?
+            };
+            phis_done = false;
             let mut next = None;
             for (n, &i) in insts.iter().enumerate().skip(first) {
                 self.steps += 1;
+                if self.progress > 0 && self.steps % self.progress == 0 {
+                    eprintln!(
+                        "mix: {} steps, in {} at depth {}, {} branches open, {} trace blocks, {} objects, {} forks, {} loops, {} rests",
+                        self.steps,
+                        ir::name(f),
+                        depth,
+                        self.active.len(),
+                        self.blocks.len(),
+                        self.st.objs.len(),
+                        self.forks,
+                        self.rloops,
+                        self.conts.len()
+                    );
+                }
                 let r = if self.steps > self.budget {
                     abort("the evaluation budget is spent")
                 } else {
-                    self.step(i, &mut env, depth, &mut slots)
+                    let mut flow = self.step(i, env, depth, slots);
+                    if let Ok(Flow::Jump(_)) = flow {
+                        // A loop that goes round this often stays a loop.
+                        let seen = self.visits.entry((act, i)).or_default();
+                        *seen += 1;
+                        if *seen > self.loop_limit && !self.loops_of(f, bb).is_empty() {
+                            flow = Ok(Flow::Long);
+                        }
+                    }
+                    let long = matches!(flow, Ok(Flow::Long));
+                    match flow {
+                        Ok(Flow::Fork) | Ok(Flow::Long) => match self.fork(f, i, env, bb, depth, slots, act, long) {
+                            Ok(Joined::At(j)) => {
+                                // The arms met again; go on from there.
+                                if Some(j) == stop {
+                                    return Ok(End::Reached);
+                                }
+                                phis_done = true;
+                                Ok(Flow::Jump(j))
+                            }
+                            Ok(Joined::Ret(v)) => Ok(Flow::Ret(v)),
+                            Err(e) => Err(e),
+                        },
+                        other => other,
+                    }
                 };
                 match r {
                     Ok(Flow::Next) => {}
+                    Ok(Flow::Fork) => unreachable!(),
                     Ok(Flow::Jump(b)) => {
                         next = Some(b);
                         break;
                     }
+                    Ok(Flow::Long) => unreachable!(),
                     Ok(Flow::Ret(v)) => {
                         if depth == 0 {
                             self.flush_all();
                             match v {
-                                Some(v) => LLVMBuildRet(self.b, self.mat(v, LLVMTypeOf(LLVMGetOperand(i, 0)))),
+                                Some(v) => LLVMBuildRet(self.b, self.mat(v, LLVMGetReturnType(LLVMGlobalGetValueType(f)))),
                                 None => LLVMBuildRetVoid(self.b),
                             };
-                            self.ending = "the entry returns".to_string();
+                            *self.endings.entry("the entry returns".to_string()).or_default() += 1;
                             return Err(Stop::Halt);
                         }
-                        for id in slots {
-                            if self.objs.get(&id).map(|o| o.rt.is_null()).unwrap_or(false) {
-                                self.remove(id);
-                            }
-                        }
-                        return Ok(v);
+                        return Ok(End::Ret(v));
                     }
                     Err(Stop::Abort(why)) if depth == 0 => {
-                        self.hand_over(&insts[n..], &mut env)?;
-                        self.ending = format!("hands over to the original code in {}: {why}", ir::name(f));
+                        self.hand_over(&insts[n..], env)?;
+                        *self.endings.entry(format!("hands over to the original code: {why}")).or_default() += 1;
                         return Err(Stop::Halt);
+                    }
+                    Err(Stop::Abort(why)) => {
+                        // The rest of this call runs as it was written.
+                        *self.aborted.entry(format!("{}: {why}", ir::name(f))).or_default() += 1;
+                        let v = self.finish(f, &insts, n, env);
+                        return Ok(End::Ret(v));
                     }
                     Err(e) => return Err(e),
                 }
             }
+            let next = next.expect("block without a terminator");
+            if phis_done {
+                // Arrived by a merge: the phis are in `env` already.
+                prev = std::ptr::null_mut();
+                bb = next;
+                continue;
+            }
+            if Some(next) == stop {
+                self.apply_phis(next, bb, env)?;
+                return Ok(End::Reached);
+            }
             prev = bb;
-            bb = next.expect("block without a terminator");
+            bb = next;
         }
     }
 
     /// Leave the trace: write memory out, emit the rest of the block as it
     /// stands, and let its terminator enter the original blocks.
-    unsafe fn hand_over(&mut self, rest: &[LLVMValueRef], env: &mut HashMap<LLVMValueRef, V>) -> Res<()> {
+    unsafe fn hand_over(&mut self, rest: &[LLVMValueRef], env: &mut Env) -> Res<()> {
         self.flush_all();
         for &i in rest {
             let c = self.emit(i, env, true)?;
@@ -1258,15 +1516,22 @@ impl Ev {
                     return Ok(Flow::Jump(LLVMValueAsBasicBlock(LLVMGetOperand(i, 0))));
                 }
                 let c = self.opnd(env, LLVMGetCondition(i));
+                if LLVMGetSuccessor(i, 0) == LLVMGetSuccessor(i, 1) {
+                    return Ok(Flow::Jump(LLVMGetSuccessor(i, 0)));
+                }
                 return match const_int(c) {
                     Some(c) => Ok(Flow::Jump(LLVMGetSuccessor(i, if c != 0 { 0 } else { 1 }))),
-                    None => abort("a branch on a value known only when the program runs"),
+                    None if matches!(c, V::C(_)) => abort("a branch on an undefined value"),
+                    None => Ok(Flow::Fork),
                 };
             }
             LLVMSwitch => {
                 let c = self.opnd(env, LLVMGetOperand(i, 0));
                 let Some(c) = const_int(c) else {
-                    return abort("a switch on a value known only when the program runs");
+                    if matches!(c, V::C(_)) {
+                        return abort("a switch on an undefined value");
+                    }
+                    return Ok(Flow::Fork);
                 };
                 let mut dest = LLVMGetSwitchDefaultDest(i);
                 let n = LLVMGetNumOperands(i) as u32;
@@ -1287,7 +1552,11 @@ impl Ev {
                     Some(self.opnd(env, LLVMGetOperand(i, 0)))
                 }));
             }
-            LLVMUnreachable => return abort("reaches code marked unreachable"),
+            LLVMUnreachable => {
+                LLVMBuildUnreachable(self.b);
+                *self.endings.entry("reaches code marked unreachable".to_string()).or_default() += 1;
+                return Err(Stop::Halt);
+            }
             LLVMAlloca => {
                 if depth == 0 {
                     return abort("a stack slot of run-time size in the entry");
@@ -1370,7 +1639,7 @@ impl Ev {
                 }
                 (V::P(id, off), k @ V::C(_)) if op == LLVMAnd => {
                     self.ensure(id)?;
-                    let align = self.objs[&id].align as u64;
+                    let align = self.st.objs[&id].align as u64;
                     if let Some(mask) = const_int(k) {
                         if mask < align {
                             return Ok(V::C(LLVMConstInt(ty, off as u64 & mask, 0)));
@@ -1469,7 +1738,26 @@ impl Ev {
         let void = LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMVoidTypeKind;
         let ret = |c: LLVMValueRef| if void { None } else { Some(V::R(c)) };
         if !LLVMIsAInlineAsm(callee).is_null() {
-            let c = self.leave(i, env, Some(Rc::new(Reach { globals: Vec::new(), all: false })), "inline assembly")?;
+            // An empty body with one operand in and out only hides a value
+            // from the compiler.
+            let mut len = 0usize;
+            let text = LLVMGetInlineAsmAsmString(callee, &mut len);
+            if len == 0 && nargs == 1 && LLVMTypeOf(LLVMGetOperand(i, 0)) == LLVMTypeOf(i) {
+                return Ok(Some(self.opnd(env, LLVMGetOperand(i, 0))));
+            }
+            let text = std::slice::from_raw_parts(text as *const u8, len);
+            let number = if text == b"syscall" && nargs >= 1 { const_int(self.opnd(env, LLVMGetOperand(i, 0))) } else { None };
+            let what = match number {
+                Some(n) => format!("system call {n}"),
+                None => "inline assembly".to_string(),
+            };
+            let c = self.leave(i, env, Some(Rc::new(Reach { globals: Vec::new(), all: false })), &what)?;
+            if matches!(number, Some(60) | Some(231)) {
+                // exit and exit_group (x86-64 Linux) do not come back.
+                LLVMBuildUnreachable(self.b);
+                *self.endings.entry("the program exits".to_string()).or_default() += 1;
+                return Err(Stop::Halt);
+            }
             return Ok(ret(c));
         }
         let f = match self.opnd(env, callee) {
@@ -1484,76 +1772,81 @@ impl Ev {
         if LLVMGetIntrinsicID(f) != 0 {
             return self.intrinsic(i, &name, &args, env);
         }
+        if nargs == 3 && LLVMCountBasicBlocks(f) == 0 && ["memcpy", "memmove", "memset"].contains(&name.as_str()) {
+            // The C library's own, in assembly: as the intrinsics, and
+            // they return where they wrote.
+            let as_intrinsic = format!("llvm.{name}.");
+            if matches!(args[0], V::P(..)) && const_int(args[2]).is_some() && (name == "memset" || matches!(args[1], V::P(..))) {
+                if name != "memset" || const_int(args[1]).is_some() {
+                    self.intrinsic(i, &as_intrinsic, &args, env)?;
+                    return Ok(Some(args[0]));
+                }
+            }
+        }
         if let Some(v) = self.allocator(i, &name, &args, env)? {
             return Ok(v);
         }
         if LLVMCountBasicBlocks(f) == 0 {
-            let c = self.leave(i, env, None, &name)?;
+            let c = self.leave(i, env, Some(Rc::new(Reach { globals: Vec::new(), all: false })), &name)?;
             return Ok(ret(c));
+        }
+        // The C library (musl) runs constructors and destructors through
+        // tables the linker lays out. The module is taken to be the whole
+        // program, so its own lists are those tables.
+        if (name == "__libc_start_init" || name == "libc_start_init") && nargs == 0 {
+            self.table(c"llvm.global_ctors", depth)?;
+            return Ok(None);
+        }
+        if (name == "__libc_exit_fini" || name == "libc_exit_fini") && nargs == 0 {
+            self.table(c"llvm.global_dtors", depth)?;
+            return Ok(None);
+        }
+        if self.watch.iter().any(|w| *w == name) {
+            let line = self.describe_call(&name, &args);
+            self.calls.push(line);
         }
         if ir::has_fn_attr(f, self.k_returns_twice) || ["setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "vfork"].contains(&name.as_str()) {
             return abort("a call that returns twice");
         }
         let fty = LLVMGlobalGetValueType(f);
-        if LLVMIsFunctionVarArg(fty) != 0 || depth >= MAX_DEPTH || self.steps > self.budget || LLVMCountParams(f) != nargs {
+        if LLVMIsFunctionVarArg(fty) != 0 || depth >= MAX_DEPTH || self.steps > self.budget || LLVMCountParams(f) > nargs {
             let reach = self.reach_of(f);
             let c = self.leave(i, env, Some(reach), &name)?;
             return Ok(ret(c));
         }
 
-        // Evaluate the callee; if that cannot be finished, take everything
-        // it did back and leave the call in place.
         let mut inner = HashMap::new();
-        for (k, a) in args.iter().enumerate() {
-            inner.insert(LLVMGetParam(f, k as u32), *a);
+        for k in 0..LLVMCountParams(f) {
+            inner.insert(LLVMGetParam(f, k), args[k as usize]);
         }
-        let mark = self.journal.len();
-        let last = LLVMGetLastInstruction(self.trace);
-        self.speculating += 1;
-        let r = self.run(f, inner, depth + 1);
-        self.speculating -= 1;
-        match r {
-            Ok(v) => {
-                if self.speculating == 0 {
-                    self.journal.clear();
-                }
-                Ok(v)
-            }
-            Err(Stop::Halt) => Err(Stop::Halt),
-            Err(Stop::Abort(why)) => {
-                self.rollback(mark);
-                if self.speculating == 0 {
-                    self.journal.clear();
-                }
-                loop {
-                    let l = LLVMGetLastInstruction(self.trace);
-                    if l == last || l.is_null() {
-                        break;
-                    }
-                    LLVMInstructionEraseFromParent(l);
-                }
-                *self.aborted.entry(format!("{name}: {why}")).or_default() += 1;
-                let reach = self.reach_of(f);
-            let c = self.leave(i, env, Some(reach), &name)?;
-                Ok(ret(c))
-            }
-        }
+        self.run(f, inner, depth + 1)
     }
 
     /// Leave a call for the running program: hand it memory as it is, and
     /// forget what it may have written.
     unsafe fn leave(&mut self, i: LLVMValueRef, env: &HashMap<LLVMValueRef, V>, reach: Option<Rc<Reach>>, name: &str) -> Res<LLVMValueRef> {
         let n = LLVMGetNumArgOperands(i);
+        let mut roots = Vec::new();
+        let mut wild = reach.as_ref().map(|r| r.all).unwrap_or(true);
         for k in 0..n {
             if let V::P(id, _) = self.opnd(env, LLVMGetOperand(i, k)) {
                 self.ensure(id)?;
-                if self.objs[&id].kind == Kind::Func {
-                    // It may be called back at any later point.
+                if self.st.objs[&id].kind == Kind::Func {
+                    // It may be called, now or at any later point.
                     let g = self.gval[&id];
                     let r = self.reach_of(g);
                     self.escape_reach(Some(r))?;
+                    wild = true;
                 } else {
                     self.escape(id)?;
+                    roots.push(id);
+                }
+            }
+        }
+        if let Some(r) = &reach {
+            for &g in &r.globals {
+                if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
+                    roots.push(self.global_id(g));
                 }
             }
         }
@@ -1561,14 +1854,21 @@ impl Ev {
         self.flush_all();
         let c = self.emit(i, env, true)?;
         self.flush_all();
-        self.havoc();
+        if wild {
+            self.havoc();
+        } else {
+            for &id in &roots {
+                let _ = self.ensure(id);
+            }
+            self.havoc_from(roots);
+        }
         *self.residual.entry(name.to_string()).or_default() += 1;
         let callee = LLVMGetCalledValue(i);
         let noreturn = !LLVMIsAFunction(callee).is_null() && ir::has_fn_attr(callee, self.k_noreturn)
             || !LLVMGetCallSiteEnumAttribute(i, llvm_sys::LLVMAttributeFunctionIndex, self.k_noreturn).is_null();
         if noreturn {
             LLVMBuildUnreachable(self.b);
-            self.ending = format!("{name} does not return");
+            *self.endings.entry(format!("{name} does not return")).or_default() += 1;
             return Err(Stop::Halt);
         }
         Ok(c)
@@ -1596,12 +1896,12 @@ impl Ev {
                 }
                 self.check(d, doff, n)?;
                 self.check(s, soff, n)?;
-                if self.objs[&d].read_only {
+                if self.st.objs[&d].read_only {
                     return abort("write to a constant");
                 }
-                let src = self.objs[&s].bytes[soff as usize..soff as usize + n].to_vec();
+                let src = self.st.objs[&s].bytes[soff as usize..soff as usize + n].to_vec();
                 if src.iter().all(|b| matches!(b, B::K(_) | B::P(..) | B::Undef)) {
-                    let exposes = self.objs[&d].escaped || self.objs[&d].kind == Kind::Global;
+                    let exposes = self.st.objs[&d].escaped || self.st.objs[&d].kind == Kind::Global;
                     if exposes {
                         for b in &src {
                             if let B::P(t, _, 0) = b {
@@ -1623,7 +1923,7 @@ impl Ev {
                 LLVMSetOperand(c, 1, ps);
                 LLVMSetOperand(c, 2, self.mat(args[2], LLVMTypeOf(LLVMGetOperand(i, 2))));
                 LLVMInsertIntoBuilder(self.b, c);
-                let src = self.objs[&s].bytes[soff as usize..soff as usize + n].to_vec();
+                let src = self.st.objs[&s].bytes[soff as usize..soff as usize + n].to_vec();
                 self.write(d, doff as usize, &src, false);
                 return Ok(None);
             }
@@ -1635,7 +1935,7 @@ impl Ev {
                     return Ok(None);
                 }
                 self.check(d, doff, n)?;
-                if self.objs[&d].read_only {
+                if self.st.objs[&d].read_only {
                     return abort("write to a constant");
                 }
                 self.write(d, doff as usize, &vec![B::K(x as u8); n], true);
@@ -1658,7 +1958,7 @@ impl Ev {
     /// taken to succeed.
     unsafe fn allocator(&mut self, i: LLVMValueRef, name: &str, args: &[V], env: &HashMap<LLVMValueRef, V>) -> Res<Option<Option<V>>> {
         let heap = |ev: &Ev, v: V| match v {
-            V::P(id, 0) => ev.objs.get(&id).map(|o| o.kind == Kind::Heap && !o.dead).unwrap_or(false),
+            V::P(id, 0) => ev.st.objs.get(&id).map(|o| o.kind == Kind::Heap && !o.dead).unwrap_or(false),
             _ => false,
         };
         const LIMIT: u64 = 1 << 28;
@@ -1700,18 +2000,18 @@ impl Ev {
                 *self.residual.entry(name.to_string()).or_default() += 1;
                 let Some(size) = const_int(args[1]).filter(|&s| s <= LIMIT) else {
                     if let Some(id) = old {
-                        self.whole(id).dead = true;
+                        self.obj_mut(id).dead = true;
                     }
                     return Ok(Some(Some(V::R(c))));
                 };
                 let mut bytes = vec![B::Undef; size as usize];
                 let mut escaped = false;
                 if let Some(id) = old {
-                    let o = &self.objs[&id];
+                    let o = &self.st.objs[&id];
                     let keep = o.bytes.len().min(bytes.len());
                     bytes[..keep].copy_from_slice(&o.bytes[..keep]);
                     escaped = o.escaped;
-                    let o = self.whole(id);
+                    let o = self.obj_mut(id);
                     o.dead = true;
                     o.bytes = Vec::new();
                     o.dirty = Vec::new();
@@ -1724,7 +2024,7 @@ impl Ev {
                 if heap(self, args[0]) {
                     let V::P(id, _) = args[0] else { unreachable!() };
                     self.emit(i, env, false)?;
-                    let o = self.whole(id);
+                    let o = self.obj_mut(id);
                     o.dead = true;
                     o.bytes = Vec::new();
                     o.dirty = Vec::new();
@@ -1736,4 +2036,1113 @@ impl Ev {
             _ => Ok(None),
         }
     }
+}
+
+// ---- run-time branches ---------------------------------------------------
+
+impl Ev {
+    unsafe fn set_block(&mut self, b: LLVMBasicBlockRef) {
+        self.cur = b;
+        LLVMPositionBuilderAtEnd(self.b, b);
+    }
+
+    unsafe fn new_block(&mut self) -> LLVMBasicBlockRef {
+        let b = LLVMAppendBasicBlockInContext(self.ctx, self.f, c"mix.t".as_ptr());
+        self.blocks.push(b);
+        b
+    }
+
+    unsafe fn new_slot(&mut self, size: usize, align: u32) -> LLVMValueRef {
+        let a = LLVMBuildArrayAlloca(self.ab, self.i8t, LLVMConstInt(self.i64t, size.max(1) as u64, 0), c"mix.slot".as_ptr());
+        LLVMSetAlignment(a, align.max(1));
+        a
+    }
+
+    unsafe fn trace_mark(&self) -> (usize, LLVMBasicBlockRef, LLVMValueRef) {
+        (self.blocks.len(), self.cur, LLVMGetLastInstruction(self.cur))
+    }
+
+    /// Take back everything emitted since the mark.
+    unsafe fn trace_rollback(&mut self, m: (usize, LLVMBasicBlockRef, LLVMValueRef)) {
+        let doomed = self.blocks.split_off(m.0);
+        let mut insts = Vec::new();
+        for &b in &doomed {
+            insts.extend(ir::instructions(b));
+        }
+        let mut l = LLVMGetLastInstruction(m.1);
+        while !l.is_null() && l != m.2 {
+            insts.push(l);
+            l = LLVMGetPreviousInstruction(l);
+        }
+        for &i in &insts {
+            let ty = LLVMTypeOf(i);
+            if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMVoidTypeKind {
+                LLVMReplaceAllUsesWith(i, LLVMGetUndef(ty));
+            }
+        }
+        for &i in &insts {
+            LLVMInstructionEraseFromParent(i);
+        }
+        for b in doomed {
+            LLVMDeleteBasicBlock(b);
+        }
+        self.set_block(m.1);
+    }
+
+    /// The block every path from `bb` to a return goes through first.
+    unsafe fn ipdom(&mut self, f: LLVMValueRef, bb: LLVMBasicBlockRef) -> Option<LLVMBasicBlockRef> {
+        if let Some(m) = self.ipdoms.get(&f) {
+            return m.get(&bb).copied();
+        }
+        let blocks = ir::blocks(f);
+        let n = blocks.len();
+        let index: HashMap<LLVMBasicBlockRef, usize> = blocks.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+        // The graph turned round, with one more node (n) every return leads to.
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (i, &b) in blocks.iter().enumerate() {
+            let t = LLVMGetBasicBlockTerminator(b);
+            if t.is_null() {
+                continue;
+            }
+            if LLVMGetInstructionOpcode(t) == LLVMOpcode::LLVMRet {
+                succs[n].push(i);
+                preds[i].push(n);
+            }
+            for k in 0..LLVMGetNumSuccessors(t) {
+                let s = index[&LLVMGetSuccessor(t, k)];
+                succs[s].push(i);
+                preds[i].push(s);
+            }
+        }
+        let mut order = Vec::new();
+        let mut seen = vec![false; n + 1];
+        let mut stack = vec![(n, 0usize)];
+        seen[n] = true;
+        while let Some((node, k)) = stack.pop() {
+            if k < succs[node].len() {
+                stack.push((node, k + 1));
+                let s = succs[node][k];
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                order.push(node);
+            }
+        }
+        let mut number = vec![usize::MAX; n + 1];
+        for (k, &node) in order.iter().enumerate() {
+            number[node] = k;
+        }
+        let mut idom = vec![usize::MAX; n + 1];
+        idom[n] = n;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &node in order.iter().rev() {
+                if node == n {
+                    continue;
+                }
+                let mut new = usize::MAX;
+                for &p in &preds[node] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    if new == usize::MAX {
+                        new = p;
+                        continue;
+                    }
+                    let (mut a, mut b) = (p, new);
+                    while a != b {
+                        while number[a] < number[b] {
+                            a = idom[a];
+                        }
+                        while number[b] < number[a] {
+                            b = idom[b];
+                        }
+                    }
+                    new = a;
+                }
+                if new != idom[node] {
+                    idom[node] = new;
+                    changed = true;
+                }
+            }
+        }
+        let mut m = HashMap::new();
+        for (i, &b) in blocks.iter().enumerate() {
+            if idom[i] != usize::MAX && idom[i] != n {
+                m.insert(b, blocks[idom[i]]);
+            }
+        }
+        let r = m.get(&bb).copied();
+        self.ipdoms.insert(f, Rc::new(m));
+        r
+    }
+
+    /// Evaluate every arm of a branch on a run-time value, each in its own
+    /// blocks of the trace, and bring the arms that come back together.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fork(
+        &mut self,
+        f: LLVMValueRef,
+        i: LLVMValueRef,
+        env: &mut Env,
+        bb: LLVMBasicBlockRef,
+        depth: u32,
+        slots: &mut Vec<ObjId>,
+        act: u64,
+        long: bool,
+    ) -> Res<Joined> {
+        if self.active.contains(&(act, i)) {
+            return Err(Stop::Loop(act, i));
+        }
+        let j = self.ipdom(f, bb);
+        let tmark = self.trace_mark();
+        let base = self.st.clone();
+        let seen = self.visits.entry((act, i)).or_default();
+        *seen += 1;
+        let often = long || *seen > 2000;
+        let t = self.emit(i, env, true)?;
+        let mut arms: Vec<(LLVMBasicBlockRef, LLVMBasicBlockRef)> = Vec::new();
+        for k in 0..LLVMGetNumSuccessors(i) {
+            let s = LLVMGetSuccessor(i, k);
+            let tb = match arms.iter().find(|a| a.0 == s) {
+                Some(a) => a.1,
+                None => {
+                    let nb = self.new_block();
+                    arms.push((s, nb));
+                    nb
+                }
+            };
+            LLVMSetSuccessor(t, k, tb);
+        }
+        self.forks += 1;
+        let first = if often && !self.loops_of(f, bb).is_empty() {
+            Err(Stop::Loop(act, i))
+        } else {
+            self.explore(f, i, arms, j, env, bb, depth, slots, act)
+        };
+        match first {
+            Err(Stop::Loop(a, li)) if (a, li) == (act, i) => {
+                // The branch decides whether a loop goes round again. Leave
+                // the loop as a loop: the innermost that works.
+                self.trace_rollback(tmark);
+                self.st = base.clone();
+                let regions = self.loops_of(f, bb);
+                for region in regions {
+                    match self.residual_loop(f, i, &region, env, bb, depth, slots, act) {
+                        Err(Stop::Loop(a, li)) if (a, li) == (act, i) => {
+                            self.trace_rollback(tmark);
+                            self.st = base.clone();
+                        }
+                        Err(e) => {
+                            if !matches!(e, Stop::Halt) {
+                                self.trace_rollback(tmark);
+                            }
+                            return Err(e);
+                        }
+                        Ok(j) => return Ok(j),
+                    }
+                }
+                abort("a loop that is not a loop of the function")
+            }
+            Err(e) => {
+                if !matches!(e, Stop::Halt) {
+                    self.trace_rollback(tmark);
+                }
+                Err(e)
+            }
+            Ok(j) => Ok(j),
+        }
+    }
+
+    /// Evaluate each arm from its block of the function, in its block of
+    /// the trace, up to `j`, and merge the arms that get there.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn explore(
+        &mut self,
+        f: LLVMValueRef,
+        i: LLVMValueRef,
+        arms: Vec<(LLVMBasicBlockRef, LLVMBasicBlockRef)>,
+        j: Option<LLVMBasicBlockRef>,
+        env: &mut Env,
+        bb: LLVMBasicBlockRef,
+        depth: u32,
+        slots: &mut Vec<ObjId>,
+        act: u64,
+    ) -> Res<Joined> {
+        let base = self.st.clone();
+        self.active.push((act, i));
+        let mut ends = Vec::new();
+        let mut failure = None;
+        for (succ, tb) in arms {
+            self.st = base.clone();
+            self.set_block(tb);
+            self.touched.push(HashSet::new());
+            let mut penv = env.clone();
+            let mut pslots = slots.clone();
+            let r = if Some(succ) == j {
+                self.apply_phis(succ, bb, &mut penv).map(|_| End::Reached)
+            } else {
+                self.run_blocks(f, &mut penv, succ, bb, j, depth, &mut pslots, act)
+            };
+            let touched = self.touched.pop().unwrap();
+            match r {
+                Ok(end) => ends.push(PathEnd {
+                    block: self.cur,
+                    env: penv,
+                    slots: pslots,
+                    state: self.st.clone(),
+                    touched,
+                    ret: match end {
+                        End::Ret(v) => Some(v),
+                        End::Reached => None,
+                    },
+                }),
+                Err(Stop::Halt) => {}
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        self.active.pop();
+        if let Some(e) = failure {
+            self.st = base;
+            return Err(e);
+        }
+        // Where one arm ran to the function's end, the others do too.
+        if ends.iter().any(|e| e.ret.is_some()) && ends.iter().any(|e| e.ret.is_none()) {
+            let mut done = Vec::new();
+            for mut e in ends {
+                if e.ret.is_some() {
+                    done.push(e);
+                    continue;
+                }
+                self.st = e.state.clone();
+                self.set_block(e.block);
+                self.touched.push(std::mem::take(&mut e.touched));
+                let r = self.run_blocks(f, &mut e.env, j.unwrap(), std::ptr::null_mut(), None, depth, &mut e.slots, act);
+                e.touched = self.touched.pop().unwrap();
+                match r {
+                    Ok(End::Ret(v)) => {
+                        e.ret = Some(v);
+                        e.block = self.cur;
+                        e.state = self.st.clone();
+                        done.push(e);
+                    }
+                    Ok(End::Reached) => unreachable!(),
+                    Err(Stop::Halt) => {}
+                    Err(x) => {
+                        self.st = base;
+                        return Err(x);
+                    }
+                }
+            }
+            ends = done;
+        }
+        if ends.is_empty() {
+            return Err(Stop::Halt);
+        }
+        let ret = self.merge(f, &base, ends, env, slots);
+        Ok(match ret {
+            Some(v) => Joined::Ret(v),
+            None => Joined::At(j.expect("arms met without a meeting point")),
+        })
+    }
+
+    /// Copy a loop of the function into the trace as it stands, entered
+    /// where the evaluation is now (at the branch `i`, which ends `bb`).
+    /// Whatever the loop can reach is unknown afterwards; evaluation goes
+    /// on from each way out of it.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn residual_loop(
+        &mut self,
+        f: LLVMValueRef,
+        i: LLVMValueRef,
+        region: &HashSet<LLVMBasicBlockRef>,
+        env: &mut Env,
+        bb: LLVMBasicBlockRef,
+        depth: u32,
+        slots: &mut Vec<ObjId>,
+        act: u64,
+    ) -> Res<Joined> {
+        let blocks: Vec<LLVMBasicBlockRef> = ir::blocks(f).into_iter().filter(|b| region.contains(b)).collect();
+        let mut inside: HashSet<LLVMValueRef> = HashSet::new();
+        for &b in &blocks {
+            inside.extend(self.insts_of(b).iter().copied());
+        }
+        // What the loop is given: values from outside it, and everything
+        // its calls can reach.
+        let mut given: HashMap<LLVMValueRef, LLVMValueRef> = HashMap::new();
+        for &b in &blocks {
+            for &x in self.insts_of(b).iter() {
+                for k in 0..LLVMGetNumOperands(x) as u32 {
+                    let op = LLVMGetOperand(x, k);
+                    if LLVMValueIsBasicBlock(op) != 0
+                        || LLVMGetTypeKind(LLVMTypeOf(op)) == LLVMTypeKind::LLVMMetadataTypeKind
+                        || !LLVMIsAInlineAsm(op).is_null()
+                        || inside.contains(&op)
+                        || given.contains_key(&op)
+                    {
+                        continue;
+                    }
+                    if !LLVMIsAConstant(op).is_null() {
+                        if let V::P(id, _) = self.eval_const(op) {
+                            self.ensure(id)?;
+                            if self.st.objs[&id].kind != Kind::Func && !self.st.objs[&id].read_only {
+                                self.escape(id)?;
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(&v) = env.get(&op) else {
+                        return abort("a loop uses a value of an earlier block");
+                    };
+                    if let V::P(id, _) = v {
+                        self.ensure(id)?;
+                        self.escape(id)?;
+                    }
+                    let val = self.mat(v, LLVMTypeOf(op));
+                    given.insert(op, val);
+                }
+                if LLVMGetInstructionOpcode(x) == LLVMOpcode::LLVMCall {
+                    let callee = LLVMGetCalledValue(x);
+                    if !LLVMIsAInlineAsm(callee).is_null() {
+                        continue;
+                    }
+                    let callee = if LLVMIsAGlobalAlias(callee).is_null() { callee } else { LLVMAliasGetAliasee(callee) };
+                    if LLVMIsAFunction(callee).is_null() {
+                        self.escape_reach(None)?;
+                    } else if LLVMGetIntrinsicID(callee) == 0 {
+                        let r = self.reach_of(callee);
+                        self.escape_reach(Some(r))?;
+                    }
+                }
+            }
+        }
+        // The branch itself is taken here, on the values as they are now.
+        let mut now = Vec::new();
+        for k in 0..LLVMGetNumOperands(i) as u32 {
+            let op = LLVMGetOperand(i, k);
+            if LLVMValueIsBasicBlock(op) != 0 {
+                continue;
+            }
+            let v = self.opnd(env, op);
+            if let V::P(id, _) = v {
+                self.ensure(id)?;
+                self.escape(id)?;
+            }
+            now.push((k, self.mat(v, LLVMTypeOf(op))));
+        }
+        self.flush_all();
+
+        let mut copy: HashMap<LLVMBasicBlockRef, LLVMBasicBlockRef> = HashMap::new();
+        for &b in &blocks {
+            let nb = self.new_block();
+            copy.insert(b, nb);
+        }
+        let from = self.cur;
+        let mut arms: Vec<(LLVMBasicBlockRef, LLVMBasicBlockRef)> = Vec::new();
+        let mut made = Vec::new();
+        for &b in &blocks {
+            LLVMPositionBuilderAtEnd(self.b, copy[&b]);
+            for &x in self.insts_of(b).iter() {
+                let c = LLVMInstructionClone(x);
+                LLVMInsertIntoBuilder(self.b, c);
+                given.insert(x, c);
+                made.push(c);
+            }
+        }
+        self.set_block(from);
+        let t = LLVMInstructionClone(i);
+        LLVMInsertIntoBuilder(self.b, t);
+        for (k, v) in now {
+            LLVMSetOperand(t, k, v);
+        }
+        made.push(t);
+        for c in made {
+            for k in 0..LLVMGetNumOperands(c) as u32 {
+                let op = LLVMGetOperand(c, k);
+                if c == t && LLVMValueIsBasicBlock(op) == 0 {
+                    continue;
+                }
+                if LLVMValueIsBasicBlock(op) != 0 {
+                    let target = LLVMValueAsBasicBlock(op);
+                    let to = match copy.get(&target) {
+                        Some(&nb) => nb,
+                        None => match arms.iter().find(|a| a.0 == target) {
+                            Some(a) => a.1,
+                            None => {
+                                let nb = self.new_block();
+                                arms.push((target, nb));
+                                nb
+                            }
+                        },
+                    };
+                    LLVMSetOperand(c, k, LLVMBasicBlockAsValue(to));
+                } else if let Some(&v) = given.get(&op) {
+                    LLVMSetOperand(c, k, v);
+                }
+            }
+        }
+        self.havoc();
+        self.rloops += 1;
+
+        // The arms meet at the first block outside the loop that every
+        // path from here goes through.
+        let mut j = self.ipdom(f, bb);
+        while let Some(x) = j {
+            if !region.contains(&x) {
+                break;
+            }
+            j = self.ipdom(f, x);
+        }
+        if arms.is_empty() {
+            return Err(Stop::Halt);
+        }
+        self.explore(f, i, arms, j, env, bb, depth, slots, act)
+    }
+
+    /// The loops of the function a block is in, innermost first, and last
+    /// the largest set of blocks that can reach one another through it.
+    unsafe fn loops_of(&mut self, f: LLVMValueRef, bb: LLVMBasicBlockRef) -> Vec<Rc<HashSet<LLVMBasicBlockRef>>> {
+        if let Some(m) = self.loops.get(&f) {
+            return m.get(&bb).cloned().unwrap_or_default();
+        }
+        let blocks = ir::blocks(f);
+        let n = blocks.len();
+        let index: HashMap<LLVMBasicBlockRef, usize> = blocks.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, &b) in blocks.iter().enumerate() {
+            let t = LLVMGetBasicBlockTerminator(b);
+            if t.is_null() {
+                continue;
+            }
+            for k in 0..LLVMGetNumSuccessors(t) {
+                let s = index[&LLVMGetSuccessor(t, k)];
+                succs[i].push(s);
+                preds[s].push(i);
+            }
+        }
+        let idom = dominators(&succs, &preds, 0);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if idom[b] == usize::MAX || idom[b] == b {
+                return false;
+            }
+            b = idom[b];
+        };
+        // Natural loops, one per header.
+        let mut by_header: BTreeMap<usize, HashSet<usize>> = BTreeMap::new();
+        for t in 0..n {
+            for &h in &succs[t] {
+                if idom[t] != usize::MAX && dominates(h, t) {
+                    let body = by_header.entry(h).or_default();
+                    body.insert(h);
+                    let mut work = vec![t];
+                    while let Some(x) = work.pop() {
+                        if body.insert(x) {
+                            work.extend(preds[x].iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        let mut sets: Vec<HashSet<usize>> = by_header.into_values().collect();
+        // Blocks that reach one another, for loops with more than one way in.
+        let reach = |from: usize, edges: &Vec<Vec<usize>>| {
+            let mut seen = vec![false; n];
+            let mut work = edges[from].clone();
+            while let Some(x) = work.pop() {
+                if !seen[x] {
+                    seen[x] = true;
+                    work.extend(edges[x].iter().copied());
+                }
+            }
+            seen
+        };
+        let mut in_scc = vec![false; n];
+        for b in 0..n {
+            if in_scc[b] {
+                continue;
+            }
+            let fwd = reach(b, &succs);
+            if !fwd[b] {
+                continue;
+            }
+            let back = reach(b, &preds);
+            let scc: HashSet<usize> = (0..n).filter(|&x| fwd[x] && back[x]).collect();
+            for &x in &scc {
+                in_scc[x] = true;
+            }
+            sets.push(scc);
+        }
+        sets.sort_by_key(|s| s.len());
+        sets.dedup();
+        let sets: Vec<Rc<HashSet<LLVMBasicBlockRef>>> =
+            sets.into_iter().map(|s| Rc::new(s.into_iter().map(|x| blocks[x]).collect())).collect();
+        let mut m: HashMap<LLVMBasicBlockRef, Vec<Rc<HashSet<LLVMBasicBlockRef>>>> = HashMap::new();
+        for s in &sets {
+            for &b in s.iter() {
+                m.entry(b).or_default().push(s.clone());
+            }
+        }
+        let r = m.get(&bb).cloned().unwrap_or_default();
+        self.loops.insert(f, Rc::new(m));
+        r
+    }
+
+    /// Run the functions of a constructor or destructor list, in order.
+    unsafe fn table(&mut self, which: &std::ffi::CStr, depth: u32) -> Res<()> {
+        let list = LLVMGetNamedGlobal(self.m, which.as_ptr());
+        if list.is_null() {
+            return Ok(());
+        }
+        let init = LLVMGetInitializer(list);
+        let mut ctors = Vec::new();
+        for k in 0..LLVMGetNumOperands(init) as u32 {
+            let e = LLVMGetOperand(init, k);
+            let prio = LLVMConstIntGetZExtValue(LLVMGetOperand(e, 0));
+            let mut f = LLVMGetOperand(e, 1);
+            if !LLVMIsAGlobalAlias(f).is_null() {
+                f = LLVMAliasGetAliasee(f);
+            }
+            if !LLVMIsAFunction(f).is_null() {
+                ctors.push((prio, k, f));
+            }
+        }
+        ctors.sort();
+        for (_, _, f) in ctors {
+            let done = LLVMCountBasicBlocks(f) > 0 && LLVMCountParams(f) == 0;
+            if done {
+                self.run(f, Env::new(), depth + 1)?;
+            } else {
+                let r = self.reach_of(f);
+                self.escape_reach(Some(r))?;
+                self.flush_all();
+                LLVMBuildCall2(self.b, LLVMGlobalGetValueType(f), f, std::ptr::null_mut(), 0, c"".as_ptr());
+                self.havoc();
+                *self.residual.entry(ir::name(f)).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// A call's arguments, as far as they are known, for the report.
+    unsafe fn describe_call(&mut self, name: &str, args: &[V]) -> String {
+        let mut out = format!("{name}(");
+        for (k, a) in args.iter().enumerate() {
+            if k > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&self.describe(*a, 2));
+        }
+        out.push(')');
+        out
+    }
+
+    unsafe fn describe(&mut self, v: V, deep: u32) -> String {
+        match v {
+            V::R(_) => "?".to_string(),
+            V::C(c) => match const_sint(V::C(c)) {
+                Some(k) => k.to_string(),
+                None if LLVMIsNull(c) != 0 => "null".to_string(),
+                None => "?".to_string(),
+            },
+            V::P(id, off) => {
+                if self.ensure(id).is_err() {
+                    return "?".to_string();
+                }
+                let o = &self.st.objs[&id];
+                if o.kind == Kind::Func {
+                    return format!("@{}", ir::name(self.gval[&id]));
+                }
+                if off < 0 || off as usize >= o.bytes.len() {
+                    return "?".to_string();
+                }
+                let rest = o.bytes[off as usize..].to_vec();
+                // A string, or a null-terminated vector of them.
+                let mut text = Vec::new();
+                for b in &rest {
+                    match b {
+                        B::K(0) => return format!("{:?}", String::from_utf8_lossy(&text)),
+                        B::K(c) => text.push(*c),
+                        _ => break,
+                    }
+                }
+                if deep > 0 && text.is_empty() {
+                    let mut items = Vec::new();
+                    for w in rest.chunks(8) {
+                        match w[0] {
+                            B::P(t, o2, 0) if w.len() == 8 => items.push(self.describe(V::P(t, o2), deep - 1)),
+                            B::K(0) if w.iter().all(|b| *b == B::K(0)) => return format!("[{}]", items.join(", ")),
+                            _ => break,
+                        }
+                    }
+                }
+                "?".to_string()
+            }
+        }
+    }
+
+    /// Bring the arms of a branch together: what they agree on stays known,
+    /// what they differ in each arm writes out, and it is unknown after.
+    unsafe fn merge(&mut self, f: LLVMValueRef, base: &State, mut ends: Vec<PathEnd>, env: &mut Env, slots: &mut Vec<ObjId>) -> Option<Option<V>> {
+        if ends.len() == 1 {
+            let e = ends.pop().unwrap();
+            self.st = e.state;
+            *env = e.env;
+            *slots = e.slots;
+            self.set_block(e.block);
+            if let Some(t) = self.touched.last_mut() {
+                t.extend(e.touched);
+            }
+            return e.ret;
+        }
+        self.merges += 1;
+        let n = ends.len();
+        let union = |ends: &Vec<PathEnd>| {
+            let mut ids: Vec<ObjId> = ends.iter().flat_map(|e| e.touched.iter().copied()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        // A global first touched in one arm is as it was in the others.
+        let ids = union(&ends);
+        for &id in &ids {
+            if !self.gval.contains_key(&id) {
+                continue;
+            }
+            for e in ends.iter_mut() {
+                if !e.state.objs.contains_key(&id) {
+                    self.st = e.state.clone();
+                    let _ = self.ensure(id);
+                    e.state = self.st.clone();
+                }
+            }
+        }
+        let _ = base;
+
+        // Values that differ between the arms become phis; a pointer among
+        // them leaves the model.
+        let mut seeds: HashSet<ObjId> = HashSet::new();
+        let mut merged_env = Env::new();
+        let mut phis: Vec<(LLVMTypeRef, Vec<V>, Option<LLVMValueRef>)> = Vec::new();
+        for (k, v0) in &ends[0].env {
+            let vals: Option<Vec<V>> = ends.iter().map(|e| e.env.get(k).copied()).collect();
+            let Some(vals) = vals else { continue };
+            if vals.iter().all(|v| v == v0) {
+                merged_env.insert(*k, *v0);
+            } else {
+                for v in &vals {
+                    if let V::P(id, _) = v {
+                        seeds.insert(*id);
+                    }
+                }
+                phis.push((LLVMTypeOf(*k), vals, Some(*k)));
+            }
+        }
+        let mut ret = ends[0].ret;
+        if let Some(Some(v0)) = ret {
+            let vals: Vec<V> = ends.iter().map(|e| e.ret.unwrap().unwrap()).collect();
+            if !vals.iter().all(|v| *v == v0) {
+                for v in &vals {
+                    if let V::P(id, _) = v {
+                        seeds.insert(*id);
+                    }
+                }
+                phis.push((LLVMGetReturnType(LLVMGlobalGetValueType(f)), vals, None));
+            }
+        }
+
+        // Objects every arm has: the bytes they differ in.
+        let common = |ends: &Vec<PathEnd>, id: ObjId| -> bool {
+            let Some(first) = ends[0].state.objs.get(&id) else { return false };
+            ends.iter().all(|e| match e.state.objs.get(&id) {
+                Some(o) => !o.dead && o.bytes.len() == first.bytes.len(),
+                None => false,
+            })
+        };
+        let mut need: HashMap<ObjId, Vec<bool>> = HashMap::new();
+        for &id in &ids {
+            if !common(&ends, id) {
+                continue;
+            }
+            let first = &ends[0].state.objs[&id];
+            if ends.iter().all(|e| Rc::ptr_eq(&e.state.objs[&id], first)) {
+                continue;
+            }
+            let mut diff = vec![false; first.bytes.len()];
+            let mut any = false;
+            for k in 0..diff.len() {
+                if ends.iter().any(|e| e.state.objs[&id].bytes[k] != first.bytes[k]) {
+                    diff[k] = true;
+                    any = true;
+                    for e in &ends {
+                        if let B::P(t, _, _) = e.state.objs[&id].bytes[k] {
+                            seeds.insert(t);
+                        }
+                    }
+                }
+            }
+            if any {
+                need.insert(id, diff);
+            }
+            let escaped = ends.iter().filter(|e| e.state.objs[&id].escaped).count();
+            if escaped > 0 && escaped < n {
+                seeds.insert(id);
+            }
+        }
+
+        // What leaves the model in one arm leaves it in all, with all it
+        // points to.
+        loop {
+            let mut changed = false;
+            for e in ends.iter_mut() {
+                self.st = e.state.clone();
+                self.set_block(e.block);
+                self.touched.push(HashSet::new());
+                for id in seeds.clone() {
+                    let known = self.st.objs.get(&id).map(|o| !o.escaped && !o.dead && o.kind != Kind::Func).unwrap_or(false);
+                    if known {
+                        let _ = self.escape(id);
+                    }
+                }
+                for &id in need.keys() {
+                    if self.st.objs[&id].rt.is_null() && self.st.objs[&id].kind == Kind::Alloca {
+                        self.materialize(id);
+                    }
+                }
+                let t = self.touched.pop().unwrap();
+                for id in t {
+                    if self.st.objs.get(&id).map(|o| o.escaped).unwrap_or(false) && seeds.insert(id) {
+                        changed = true;
+                    }
+                    e.touched.insert(id);
+                }
+                e.state = self.st.clone();
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Each arm writes its own bytes and gives its own values.
+        let ids = union(&ends);
+        let m = self.new_block();
+        let mut incoming: Vec<Vec<LLVMValueRef>> = vec![Vec::new(); phis.len()];
+        let some_rt: HashSet<ObjId> = ids
+            .iter()
+            .copied()
+            .filter(|&id| common(&ends, id) && ends.iter().any(|e| !e.state.objs[&id].rt.is_null()))
+            .collect();
+        let partial: Vec<ObjId> = ids.iter().copied().filter(|&id| !common(&ends, id)).collect();
+        for (p, e) in ends.iter_mut().enumerate() {
+            self.st = e.state.clone();
+            self.set_block(e.block);
+            self.touched.push(HashSet::new());
+            for (&id, diff) in &need {
+                let o = self.st.objs[&id].clone();
+                if o.read_only || !o.visible() {
+                    continue;
+                }
+                let mask: Vec<bool> = (0..o.bytes.len()).map(|k| o.dirty[k] && diff[k]).collect();
+                if mask.iter().any(|&x| x) {
+                    let exposes = o.escaped || o.kind == Kind::Global;
+                    self.emit_bytes(id, &o.bytes, &mask, exposes);
+                    let o = self.obj_mut(id);
+                    for k in 0..mask.len() {
+                        if mask[k] {
+                            o.dirty[k] = false;
+                        }
+                    }
+                    o.any_dirty = o.dirty.iter().any(|&d| d);
+                }
+            }
+            for &id in &partial {
+                if self.st.objs.get(&id).map(|o| o.visible() && !o.dead).unwrap_or(false) {
+                    self.flush(id);
+                }
+            }
+            for &id in &some_rt {
+                if self.st.objs[&id].rt.is_null() && self.st.objs[&id].kind == Kind::Alloca {
+                    self.materialize(id);
+                }
+            }
+            for (q, (ty, vals, _)) in phis.iter().enumerate() {
+                let v = self.mat(vals[p], *ty);
+                incoming[q].push(v);
+            }
+            LLVMBuildBr(self.b, m);
+            e.touched.extend(self.touched.pop().unwrap());
+            e.state = self.st.clone();
+        }
+
+        // The state after the branch.
+        self.set_block(m);
+        let mut from: Vec<LLVMBasicBlockRef> = ends.iter().map(|e| e.block).collect();
+        let ids = union(&ends);
+        let mut st = ends[0].state.clone();
+        for &id in &ids {
+            if !ends.iter().all(|e| e.state.objs.contains_key(&id)) {
+                st.objs.remove(&id);
+                st.dirty.remove(&id);
+                st.escaped.remove(&id);
+                continue;
+            }
+            let vs: Vec<&Rc<Obj>> = ends.iter().map(|e| &e.state.objs[&id]).collect();
+            if vs.iter().all(|v| Rc::ptr_eq(v, vs[0])) {
+                continue;
+            }
+            let mut mo: Obj = (**vs[0]).clone();
+            if vs.iter().any(|v| v.dead || v.bytes.len() != mo.bytes.len()) {
+                mo.dead = true;
+                mo.bytes = Vec::new();
+                mo.dirty = Vec::new();
+                mo.any_dirty = false;
+            } else {
+                for k in 0..mo.bytes.len() {
+                    if vs.iter().any(|v| v.bytes[k] != mo.bytes[k]) {
+                        mo.bytes[k] = B::U;
+                        mo.dirty[k] = false;
+                    } else {
+                        mo.dirty[k] = vs.iter().any(|v| v.dirty[k]);
+                    }
+                }
+                mo.any_dirty = mo.dirty.iter().any(|&d| d);
+                mo.all_unknown = !mo.bytes.is_empty() && mo.bytes.iter().all(|b| *b == B::U);
+            }
+            mo.escaped = vs.iter().any(|v| v.escaped);
+            mo.rt = vs.iter().map(|v| v.rt).find(|r| !r.is_null()).unwrap_or(std::ptr::null_mut());
+            if mo.escaped {
+                st.escaped.insert(id);
+            } else {
+                st.escaped.remove(&id);
+            }
+            if mo.any_dirty && mo.visible() {
+                st.dirty.insert(id);
+            } else {
+                st.dirty.remove(&id);
+            }
+            st.objs.insert(id, Rc::new(mo));
+        }
+        st.all_escaped = ends.iter().any(|e| e.state.all_escaped);
+        self.st = st;
+
+        for (q, (ty, _, key)) in phis.iter().enumerate() {
+            let phi = LLVMBuildPhi(self.b, *ty, c"".as_ptr());
+            LLVMAddIncoming(phi, incoming[q].as_mut_ptr(), from.as_mut_ptr(), n as u32);
+            match key {
+                Some(k) => {
+                    merged_env.insert(*k, V::R(phi));
+                }
+                None => ret = Some(Some(V::R(phi))),
+            }
+        }
+        let mut all_slots: Vec<ObjId> = ends.iter().flat_map(|e| e.slots.iter().copied()).collect();
+        all_slots.sort_unstable();
+        all_slots.dedup();
+        *env = merged_env;
+        *slots = all_slots;
+        if let Some(t) = self.touched.last_mut() {
+            t.extend(ids);
+        }
+        ret
+    }
+
+    /// Finish a call from the middle: the rest of the function, from the
+    /// instruction `insts[n]` on, becomes a function of its own, taking the
+    /// values and stack slots the rest uses, and the trace calls it.
+    unsafe fn finish(&mut self, f: LLVMValueRef, insts: &[LLVMValueRef], n: usize, env: &Env) -> Option<V> {
+        let key = insts[n];
+        if !self.conts.contains_key(&key) {
+            let made = self.continuation(f, insts, n);
+            self.conts.insert(key, made);
+        }
+        let (g, sources) = self.conts[&key].clone();
+        let mut args = Vec::new();
+        for &sv in &sources {
+            let v = self.opnd(env, sv);
+            if let V::P(id, _) = v {
+                if self.ensure(id).is_ok() {
+                    let _ = self.escape(id);
+                }
+            }
+            args.push(self.mat(v, LLVMTypeOf(sv)));
+        }
+        let r = self.reach_of(f);
+        let _ = self.escape_reach(Some(r));
+        self.flush_all();
+        let c = LLVMBuildCall2(self.b, LLVMGlobalGetValueType(g), g, args.as_mut_ptr(), args.len() as u32, c"".as_ptr());
+        self.havoc();
+        if LLVMGetTypeKind(LLVMTypeOf(c)) == LLVMTypeKind::LLVMVoidTypeKind {
+            None
+        } else {
+            Some(V::R(c))
+        }
+    }
+
+    unsafe fn continuation(&mut self, f: LLVMValueRef, insts: &[LLVMValueRef], n: usize) -> (LLVMValueRef, Vec<LLVMValueRef>) {
+        let head = &insts[n..];
+        // The blocks the rest can get to.
+        let mut reach: HashSet<LLVMBasicBlockRef> = HashSet::new();
+        let term = *insts.last().unwrap();
+        let mut work: Vec<LLVMBasicBlockRef> = (0..LLVMGetNumSuccessors(term)).map(|k| LLVMGetSuccessor(term, k)).collect();
+        while let Some(b) = work.pop() {
+            if reach.insert(b) {
+                let t = LLVMGetBasicBlockTerminator(b);
+                for k in 0..LLVMGetNumSuccessors(t) {
+                    work.push(LLVMGetSuccessor(t, k));
+                }
+            }
+        }
+        let blocks: Vec<LLVMBasicBlockRef> = ir::blocks(f).into_iter().filter(|b| reach.contains(b)).collect();
+        let in_head: HashSet<LLVMValueRef> = head.iter().copied().collect();
+        let mut in_blocks: HashSet<LLVMValueRef> = HashSet::new();
+        for &b in &blocks {
+            in_blocks.extend(self.insts_of(b).iter().copied());
+        }
+        // What it uses from before.
+        let mut sources: Vec<LLVMValueRef> = Vec::new();
+        let mut seen: HashSet<LLVMValueRef> = HashSet::new();
+        let outside = |op: LLVMValueRef| {
+            LLVMValueIsBasicBlock(op) == 0
+                && LLVMGetTypeKind(LLVMTypeOf(op)) != LLVMTypeKind::LLVMMetadataTypeKind
+                && LLVMIsAInlineAsm(op).is_null()
+                && LLVMIsAConstant(op).is_null()
+        };
+        for &x in head {
+            for k in 0..LLVMGetNumOperands(x) as u32 {
+                let op = LLVMGetOperand(x, k);
+                if outside(op) && !in_head.contains(&op) && seen.insert(op) {
+                    sources.push(op);
+                }
+            }
+        }
+        for &b in &blocks {
+            for &x in self.insts_of(b).iter() {
+                for k in 0..LLVMGetNumOperands(x) as u32 {
+                    let op = LLVMGetOperand(x, k);
+                    if outside(op) && !in_blocks.contains(&op) && seen.insert(op) {
+                        sources.push(op);
+                    }
+                }
+            }
+        }
+        let mut ptys: Vec<LLVMTypeRef> = sources.iter().map(|&v| LLVMTypeOf(v)).collect();
+        let fty = LLVMFunctionType(LLVMGetReturnType(LLVMGlobalGetValueType(f)), ptys.as_mut_ptr(), ptys.len() as u32, 0);
+        let g = LLVMAddFunction(self.m, c"mix.rest".as_ptr(), fty);
+        LLVMSetLinkage(g, LLVMLinkage::LLVMInternalLinkage);
+        let param: HashMap<LLVMValueRef, LLVMValueRef> = sources.iter().enumerate().map(|(k, &v)| (v, LLVMGetParam(g, k as u32))).collect();
+        let b = LLVMCreateBuilderInContext(self.ctx);
+        let first = LLVMAppendBasicBlockInContext(self.ctx, g, c"".as_ptr());
+        let mut copy: HashMap<LLVMBasicBlockRef, LLVMBasicBlockRef> = HashMap::new();
+        for &blk in &blocks {
+            copy.insert(blk, LLVMAppendBasicBlockInContext(self.ctx, g, c"".as_ptr()));
+        }
+        let mut head_map: HashMap<LLVMValueRef, LLVMValueRef> = HashMap::new();
+        let mut body_map: HashMap<LLVMValueRef, LLVMValueRef> = HashMap::new();
+        LLVMPositionBuilderAtEnd(b, first);
+        for &x in head {
+            let c = LLVMInstructionClone(x);
+            LLVMInsertIntoBuilder(b, c);
+            head_map.insert(x, c);
+        }
+        for &blk in &blocks {
+            LLVMPositionBuilderAtEnd(b, copy[&blk]);
+            for &x in self.insts_of(blk).iter() {
+                let c = LLVMInstructionClone(x);
+                LLVMInsertIntoBuilder(b, c);
+                body_map.insert(x, c);
+            }
+        }
+        LLVMDisposeBuilder(b);
+        for (map, other) in [(&head_map, false), (&body_map, true)] {
+            for &c in map.values() {
+                for k in 0..LLVMGetNumOperands(c) as u32 {
+                    let op = LLVMGetOperand(c, k);
+                    if LLVMValueIsBasicBlock(op) != 0 {
+                        if let Some(&nb) = copy.get(&LLVMValueAsBasicBlock(op)) {
+                            LLVMSetOperand(c, k, LLVMBasicBlockAsValue(nb));
+                        }
+                    } else if let Some(&v) = map.get(&op) {
+                        LLVMSetOperand(c, k, v);
+                    } else if let Some(&v) = param.get(&op) {
+                        LLVMSetOperand(c, k, v);
+                    } else if other {
+                        // Nothing else can be used across blocks.
+                    }
+                }
+            }
+        }
+        (g, sources)
+    }
+}
+
+/// Immediate dominators of a graph from `root` (`usize::MAX` where a node
+/// cannot be reached).
+fn dominators(succs: &[Vec<usize>], preds: &[Vec<usize>], root: usize) -> Vec<usize> {
+    let n = succs.len();
+    let mut order = Vec::new();
+    let mut seen = vec![false; n];
+    let mut stack = vec![(root, 0usize)];
+    seen[root] = true;
+    while let Some((node, k)) = stack.pop() {
+        if k < succs[node].len() {
+            stack.push((node, k + 1));
+            let s = succs[node][k];
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            order.push(node);
+        }
+    }
+    let mut number = vec![usize::MAX; n];
+    for (k, &node) in order.iter().enumerate() {
+        number[node] = k;
+    }
+    let mut idom = vec![usize::MAX; n];
+    idom[root] = root;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &node in order.iter().rev() {
+            if node == root {
+                continue;
+            }
+            let mut new = usize::MAX;
+            for &p in &preds[node] {
+                if idom[p] == usize::MAX {
+                    continue;
+                }
+                if new == usize::MAX {
+                    new = p;
+                    continue;
+                }
+                let (mut a, mut b) = (p, new);
+                while a != b {
+                    while number[a] < number[b] {
+                        a = idom[a];
+                    }
+                    while number[b] < number[a] {
+                        b = idom[b];
+                    }
+                }
+                new = a;
+            }
+            if new != idom[node] {
+                idom[node] = new;
+                changed = true;
+            }
+        }
+    }
+    idom
 }

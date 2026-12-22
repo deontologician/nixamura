@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 llvm-sys = { version = "211.1", features = ["prefer-dynamic"] }
+im-rc = "15"
 
 [profile.release]
 opt-level = 2
