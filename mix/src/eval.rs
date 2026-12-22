@@ -188,6 +188,7 @@ struct Ev {
     /// Results the outside world is taken to give: a system call's number,
     /// its first argument if that matters, and what it returns.
     facts: Vec<(u64, Option<u64>, i64)>,
+    cold_arms: bool,
     private: HashSet<LLVMValueRef>,
     mods: HashMap<LLVMValueRef, Rc<Vec<LLVMValueRef>>>,
     mods_any: Rc<Vec<LLVMValueRef>>,
@@ -387,6 +388,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
         facts: facts.to_vec(),
+        cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
         private: HashSet::new(),
         mods: HashMap::new(),
         mods_any: Rc::new(Vec::new()),
@@ -2543,7 +2545,8 @@ impl Ev {
             self.wasted = wasted0 + (self.steps - steps0);
             self.not_worth.insert(key);
             if std::env::var("MIX_GIVEUP").is_ok() {
-                eprintln!("mix: given up afterwards: {} at depth {} after {} steps, {} merges", name, depth, steps, merges);
+                let stack: Vec<String> = self.va_stack.iter().map(|f| ir::name(f.0)).collect();
+                eprintln!("mix: given up afterwards: {} at depth {} after {} steps, {} merges; in {}", name, depth, steps, merges, stack.join(" > "));
             }
             *self.aborted.entry(format!("{name}: its course is not known")).or_default() += 1;
             let r = self.reach_of(f);
@@ -2682,6 +2685,33 @@ impl Ev {
             if let Some(expected) = fact {
                 let v = self.assume(c, expected as u64);
                 return Ok(Some(v));
+            }
+            // getresuid and getresgid: the three ids, where the plain
+            // call's result is assumed.
+            let plain = match n {
+                118 => Some(102),
+                120 => Some(104),
+                _ => None,
+            };
+            let id = plain.and_then(|p| self.facts.iter().find(|(nr, a, _)| *nr == p && a.is_none()).map(|f| f.2));
+            if let (Some(idv), [_, V::P(a, ao), V::P(b, bo), V::P(d, d_o)]) = (id, &args[..]) {
+                let places = [(*a, *ao), (*b, *bo), (*d, *d_o)];
+                self.settle();
+                let i32t = LLVMInt32TypeInContext(self.ctx);
+                let want = LLVMConstInt(i32t, idv as u64, 0);
+                let mut differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                for &(id, off) in &places {
+                    let at = self.address(id, off);
+                    let l = LLVMBuildLoad2(self.b, i32t, at, c"".as_ptr());
+                    LLVMSetAlignment(l, 1);
+                    let ne = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, want, c"".as_ptr());
+                    differs = LLVMBuildOr(self.b, differs, ne, c"".as_ptr());
+                }
+                self.unless(differs, Some(V::R(c)));
+                for &(id, off) in &places {
+                    self.store(id, off, V::C(want), i32t)?;
+                }
+                return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
             }
         }
         if matches!(number, Some(60) | Some(231)) {
@@ -3397,6 +3427,9 @@ impl Ev {
             let mut pslots = slots.clone();
             let r = if Some(succ) == j {
                 self.apply_phis(succ, bb, &mut penv).map(|_| End::Reached)
+            } else if self.cold_arms && self.cold(succ) {
+                self.bail_to(f, succ, &penv);
+                Err(Stop::Halt)
             } else {
                 self.run_blocks(f, &mut penv, succ, bb, j, depth, &mut pslots, act)
             };
@@ -4418,21 +4451,23 @@ impl Ev {
     /// Take a value the running program produced to be the one expected,
     /// and where it is not, go on as the program was written.
     unsafe fn assume(&mut self, c: LLVMValueRef, expected: u64) -> V {
-        let ids: Vec<ObjId> = self.st.objs.iter().filter(|(_, o)| o.rt.is_null() && !o.dead && o.kind != Kind::Func && o.kind != Kind::Global).map(|(id, _)| *id).collect();
-        for id in ids {
-            self.materialize(id);
-        }
-        self.flush_all();
+        self.settle();
         let want = LLVMConstInt(LLVMTypeOf(c), expected, 0);
         let differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, want, c"".as_ptr());
+        self.unless(differs, Some(V::R(c)));
+        V::C(want)
+    }
+
+    /// Where the condition holds, the program goes on as it was written,
+    /// the instruction in progress having given `carried`.
+    unsafe fn unless(&mut self, differs: LLVMValueRef, carried: Option<V>) {
         let other = self.new_block();
         let on = self.new_block();
         LLVMBuildCondBr(self.b, differs, other, on);
         self.set_block(other);
-        self.deopt(Some(V::R(c)));
+        self.deopt(carried);
         self.set_block(on);
         *self.endings.entry("an assumed result differs".to_string()).or_default() += 1;
-        V::C(want)
     }
 
     /// Go on as the program was written, from the calls now in progress:
@@ -4441,11 +4476,65 @@ impl Ev {
     /// innermost call in progress is to have returned. What the evaluator
     /// knows is as before afterwards: this is another path, and it ends.
     unsafe fn deopt(&mut self, value: Option<V>) {
+        self.unwind(value, std::ptr::null_mut());
+    }
+
+    /// An arm of a run-time branch that only reports and stops (it runs
+    /// into a call that does not return) is not worth evaluating: the
+    /// program goes on there as it was written.
+    unsafe fn cold(&mut self, succ: LLVMBasicBlockRef) -> bool {
+        let mut bb = succ;
+        for _ in 0..4 {
+            let insts = self.insts_of(bb);
+            for &x in insts.iter() {
+                if LLVMGetInstructionOpcode(x) == LLVMOpcode::LLVMCall {
+                    let callee = LLVMGetCalledValue(x);
+                    if !LLVMIsAFunction(callee).is_null() && ir::has_fn_attr(callee, self.k_noreturn)
+                        || !LLVMGetCallSiteEnumAttribute(x, llvm_sys::LLVMAttributeFunctionIndex, self.k_noreturn).is_null()
+                    {
+                        return true;
+                    }
+                }
+            }
+            let t = LLVMGetBasicBlockTerminator(bb);
+            if t.is_null() {
+                return false;
+            }
+            match LLVMGetInstructionOpcode(t) {
+                LLVMOpcode::LLVMUnreachable => return true,
+                LLVMOpcode::LLVMBr if LLVMGetNumSuccessors(t) == 1 => bb = LLVMGetSuccessor(t, 0),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Leave the evaluated path at a block of the function in progress.
+    unsafe fn bail_to(&mut self, f: LLVMValueRef, succ: LLVMBasicBlockRef, env: &Env) {
+        self.settle();
+        let state = self.st.clone();
+        let insts = self.insts_of(succ);
+        let carried = self.finish(f, &insts, 0, env);
+        self.st = state;
+        self.unwind(carried, f);
+        *self.endings.entry("reports and stops, as written".to_string()).or_default() += 1;
+    }
+
+    /// Memory holds everything the evaluator knows.
+    unsafe fn settle(&mut self) {
+        let ids: Vec<ObjId> = self.st.objs.iter().filter(|(_, o)| o.rt.is_null() && !o.dead && o.kind != Kind::Func && o.kind != Kind::Global).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.materialize(id);
+        }
+        self.flush_all();
+    }
+
+    unsafe fn unwind(&mut self, value: Option<V>, inner: LLVMValueRef) {
         let frames = self.dframes.clone();
         let state = self.st.clone();
         let asynch = self.asynch;
         let mut carried = value;
-        let mut outer = std::ptr::null_mut();
+        let mut outer = inner;
         for (f, insts, n, env) in frames.iter().rev() {
             let mut env: Env = (**env).clone();
             if let Some(v) = carried {
@@ -4471,7 +4560,6 @@ impl Ev {
                 }
             }
         }
-        *self.endings.entry("goes on as written after a jump back".to_string()).or_default() += 1;
         self.st = state;
         self.asynch = asynch;
     }
