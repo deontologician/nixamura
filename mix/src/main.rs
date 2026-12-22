@@ -43,6 +43,10 @@ fn main() {
             // Fail unless evaluation reached the program's own end with
             // no call that can start a program left as written.
             "--complete" => complete = true,
+            // Run a command whose output the program reads from a pipe,
+            // here and now, to know what it will read. Only where running
+            // the program's commands is safe (a build sandbox).
+            "--run-commands" => std::env::set_var("MIX_RUN_COMMANDS", "1"),
             // The files that exist, each by its absolute path: one, or a
             // list of them, one to a line. Any other absolute path is
             // then taken not to exist (checked where the program runs).

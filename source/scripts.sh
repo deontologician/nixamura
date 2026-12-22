@@ -94,7 +94,9 @@ for ((i = 0; i < n; i++)); do
   mkdir -p "$dir"
   module=$(whole "$interp")
 
-  args=(--files "$work/files" --sealed-file "$file" --sealed-file "/etc/passwd=$etc/passwd" --execs "$dir/execs" --stats)
+  # --run-commands: this runs in a build sandbox, so a command inside
+  # $(...) can be run to learn what the script will read from it.
+  args=(--run-commands --files "$work/files" --sealed-file "$file" --sealed-file "/etc/passwd=$etc/passwd" --execs "$dir/execs" --stats)
   mapfile -t env < <(cmd '.env[]')
   if [ "${#env[@]}" -eq 0 ]; then args+=(--no-env); fi
   for e in "${env[@]}"; do args+=(--env "$e"); done

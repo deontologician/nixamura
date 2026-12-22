@@ -102,6 +102,11 @@ struct State {
     /// under: the two share a position, so a call on the old number that
     /// is not followed ends what is known of the new one.
     fd_shared: im_rc::HashMap<u64, u64>,
+    /// The descriptors that are an end of a pipe this program made: which
+    /// pipe, and whether it is the end written to.
+    pipes: im_rc::HashMap<u64, (u64, bool)>,
+    /// How much of what a pipe was given (see `pipe_out`) has been read.
+    pipe_pos: im_rc::HashMap<u64, usize>,
     /// The process ids (run-time values) of children forked and not yet
     /// waited for.
     children: im_rc::Vector<LLVMValueRef>,
@@ -133,6 +138,51 @@ unsafe fn say(b: LLVMBuilderRef, i64t: LLVMTypeRef, text: &str) {
     let at = LLVMBuildPtrToInt(b, msg, i64t, c"".as_ptr());
     let mut a = [LLVMConstInt(i64t, 1, 0), LLVMConstInt(i64t, 2, 0), at, LLVMConstInt(i64t, text.len() as u64, 0)];
     LLVMBuildCall2(b, fty, asm, a.as_mut_ptr(), 4, c"".as_ptr());
+}
+
+/// Run a command as the program would start it, with nothing on its
+/// standard input, and give what it wrote to its standard output. None if
+/// it could not be started, did not end in ten seconds or was killed.
+fn run_command(path: &[u8], argv: &[Vec<u8>], envp: &[Vec<u8>], cwd: Option<&[u8]>) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    let os = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_os_string();
+    let mut cmd = std::process::Command::new(os(path));
+    if let Some(a0) = argv.first() {
+        cmd.arg0(os(a0));
+    }
+    cmd.args(argv.iter().skip(1).map(|a| os(a)));
+    cmd.env_clear();
+    for e in envp {
+        if let Some(k) = e.iter().position(|&b| b == b'=') {
+            cmd.env(os(&e[..k]), os(&e[k + 1..]));
+        }
+    }
+    cmd.current_dir(os(cwd.unwrap_or(b"/")));
+    cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = pipe.read_to_end(&mut out);
+        out
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().ok()?;
+                return status.code().map(|_| out);
+            }
+            Ok(None) if started.elapsed().as_secs() < 10 => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// For tests: write a run-time value to standard error, in hexadecimal
@@ -338,6 +388,13 @@ struct Ev {
     /// A run-time value that is another plus a constant.
     plus: HashMap<LLVMValueRef, (LLVMValueRef, u64)>,
     path_results: Vec<(Vec<u8>, i64)>,
+    /// --run-commands: a command whose output the program reads from a
+    /// pipe is run while specializing, and what it wrote is what the
+    /// program is expected to read (checked when it does).
+    run_commands: bool,
+    next_pipe: u64,
+    /// What the command writing to a pipe wrote when it was run here.
+    pipe_out: HashMap<u64, Vec<u8>>,
     /// The path of the last call on one, with what was expected (for MIX_GUARDS).
     last_path: Vec<u8>,
     /// The functions from which a call that starts a process or a program
@@ -600,7 +657,7 @@ pub unsafe fn specialize(
         gval: HashMap::new(),
         next_id: 1,
         indirect: Vec::new(),
-        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, is_child: false, fd_fl: im_rc::HashMap::new(), fd_shared: im_rc::HashMap::new(), fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, is_child: false, pipes: im_rc::HashMap::new(), pipe_pos: im_rc::HashMap::new(), fd_fl: im_rc::HashMap::new(), fd_shared: im_rc::HashMap::new(), fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
         touched: Vec::new(),
         conts: HashMap::new(),
         visits: HashMap::new(),
@@ -659,6 +716,9 @@ pub unsafe fn specialize(
             .map(|s| s.split('\n').filter_map(|r| r.rsplit_once('=').and_then(|(p, v)| Some((p.as_bytes().to_vec(), v.parse().ok()?)))).collect())
             .unwrap_or_default(),
         last_path: Vec::new(),
+        run_commands: std::env::var("MIX_RUN_COMMANDS").is_ok(),
+        next_pipe: 0,
+        pipe_out: HashMap::new(),
         sys_out: std::env::var("MIX_SYS_OUT")
             .map(|s| {
                 s.split(',')
@@ -2690,6 +2750,10 @@ impl Ev {
         if old == new {
             return;
         }
+        match self.st.pipes.get(&old).copied() {
+            Some(e) => self.st.pipes.insert(new, e),
+            None => self.st.pipes.remove(&new),
+        };
         if let Some(e) = self.st.fds.remove(&old) {
             self.st.fds.insert(new, e);
             if let Some(fl) = self.st.fd_fl.remove(&old) {
@@ -4011,6 +4075,41 @@ impl Ev {
             // among them) goes on as the program was written. What it
             // gives is then a count within what was asked for.
             if n == 0 {
+                // From a pipe whose writer was run while specializing, and
+                // which nothing here can still write to: what that wrote,
+                // then the end. Count and bytes are checked.
+                let from = match (k_arg(1), self.st.fdt.is_some() && !self.st.is_child) {
+                    (Some(fd), true) => match self.st.pipes.get(&fd) {
+                        Some(&(pipe, false)) if !self.st.pipes.values().any(|&e| e == (pipe, true)) => Some(pipe),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(pipe), Some(V::P(buf, off)), Some(room)) = (from, args.get(2).copied(), k_arg(3)) {
+                    if let Some(out) = self.pipe_out.get(&pipe).cloned() {
+                        let pos = self.st.pipe_pos.get(&pipe).copied().unwrap_or(0);
+                        let rest = &out[pos.min(out.len())..];
+                        if rest.is_empty() {
+                            return Ok(Some(self.assume(c, 0)));
+                        }
+                        if rest.len() as u64 <= room && rest.len() <= 1024 && off >= 0 && self.check(buf, off, rest.len()).is_ok() && !self.st.objs[&buf].read_only {
+                            self.settle();
+                            let i8t = LLVMInt8TypeInContext(self.ctx);
+                            let mut odd = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), rest.len() as u64, 0), c"".as_ptr());
+                            for (j, &byte) in rest.iter().enumerate() {
+                                let at = self.address(buf, off + j as i64);
+                                let l = LLVMBuildLoad2(self.b, i8t, at, c"".as_ptr());
+                                let ne = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, LLVMConstInt(i8t, byte as u64, 0), c"".as_ptr());
+                                odd = LLVMBuildOr(self.b, odd, ne, c"".as_ptr());
+                            }
+                            self.unless(odd, Some(V::R(c)));
+                            let bytes: Vec<B> = rest.iter().map(|x| B::K(*x)).collect();
+                            self.write(buf, off as usize, &bytes, false);
+                            self.st.pipe_pos.insert(pipe, out.len());
+                            return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(c), rest.len() as u64, 0))));
+                        }
+                    }
+                }
                 self.settle();
                 let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntSLT, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
                 self.unless(failed, Some(V::R(c)));
@@ -4027,6 +4126,7 @@ impl Ev {
                                 let mut t = table.clone();
                                 t.remove(&fd);
                                 self.st.fdt = Some(t);
+                                self.st.pipes.remove(&fd);
                             }
                             None => self.st.fdt = None,
                         }
@@ -4096,6 +4196,9 @@ impl Ev {
                             self.st.fdt = Some(t);
                             self.st.fds.remove(&k1);
                             self.st.fds.remove(&k2);
+                            self.next_pipe += 1;
+                            self.st.pipes.insert(k1, (self.next_pipe, false));
+                            self.st.pipes.insert(k2, (self.next_pipe, true));
                             return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(c), 0, 0))));
                         }
                         _ => self.st.fdt = None,
@@ -4272,6 +4375,20 @@ impl Ev {
                             self.active.len()
                         );
                     }
+                    // A child whose output goes to a pipe of this program:
+                    // run now, what it writes is what is expected there.
+                    if let (true, true, Some(true), Some(av), Some(ev), Some(&(pipe, true))) =
+                        (self.run_commands, self.st.is_child && self.st.fdt.is_some(), exists, &argv, &envp, self.st.pipes.get(&1))
+                    {
+                        if !self.pipe_out.contains_key(&pipe) {
+                            if let Some(out) = run_command(&path, av, ev, self.cwd.as_deref()) {
+                                if std::env::var("MIX_EXECS").is_ok() {
+                                    eprintln!("mix: ran {} here: it wrote {:?}", String::from_utf8_lossy(&path), String::from_utf8_lossy(&out));
+                                }
+                                self.pipe_out.insert(pipe, out);
+                            }
+                        }
+                    }
                     self.execs.push(Exec { path: path.clone(), argv, envp, exists, under: self.active.len() });
                 }
                 // What a call that names this path is given to answer
@@ -4308,6 +4425,7 @@ impl Ev {
                     self.st.fds.remove(&k);
                     self.st.fd_fl.remove(&k);
                     self.st.fd_shared.remove(&k);
+                    self.st.pipes.remove(&k);
                     if let (Some(idx), Some(fl)) = (self.sealed.iter().position(|f| f.0 == path), oflags) {
                         if fl & 3 == 0 && fl & 0o1000 == 0 {
                             // Opened for reading, its content given.
@@ -6651,6 +6769,10 @@ impl Ev {
         }
         let keep: Vec<u64> = st.fds.iter().filter(|(k, v)| ends.iter().all(|e| e.state.fds.get(*k) == Some(*v) && e.state.fd_fl.get(*k) == st.fd_fl.get(*k))).map(|(k, _)| *k).collect();
         st.fds = keep.into_iter().map(|k| (k, st.fds[&k])).collect();
+        if !ends.iter().all(|e| e.state.pipes == st.pipes && e.state.pipe_pos == st.pipe_pos) {
+            st.pipes.clear();
+            st.pipe_pos.clear();
+        }
         if !ends.iter().all(|e| e.state.fd_shared == st.fd_shared) {
             st.fds.clear();
             st.fd_shared.clear();

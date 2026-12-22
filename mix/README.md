@@ -162,7 +162,23 @@ during the kernel link. mosquitto's compiles and its image was not built
 either. chrony and lighttpd have no script. sshd's key generation still
 fails the build, because it uses `$(...)`.
 
-Why `$(...)` does not work: bash reads the command's output in a loop,
+`$(...)` with `--run-commands`: the command inside is run while
+specializing, and what it wrote is what the script is expected to read
+from it; the count and the bytes are checked when the script runs, and
+anything else goes on as bash was written. The image build passes the
+flag, since it runs in a sandbox. Outside one it runs the script's
+commands on the machine that specializes, so it is off unless asked for.
+
+Checked on four small scripts (same output as bash). In each the
+specialized program follows the substitution and finds the next command
+with the substituted text as a constant argument, and then leaves the
+compiled path once, at the wait for the substituted command: bash's
+SIGCHLD handler has usually collected that child already, which the
+specializer does not model, so the wait answers "no such child" where a
+child was expected. The result is right and the rest of the script runs
+as bash wrote it. Not yet tried in the image build.
+
+Without the flag: bash reads the command's output in a loop,
 and a loop the specializer cannot unroll is copied into the output as it
 was written, calls included. One of those calls (`zread`) can reach, by
 way of bash's signal checks and traps, nearly all of bash, so afterwards
