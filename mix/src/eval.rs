@@ -185,6 +185,9 @@ struct Ev {
     slot_of: HashMap<ObjId, LLVMValueRef>,
     fork_sites: HashMap<String, u64>,
     why: Vec<String>,
+    /// The instructions being evaluated, outermost first: the function,
+    /// its block's instructions, the position, and the values in scope.
+    dframes: Vec<(LLVMValueRef, Rc<Vec<LLVMValueRef>>, usize, *const Env)>,
     wasted: u64,
     hforks: u64,
     frame_id: u64,
@@ -376,6 +379,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         fork_sites: HashMap::new(),
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
+        dframes: Vec::new(),
         wasted: 0,
         hforks: 0,
         frame_id: 0,
@@ -1734,7 +1738,9 @@ impl Ev {
                 let r = if self.steps > self.budget {
                     abort("the evaluation budget is spent")
                 } else {
+                    self.dframes.push((f, insts.clone(), n, env as *const Env));
                     let mut flow = self.step(i, env, depth, slots);
+                    self.dframes.pop();
                     if let Ok(Flow::Jump(_)) = flow {
                         // A loop that goes round this often stays a loop.
                         let seen = self.visits.entry((act, i)).or_default();
@@ -1910,6 +1916,22 @@ impl Ev {
                 match a {
                     V::P(id, off) if LLVMGetVolatile(i) == 0 || !self.asynch => {
                         self.store(id, off, v, LLVMTypeOf(LLVMGetOperand(i, 0)))?;
+                        if LLVMGetVolatile(i) != 0 {
+                            // Memory has it at once, for code that comes
+                            // back by a jump.
+                            if self.st.objs[&id].rt.is_null() {
+                                self.materialize(id);
+                            }
+                            self.flush(id);
+                            // And as a volatile store, which the compiler
+                            // keeps where a jump back can see it.
+                            let ty = LLVMTypeOf(LLVMGetOperand(i, 0));
+                            let val = self.mat(v, ty);
+                            let a = self.address(id, off);
+                            let st = LLVMBuildStore(self.b, val, a);
+                            LLVMSetVolatile(st, 1);
+                            LLVMSetAlignment(st, 1);
+                        }
                     }
                     V::Q(id, _) => {
                         // Somewhere in one object: that object is unknown after.
@@ -2155,6 +2177,32 @@ impl Ev {
         if let Some(v) = self.string_function(i, &name, &args, env)? {
             return Ok(Some(v));
         }
+        if ["setjmp", "_setjmp", "sigsetjmp"].contains(&name.as_str()) && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind {
+            // The first return is the one evaluated on. Where the call
+            // returns again, by a jump back, the program goes on as it was
+            // written: memory holds all that was done until then, since
+            // every call left in the program finds it up to date.
+            let ids: Vec<ObjId> = self.st.objs.iter().filter(|(_, o)| o.rt.is_null() && !o.dead && o.kind != Kind::Func && o.kind != Kind::Global).map(|(id, _)| *id).collect();
+            for id in ids {
+                self.materialize(id);
+            }
+            self.flush_all();
+            let c = self.emit(i, env, true)?;
+            for a in &args {
+                if let V::P(id, _) | V::Q(id, _) = a {
+                    self.wipe(*id, None);
+                }
+            }
+            *self.residual.entry(name.to_string()).or_default() += 1;
+            let again = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+            let back = self.new_block();
+            let on = self.new_block();
+            LLVMBuildCondBr(self.b, again, back, on);
+            self.set_block(back);
+            self.deopt(Some(V::R(c)));
+            self.set_block(on);
+            return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
+        }
         if name == "__set_thread_area" && args.len() == 1 && LLVMCountBasicBlocks(f) == 0 {
             // The C library sets the thread pointer (x86-64: to the value
             // given). From here on the two are the same address.
@@ -2188,7 +2236,7 @@ impl Ev {
             let line = self.describe_call(&name, &args);
             self.calls.push(line);
         }
-        if ir::has_fn_attr(f, self.k_returns_twice) || ["setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "vfork"].contains(&name.as_str()) {
+        if ir::has_fn_attr(f, self.k_returns_twice) || ["__sigsetjmp", "vfork"].contains(&name.as_str()) {
             return abort("a call that returns twice");
         }
         let fty = LLVMGlobalGetValueType(f);
@@ -2210,10 +2258,10 @@ impl Ev {
         };
         // Where the call's course hangs mostly on what is not known,
         // evaluating it only copies it: the call is left instead, here and
-        // wherever it comes up again with arguments known to the same extent.
-        let key = (i, args.iter().map(|a| match a {
+        // wherever the function is called again with arguments known to the same extent.
+        let key = (f, args.iter().map(|a| match a {
             V::C(c) => *c as usize,
-            V::P(id, off) => (*id as usize) << 20 ^ (*off as usize) ^ 1,
+            V::P(..) => 1,
             V::R(_) | V::Q(..) => 0,
         }).collect::<Vec<usize>>());
         if self.not_worth.contains(&key) {
@@ -4098,6 +4146,47 @@ impl Ev {
             t.extend(ids);
         }
         ret
+    }
+
+    /// Go on as the program was written, from the calls now in progress:
+    /// the rest of each function being evaluated, innermost first, each
+    /// handed what the one inside it gave back. `value` is what the
+    /// innermost call in progress is to have returned. What the evaluator
+    /// knows is as before afterwards: this is another path, and it ends.
+    unsafe fn deopt(&mut self, value: Option<V>) {
+        let frames = self.dframes.clone();
+        let state = self.st.clone();
+        let asynch = self.asynch;
+        let mut carried = value;
+        let mut outer = std::ptr::null_mut();
+        for (f, insts, n, env) in frames.iter().rev() {
+            let mut env: Env = (**env).clone();
+            if let Some(v) = carried {
+                env.insert(insts[*n], v);
+            }
+            carried = self.finish(*f, insts, *n + 1, &env);
+            outer = *f;
+        }
+        if outer.is_null() {
+            LLVMBuildUnreachable(self.b);
+        } else {
+            let ty = LLVMGetReturnType(LLVMGlobalGetValueType(outer));
+            match carried {
+                Some(v) => {
+                    let v = self.mat(v, ty);
+                    LLVMBuildRet(self.b, v);
+                }
+                None if LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMVoidTypeKind => {
+                    LLVMBuildRetVoid(self.b);
+                }
+                None => {
+                    LLVMBuildUnreachable(self.b);
+                }
+            }
+        }
+        *self.endings.entry("goes on as written after a jump back".to_string()).or_default() += 1;
+        self.st = state;
+        self.asynch = asynch;
     }
 
     /// Finish a call from the middle: the rest of the function, from the
