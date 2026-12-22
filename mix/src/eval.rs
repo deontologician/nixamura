@@ -203,6 +203,13 @@ struct Ev {
     xor_of: HashMap<LLVMValueRef, (ObjId, i64, ObjId, i64)>,
     guard_volatile: bool,
     signals_default: bool,
+    /// Results known to lie in [0, 2^31).
+    small: HashSet<LLVMValueRef>,
+    mask_set: bool,
+    announce: bool,
+    announced: usize,
+    /// (resource, soft limit, hard limit)
+    rlimits: Vec<(u64, u64, u64)>,
     log_execs: bool,
     /// The handler the program last set for a signal: None where that is
     /// not known (set under a run-time branch, or not a known value).
@@ -453,6 +460,22 @@ pub unsafe fn specialize(
         guard_volatile: std::env::var("MIX_VOLATILE").map(|v| v != "0").unwrap_or(true),
         signals_default: std::env::var("MIX_SIGNALS_DEFAULT").is_ok(),
         sig_set: HashMap::new(),
+        small: HashSet::new(),
+        mask_set: false,
+        announce: std::env::var("MIX_ANNOUNCE").is_ok(),
+        announced: 0,
+        rlimits: std::env::var("MIX_RLIMITS")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|r| {
+                        let (res, lim) = r.split_once('=')?;
+                        let (cur, max) = lim.split_once(':').unwrap_or((lim, lim));
+                        let n = |x: &str| if x == "inf" { Some(u64::MAX) } else { x.parse().ok() };
+                        Some((res.parse().ok()?, n(cur)?, n(max)?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         log_execs: std::env::var("MIX_EXECS").is_ok(),
         inv_of: HashMap::new(),
         note: "",
@@ -2358,7 +2381,17 @@ impl Ev {
             LLVMInvoke | LLVMIndirectBr | LLVMResume | LLVMLandingPad | LLVMVAArg | LLVMCallBr => {
                 return abort("an instruction the evaluator does not model");
             }
-            _ => self.compute(i, op, env)?,
+            _ => {
+                let v = self.compute(i, op, env)?;
+                if let (LLVMTrunc | LLVMZExt | LLVMSExt, V::R(r)) = (op, v) {
+                    if let V::R(a) = self.opnd(env, LLVMGetOperand(i, 0)) {
+                        if self.small.contains(&a) && LLVMGetIntTypeWidth(LLVMTypeOf(i)) >= 32 {
+                            self.small.insert(r);
+                        }
+                    }
+                }
+                v
+            }
         };
         let val = match (val, self.tail) {
             (V::P(id, off), Some((v, len, aux))) if id == v && off >= len => V::P(aux, off - len),
@@ -2496,7 +2529,7 @@ impl Ev {
                         V::R(_) => false,
                     }
                 }
-                let nowhere = |n: u64| n == 0 || n >= u64::MAX - 4095;
+                let nowhere = |n: u64| n < 4096 || n >= u64::MAX - 4095;
                 match (marker(vs[0]), marker(vs[1])) {
                     (Some(a), Some(b)) => match pred {
                         LLVMIntEQ => return Ok(bit(a == b)),
@@ -2510,7 +2543,7 @@ impl Ev {
                     (Some(n), None) | (None, Some(n)) if nowhere(n) && (object(vs[0]) || object(vs[1])) => {
                         // An object lies above null and below the markers.
                         let marker_first = marker(vs[0]).is_some();
-                        let object_less = n != 0;
+                        let object_less = n >= 4096;
                         let less = object_less != marker_first;
                         match pred {
                             LLVMIntEQ => return Ok(bit(false)),
@@ -2521,6 +2554,29 @@ impl Ev {
                         }
                     }
                     _ => {}
+                }
+                // A process id or the like lies in [0, 2^31).
+                if let (V::R(a), V::C(k)) = (vs[0], vs[1]) {
+                    if self.small.contains(&a) && !LLVMIsAConstantInt(k).is_null() {
+                        let k = LLVMConstIntGetSExtValue(k);
+                        let out = if k < 0 {
+                            match pred {
+                                LLVMIntEQ | LLVMIntSLT | LLVMIntSLE | LLVMIntUGT | LLVMIntUGE => Some(false),
+                                LLVMIntNE | LLVMIntSGT | LLVMIntSGE | LLVMIntULT | LLVMIntULE => Some(true),
+                            }
+                        } else if k == 0 {
+                            match pred {
+                                LLVMIntSLT | LLVMIntULT => Some(false),
+                                LLVMIntSGE | LLVMIntUGE => Some(true),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(b) = out {
+                            return Ok(bit(b));
+                        }
+                    }
                 }
                 match (vs[0], vs[1]) {
                     (V::C(a), V::C(b)) => return Ok(self.wrap(LLVMBuildICmp(self.b, pred, a, b, e))),
@@ -2973,7 +3029,8 @@ impl Ev {
         // prctl requests that set something read what they are given.
         let sets = number == Some(157) && matches!(args.get(1).and_then(|v| const_int(*v)), Some(1 | 4 | 8 | 15 | 35 | 36 | 38));
         let quiet = sets || matches!(number, Some(n) if QUIET.contains(&n));
-        if text == b"syscall" && !matches!(number, Some(n) if n != 13 && n != 56 && n != 435) {
+        let query = number == Some(13) && matches!(args.get(2), Some(V::C(k)) if LLVMIsNull(*k) != 0 || const_int(V::C(*k)) == Some(0));
+        if text == b"syscall" && !query && !matches!(number, Some(n) if n != 13 && n != 56 && n != 435) {
             // rt_sigaction, clone, clone3, or a call not known.
             self.set_asynch();
         }
@@ -3180,7 +3237,7 @@ impl Ev {
                 });
                 if n == 59 {
                     let ptrt = self.ptrt;
-                    let mut vector = |ev: &mut Ev, v: Option<V>| -> Option<Vec<Vec<u8>>> {
+                    let vector = |ev: &mut Ev, v: Option<V>| -> Option<Vec<Vec<u8>>> {
                         let Some(V::P(id, off)) = v else { return None };
                         let mut out = Vec::new();
                         for k in 0..4096 {
@@ -3257,6 +3314,68 @@ impl Ev {
                     }
                     _ => {}
                 }
+            }
+            if n == 302 && std::env::var("MIX_STR").is_ok() {
+                let d: Vec<String> = args.iter().map(|a| self.describe(*a, 1)).collect();
+                eprintln!("mix: str: prlimit64 {} ; limits {:?}", d.join(" | "), self.rlimits);
+            }
+            // A resource limit given with --rlimit: what the query finds,
+            // checked. (prlimit64 of the program itself, nothing set.)
+            if let (302, Some(0), Some(res), Some(0), Some(&V::P(buf, boff))) =
+                (n, args.get(1).and_then(|v| const_int(*v)), args.get(2).and_then(|v| const_int(*v)), args.get(3).and_then(|v| const_int(*v)), args.get(4))
+            {
+                if let Some(&(_, cur, max)) = self.rlimits.iter().find(|r| r.0 == res) {
+                    self.settle();
+                    let i64t = self.i64t;
+                    let mut differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                    for (k, want) in [cur, max].into_iter().enumerate() {
+                        let at = self.address(buf, boff + 8 * k as i64);
+                        let l = LLVMBuildLoad2(self.b, i64t, at, c"".as_ptr());
+                        LLVMSetAlignment(l, 1);
+                        let ne = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, LLVMConstInt(i64t, want, 0), c"".as_ptr());
+                        differs = LLVMBuildOr(self.b, differs, ne, c"".as_ptr());
+                    }
+                    self.unless(differs, Some(V::R(c)));
+                    for (k, want) in [cur, max].into_iter().enumerate() {
+                        self.store(buf, boff + 8 * k as i64, V::C(LLVMConstInt(i64t, want, 0)), i64t)?;
+                    }
+                    return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
+                }
+            }
+            // Ids of the program itself: these calls do not fail.
+            if matches!(n, 39 | 110 | 111 | 186) || (matches!(n, 121 | 124) && args.get(1).and_then(|v| const_int(*v)) == Some(0)) {
+                if self.facts.iter().all(|f| f.0 != n) {
+                    self.small.insert(c);
+                }
+            }
+            // The signal mask the program is started with, where signals
+            // are given as inherited at their defaults: empty, until the
+            // program sets one. Checked.
+            if n == 14 {
+                let set_null = matches!(args.get(2), Some(V::C(k)) if LLVMIsNull(*k) != 0 || const_int(V::C(*k)) == Some(0));
+                if let (true, false, true, Some(&V::P(old, ooff))) = (self.signals_default, self.mask_set, set_null, args.get(3)) {
+                    self.settle();
+                    let i64t = self.i64t;
+                    let at = self.address(old, ooff);
+                    let l = LLVMBuildLoad2(self.b, i64t, at, c"".as_ptr());
+                    LLVMSetAlignment(l, 1);
+                    let other = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, LLVMConstInt(i64t, 0, 0), c"".as_ptr());
+                    let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                    let differs = LLVMBuildOr(self.b, other, failed, c"".as_ptr());
+                    self.unless(differs, Some(V::R(c)));
+                    self.store(old, ooff, V::C(LLVMConstInt(i64t, 0, 0)), i64t)?;
+                    return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
+                }
+                if !set_null {
+                    self.mask_set = true;
+                }
+            }
+            // Setting a signal's action or the signal mask, or asking the
+            // system's name, fails only on misuse: success is expected,
+            // and checked.
+            if matches!(n, 13 | 14 | 63) {
+                let v = self.assume(c, 0);
+                return Ok(Some(v));
             }
             let first = args.get(1).and_then(|v| const_int(*v));
             let fact = self.facts.iter().find(|(nr, a, _)| *nr == n && (a.is_none() || *a == first)).map(|f| f.2);
@@ -5389,6 +5508,33 @@ impl Ev {
         let asynch = self.asynch;
         let mut carried = value;
         let mut outer = inner;
+        if self.announce && self.in_deopt == 0 {
+            // For tests: say on standard error that the program goes on
+            // as it was written, and where it left.
+            self.announced += 1;
+            let stack: Vec<String> = self.va_stack.iter().rev().take(3).map(|f| ir::name(f.0)).collect();
+            let text = std::ffi::CString::new(format!("mix: as written from here (#{} in {})\n", self.announced, stack.join(" < "))).unwrap();
+            let msg = LLVMBuildGlobalString(self.b, text.as_ptr(), c"mix.say".as_ptr());
+            let i64t = self.i64t;
+            let mut params = [i64t; 4];
+            let fty = LLVMFunctionType(i64t, params.as_mut_ptr(), 4, 0);
+            let code = "syscall";
+            let cons = "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}";
+            let asm = LLVMGetInlineAsm(
+                fty,
+                code.as_ptr() as *mut _,
+                code.len(),
+                cons.as_ptr() as *mut _,
+                cons.len(),
+                1,
+                0,
+                llvm_sys::LLVMInlineAsmDialect::LLVMInlineAsmDialectATT,
+                0,
+            );
+            let at = LLVMBuildPtrToInt(self.b, msg, i64t, c"".as_ptr());
+            let mut a = [LLVMConstInt(i64t, 1, 0), LLVMConstInt(i64t, 2, 0), at, LLVMConstInt(i64t, text.as_bytes().len() as u64, 0)];
+            LLVMBuildCall2(self.b, fty, asm, a.as_mut_ptr(), 4, c"".as_ptr());
+        }
         self.in_deopt += 1;
         for (f, insts, n, env) in frames.iter().rev() {
             let mut env: Env = (**env).clone();

@@ -54,6 +54,16 @@ fn main() {
                 }
             }
             "--execs" => execs_out = args.next(),
+            // A resource limit the program is started with:
+            // --rlimit RESOURCE=SOFT[:HARD], numbers or "inf".
+            "--rlimit" => {
+                let v = args.next().unwrap_or_else(|| die("--rlimit RESOURCE=SOFT[:HARD]"));
+                let all = match std::env::var("MIX_RLIMITS") {
+                    Ok(a) => format!("{a},{v}"),
+                    Err(_) => v.clone(),
+                };
+                std::env::set_var("MIX_RLIMITS", all);
+            }
             // The program is started with every signal at its default.
             "--signals-default" => std::env::set_var("MIX_SIGNALS_DEFAULT", "1"),
             // The working directory the program is started in.
