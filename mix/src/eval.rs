@@ -94,6 +94,12 @@ struct State {
     /// It is only used to predict the number a call will give, and each
     /// prediction is checked where it is made.
     fdt: Option<im_rc::OrdSet<u64>>,
+    /// The status flags (as F_GETFL gives them) of such a descriptor.
+    fd_fl: im_rc::HashMap<u64, u64>,
+    /// A number such a descriptor was duplicated from and is still open
+    /// under: the two share a position, so a call on the old number that
+    /// is not followed ends what is known of the new one.
+    fd_shared: im_rc::HashMap<u64, u64>,
     /// The process ids (run-time values) of children forked and not yet
     /// waited for.
     children: im_rc::Vector<LLVMValueRef>,
@@ -514,7 +520,7 @@ pub unsafe fn specialize(
         gval: HashMap::new(),
         next_id: 1,
         indirect: Vec::new(),
-        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, fd_fl: im_rc::HashMap::new(), fd_shared: im_rc::HashMap::new(), fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
         touched: Vec::new(),
         conts: HashMap::new(),
         visits: HashMap::new(),
@@ -2446,6 +2452,23 @@ impl Ev {
         }
     }
 
+    /// Descriptor `new` now names what `old` names.
+    fn fd_dup(&mut self, old: u64, new: u64) {
+        self.st.fds.remove(&new);
+        self.st.fd_fl.remove(&new);
+        self.st.fd_shared.remove(&new);
+        if old == new {
+            return;
+        }
+        if let Some(e) = self.st.fds.remove(&old) {
+            self.st.fds.insert(new, e);
+            if let Some(fl) = self.st.fd_fl.remove(&old) {
+                self.st.fd_fl.insert(new, fl);
+            }
+            self.st.fd_shared.insert(old, new);
+        }
+    }
+
     /// Whether the arms of a branch hold different known addresses (or one
     /// an address and another none) in the same register or stack slot.
     unsafe fn addresses_part(&self, ends: &[PathEnd]) -> bool {
@@ -3691,6 +3714,17 @@ impl Ev {
             // The descriptor table: which numbers are in use.
             let opened_before = self.st.fdt.clone();
             let k_arg = |k: usize| args.get(k).and_then(|v| const_int(*v));
+            if let Some(old) = k_arg(1) {
+                if let Some(&to) = self.st.fd_shared.get(&old) {
+                    let harmless = n == 72 && matches!(k_arg(2), Some(1 | 2 | 3));
+                    if n == 3 {
+                        self.st.fd_shared.remove(&old);
+                    } else if !harmless {
+                        self.st.fds.remove(&to);
+                        self.st.fd_shared.remove(&old);
+                    }
+                }
+            }
             if let Some(table) = opened_before.clone() {
                 let lowest = |from: u64, t: &im_rc::OrdSet<u64>| (from..).find(|k| !t.contains(k)).unwrap();
                 match n {
@@ -3710,7 +3744,7 @@ impl Ev {
                             let mut t = table.clone();
                             t.insert(new);
                             self.st.fdt = Some(t);
-                            self.st.fds.remove(&new);
+                            self.fd_dup(old, new);
                             return Ok(Some(v));
                         }
                         _ => self.st.fdt = None,
@@ -3722,7 +3756,7 @@ impl Ev {
                             let mut t = table.clone();
                             t.insert(k);
                             self.st.fdt = Some(t);
-                            self.st.fds.remove(&k);
+                            self.fd_dup(old, k);
                             return Ok(Some(v));
                         }
                         _ => self.st.fdt = None,
@@ -3734,7 +3768,12 @@ impl Ev {
                             let mut t = table.clone();
                             t.insert(k);
                             self.st.fdt = Some(t);
-                            self.st.fds.remove(&k);
+                            self.fd_dup(old, k);
+                            return Ok(Some(v));
+                        }
+                        // Asked about a number that is not open.
+                        (Some(fd), Some(1 | 3), _) if !table.contains(&fd) => {
+                            let v = self.assume(c, (-9i64) as u64);
                             return Ok(Some(v));
                         }
                         (_, Some(0 | 1030), _) | (_, None, _) => self.st.fdt = None,
@@ -3973,10 +4012,13 @@ impl Ev {
                     table.insert(k);
                     self.st.fdt = Some(table);
                     self.st.fds.remove(&k);
+                    self.st.fd_fl.remove(&k);
+                    self.st.fd_shared.remove(&k);
                     if let (Some(idx), Some(fl)) = (self.sealed.iter().position(|f| f.0 == path), oflags) {
                         if fl & 3 == 0 && fl & 0o1000 == 0 {
                             // Opened for reading, its content given.
                             self.st.fds.insert(k, (idx, 0));
+                            self.st.fd_fl.insert(k, (fl & 0o6000) | 0o100000);
                         }
                     }
                     return Ok(Some(v));
@@ -4079,7 +4121,49 @@ impl Ev {
             }
             if let Some(root) = fd_root {
                 match n {
+                    // It is a file: not a terminal.
+                    16 if matches!(k_arg(2), Some(r) if r >> 8 == 0x54) => {
+                        let v = self.assume(c, (-25i64) as u64);
+                        return Ok(Some(v));
+                    }
+                    72 if k_arg(2) == Some(3) && self.st.fd_fl.contains_key(&root) => {
+                        let fl = self.st.fd_fl[&root];
+                        let v = self.assume(c, fl);
+                        return Ok(Some(v));
+                    }
+                    5 if matches!(args.get(2), Some(V::P(..))) => {
+                        // What it is, its permission bits (as on the
+                        // machine that specializes) and its size, checked
+                        // with the call's result.
+                        let Some(&V::P(buf, boff)) = args.get(2) else { unreachable!() };
+                        let idx = self.st.fds[&root].0;
+                        let mode = {
+                            use std::os::unix::ffi::OsStrExt;
+                            use std::os::unix::fs::MetadataExt;
+                            let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&self.sealed[idx].0));
+                            std::fs::metadata(p).ok().map(|m| m.mode()).filter(|m| m & 0o170000 == 0o100000).unwrap_or(0o100555)
+                        };
+                        let size = self.sealed[idx].1.len() as u64;
+                        self.settle();
+                        let i32t = LLVMInt32TypeInContext(self.ctx);
+                        let i64t = LLVMInt64TypeInContext(self.ctx);
+                        let at = self.address(buf, boff + 24);
+                        let l = LLVMBuildLoad2(self.b, i32t, at, c"".as_ptr());
+                        LLVMSetAlignment(l, 1);
+                        let at = self.address(buf, boff + 48);
+                        let l2 = LLVMBuildLoad2(self.b, i64t, at, c"".as_ptr());
+                        LLVMSetAlignment(l2, 1);
+                        let a = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, LLVMConstInt(i32t, mode as u64, 0), c"".as_ptr());
+                        let b = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l2, LLVMConstInt(i64t, size, 0), c"".as_ptr());
+                        let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                        let differs = LLVMBuildOr(self.b, LLVMBuildOr(self.b, a, b, c"".as_ptr()), failed, c"".as_ptr());
+                        self.unless(differs, Some(V::R(c)));
+                        self.store(buf, boff + 24, V::C(LLVMConstInt(i32t, mode as u64, 0)), i32t)?;
+                        self.store(buf, boff + 48, V::C(LLVMConstInt(i64t, size, 0)), i64t)?;
+                        return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
+                    }
                     3 => {
+                        self.st.fd_fl.remove(&root);
                         self.st.fds.remove(&root);
                         let v = self.assume(c, 0);
                         return Ok(Some(v));
@@ -6231,8 +6315,12 @@ impl Ev {
             // run time and goes on as written.
             st.fdt = if ends.iter().any(|e| e.state.fdt == base.fdt) { base.fdt.clone() } else { None };
         }
-        let keep: Vec<u64> = st.fds.iter().filter(|(k, v)| ends.iter().all(|e| e.state.fds.get(*k) == Some(*v))).map(|(k, _)| *k).collect();
+        let keep: Vec<u64> = st.fds.iter().filter(|(k, v)| ends.iter().all(|e| e.state.fds.get(*k) == Some(*v) && e.state.fd_fl.get(*k) == st.fd_fl.get(*k))).map(|(k, _)| *k).collect();
         st.fds = keep.into_iter().map(|k| (k, st.fds[&k])).collect();
+        if !ends.iter().all(|e| e.state.fd_shared == st.fd_shared) {
+            st.fds.clear();
+            st.fd_shared.clear();
+        }
         if !ends.iter().all(|e| e.state.children == st.children) {
             st.children.clear();
         }
