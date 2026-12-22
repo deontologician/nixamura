@@ -190,6 +190,7 @@ struct Ev {
     facts: Vec<(u64, Option<u64>, i64)>,
     cold_arms: bool,
     tracked: Option<ObjId>,
+    tame: bool,
     note: &'static str,
     last_left: String,
     in_deopt: u32,
@@ -394,6 +395,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         facts: facts.to_vec(),
         cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
         tracked: None,
+        tame: false,
         note: "",
         last_left: String::new(),
         in_deopt: 0,
@@ -598,6 +600,36 @@ impl Obj {
     fn visible(&self) -> bool {
         self.kind != Kind::Func && (self.kind == Kind::Global || self.kind == Kind::Thread || !self.rt.is_null())
     }
+}
+
+/// A constant vector of integers as the integer its bits make, element 0
+/// lowest: at most 64 bits.
+unsafe fn vector_bits(c: LLVMValueRef) -> Option<u64> {
+    let ty = LLVMTypeOf(c);
+    if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMVectorTypeKind {
+        return None;
+    }
+    let et = LLVMGetElementType(ty);
+    if LLVMGetTypeKind(et) != LLVMTypeKind::LLVMIntegerTypeKind {
+        return None;
+    }
+    let (w, n) = (LLVMGetIntTypeWidth(et), LLVMGetVectorSize(ty));
+    if w * n > 64 {
+        return None;
+    }
+    let mut out = 0u64;
+    for k in 0..n {
+        let x = LLVMGetAggregateElement(c, k);
+        if x.is_null() {
+            return None;
+        }
+        if !LLVMIsAConstantInt(x).is_null() {
+            out |= LLVMConstIntGetZExtValue(x) << (k * w);
+        } else if LLVMIsUndef(x) == 0 && LLVMIsPoison(x) == 0 {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 unsafe fn const_int(v: V) -> Option<u64> {
@@ -1202,7 +1234,7 @@ impl Ev {
             if self.log_havoc > 0 && o.kind == Kind::Arg {
                 let at = LLVMGetLastInstruction(self.cur);
                 let frame = self.va_stack.last().map(|f| ir::name(f.0)).unwrap_or_default();
-                eprintln!("mix: argument object {} leaves the model in {} after: {}", id, frame, if at.is_null() { String::new() } else { ir::text(at).trim().chars().take(150).collect() });
+                eprintln!("mix: argument object {} leaves the model{} ({}, last left {}) in {} after: {}", id, if self.in_deopt > 0 { " on a path as written" } else { "" }, self.note, self.last_left, frame, if at.is_null() { String::new() } else { ir::text(at).trim().chars().take(150).collect() });
             }
             if o.rt.is_null() {
                 self.materialize(id);
@@ -2323,8 +2355,21 @@ impl Ev {
                     return Ok(self.wrap(LLVMBuildFCmp(self.b, LLVMGetFCmpPredicate(i), a, b, e)));
                 }
             }
+            LLVMInsertElement => {
+                if let (V::C(a), V::C(b), V::C(c)) = (vs[0], vs[1], vs[2]) {
+                    return Ok(self.wrap(LLVMBuildInsertElement(self.b, a, b, c, e)));
+                }
+            }
+            LLVMExtractElement => {
+                if let (V::C(a), V::C(b)) = (vs[0], vs[1]) {
+                    return Ok(self.wrap(LLVMBuildExtractElement(self.b, a, b, e)));
+                }
+            }
             LLVMTrunc | LLVMZExt | LLVMSExt | LLVMFPToUI | LLVMFPToSI | LLVMUIToFP | LLVMSIToFP | LLVMFPTrunc
             | LLVMFPExt | LLVMPtrToInt | LLVMIntToPtr | LLVMBitCast | LLVMAddrSpaceCast => match vs[0] {
+                V::C(a) if op == LLVMBitCast && vector_bits(a).is_some() && LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMIntegerTypeKind => {
+                    return Ok(V::C(LLVMConstInt(ty, vector_bits(a).unwrap(), 0)));
+                }
                 V::C(a) => return Ok(self.wrap(LLVMBuildCast(self.b, op, a, ty, e))),
                 V::P(..) if matches!(op, LLVMIntToPtr | LLVMBitCast) => return Ok(vs[0]),
                 V::P(..) if op == LLVMPtrToInt && LLVMGetIntTypeWidth(ty) == 64 => return Ok(vs[0]),
@@ -2451,6 +2496,16 @@ impl Ev {
         }
         if let Some(v) = self.string_function(i, &name, &args, env)? {
             return Ok(Some(v));
+        }
+        if ["__clock_gettime", "clock_gettime"].contains(&name.as_str()) && args.len() == 2 {
+            // It may go through the kernel's own code in the process (the
+            // vDSO), which writes the time and nothing else.
+            let r = self.reach_of(f);
+            let tame = Rc::new(Reach { globals: r.globals.clone(), all: false });
+            self.tame = true;
+            let c = self.leave(i, env, Some(tame), &name);
+            self.tame = false;
+            return Ok(ret(c?));
         }
         if ["setjmp", "_setjmp", "sigsetjmp"].contains(&name.as_str()) && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind {
             // The first return is the one evaluated on. Where the call
@@ -2783,7 +2838,7 @@ impl Ev {
     /// forget what it may have written.
     unsafe fn leave(&mut self, i: LLVMValueRef, env: &HashMap<LLVMValueRef, V>, reach: Option<Rc<Reach>>, name: &str) -> Res<LLVMValueRef> {
         self.note = "leave";
-        if self.tracked.is_some() {
+        if self.tracked.is_some() || self.log_havoc > 0 {
             self.last_left = format!("{} <- {}", name, ir::text(i).trim().chars().take(150).collect::<String>());
         }
         let n = LLVMGetNumArgOperands(i);
@@ -2794,7 +2849,7 @@ impl Ev {
             // thread, unless it is one of the C library's assembly routines.
             let callee = LLVMGetCalledValue(i);
             let callee = if LLVMIsAGlobalAlias(callee).is_null() { callee } else { LLVMAliasGetAliasee(callee) };
-            if LLVMIsAFunction(callee).is_null() || self.may_async(callee) {
+            if !self.tame && (LLVMIsAFunction(callee).is_null() || self.may_async(callee)) {
                 self.set_asynch();
             }
         }
@@ -2826,7 +2881,10 @@ impl Ev {
         self.flush_all();
         {
             let callee = LLVMGetCalledValue(i);
-            let mods = if wild && !LLVMIsAFunction(callee).is_null() && LLVMCountBasicBlocks(callee) == 0 {
+            let mods = if self.tame {
+                let all = self.reach_of(callee);
+                Rc::new(all.globals.iter().copied().filter(|g| self.private.contains(g)).collect())
+            } else if wild && !LLVMIsAFunction(callee).is_null() && LLVMCountBasicBlocks(callee) == 0 {
                 // An assembly routine handed a function may call it.
                 self.mods_any.clone()
             } else {
@@ -2937,6 +2995,17 @@ impl Ev {
         }
         if name.starts_with("llvm.expect.") || name.starts_with("llvm.threadlocal.address") {
             return Ok(Some(args[0]));
+        }
+        if name.starts_with("llvm.experimental.cttz.elts") {
+            if let V::C(c) = args[0] {
+                let vt = LLVMTypeOf(c);
+                if LLVMGetTypeKind(vt) == LLVMTypeKind::LLVMVectorTypeKind && LLVMGetIntTypeWidth(LLVMGetElementType(vt)) == 1 {
+                    if let Some(bits) = vector_bits(c) {
+                        let n = LLVMGetVectorSize(vt) as u64;
+                        return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), (bits.trailing_zeros() as u64).min(n), 0))));
+                    }
+                }
+            }
         }
         // Integer intrinsics on known values.
         let ty = LLVMTypeOf(i);
