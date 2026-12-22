@@ -191,6 +191,7 @@ struct Ev {
     cold_arms: bool,
     tracked: Option<ObjId>,
     note: &'static str,
+    last_left: String,
     in_deopt: u32,
     private: HashSet<LLVMValueRef>,
     mods: HashMap<LLVMValueRef, Rc<Vec<LLVMValueRef>>>,
@@ -394,6 +395,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
         tracked: None,
         note: "",
+        last_left: String::new(),
         in_deopt: 0,
         private: HashSet::new(),
         mods: HashMap::new(),
@@ -666,7 +668,7 @@ impl Ev {
     fn track(&self, id: ObjId, what: &str) {
         if self.tracked == Some(id) {
             let stack: Vec<String> = self.va_stack.iter().map(|f| unsafe { ir::name(f.0) }).collect();
-            eprintln!("mix: track: {what} ({}{}); in {}", self.note, if self.in_deopt > 0 { ", on a path as written" } else { "" }, stack.join(" > "));
+            eprintln!("mix: track: {what} ({}{}; last left {}); in {}", self.note, if self.in_deopt > 0 { ", on a path as written" } else { "" }, self.last_left, stack.join(" > "));
         }
     }
 
@@ -2781,6 +2783,9 @@ impl Ev {
     /// forget what it may have written.
     unsafe fn leave(&mut self, i: LLVMValueRef, env: &HashMap<LLVMValueRef, V>, reach: Option<Rc<Reach>>, name: &str) -> Res<LLVMValueRef> {
         self.note = "leave";
+        if self.tracked.is_some() {
+            self.last_left = format!("{} <- {}", name, ir::text(i).trim().chars().take(150).collect::<String>());
+        }
         let n = LLVMGetNumArgOperands(i);
         let mut roots = Vec::new();
         let mut wild = reach.as_ref().map(|r| r.all).unwrap_or(true);
@@ -3131,7 +3136,16 @@ impl Ev {
                 } else {
                     const_int(args[0]).zip(const_int(args[1])).and_then(|(a, b)| a.checked_mul(b))
                 };
-                let Some(size) = size.filter(|&s| s <= LIMIT) else { return Ok(Some(Some(V::R(c)))) };
+                let Some(size) = size.filter(|&s| s <= LIMIT) else {
+                    // An object of its own all the same: of a size and
+                    // contents not known, which no other pointer is into.
+                    let id = self.fresh();
+                    let mut o = Obj::new(Kind::Heap, Vec::new(), c, 16, false);
+                    o.all_unknown = true;
+                    self.insert(id, o);
+                    self.q_of.insert(c, id);
+                    return Ok(Some(Some(V::Q(id, c))));
+                };
                 let fill = if name == "malloc" { B::Undef } else { B::K(0) };
                 let id = self.fresh();
                 self.insert(id, Obj::new(Kind::Heap, vec![fill; size as usize], c, 16, false));
@@ -3159,10 +3173,21 @@ impl Ev {
                 let c = self.emit(i, env, false)?;
                 *self.residual.entry(name.to_string()).or_default() += 1;
                 let Some(size) = const_int(args[1]).filter(|&s| s <= LIMIT) else {
+                    let mut escaped = false;
                     if let Some(id) = old {
+                        escaped = self.st.objs[&id].escaped;
+                        if !escaped {
+                            // What it held may be read back from the new one.
+                            self.leak_pointees(id, None);
+                        }
                         self.obj_mut(id).dead = true;
                     }
-                    return Ok(Some(Some(V::R(c))));
+                    let id = self.fresh();
+                    let mut o = Obj::new(Kind::Heap, Vec::new(), c, 16, escaped);
+                    o.all_unknown = true;
+                    self.insert(id, o);
+                    self.q_of.insert(c, id);
+                    return Ok(Some(Some(V::Q(id, c))));
                 };
                 let mut bytes = vec![B::Undef; size as usize];
                 let mut escaped = false;
