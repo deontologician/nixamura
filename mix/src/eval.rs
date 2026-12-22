@@ -191,6 +191,8 @@ struct Ev {
     /// Results the outside world is taken to give: a system call's number,
     /// its first argument if that matters, and what it returns.
     facts: Vec<(u64, Option<u64>, i64)>,
+    files: Option<HashSet<Vec<u8>>>,
+    execs: Vec<Exec>,
     cold_arms: bool,
     tracked: Option<ObjId>,
     tame: bool,
@@ -263,7 +265,26 @@ const MAX_DEPTH: u32 = 400;
 /// variables lie below it.
 const TP_BASE: i64 = 1 << 16;
 
-pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: Option<&[Vec<u8>]>, facts: &[(u64, Option<u64>, i64)]) -> String {
+/// A program started with `execve`, as far as it is known where the
+/// call is made.
+pub struct Exec {
+    pub path: Vec<u8>,
+    pub argv: Option<Vec<Vec<u8>>>,
+    pub envp: Option<Vec<Vec<u8>>>,
+    /// Whether the file is among those given; None where none were.
+    pub exists: Option<bool>,
+    /// Run-time branches the call is under.
+    pub under: usize,
+}
+
+pub unsafe fn specialize(
+    m: LLVMModuleRef,
+    entry: &str,
+    argv: &[Vec<u8>],
+    envp: Option<&[Vec<u8>]>,
+    facts: &[(u64, Option<u64>, i64)],
+    files: Option<&HashSet<Vec<u8>>>,
+) -> (String, Vec<Exec>) {
     let ctx = LLVMGetModuleContext(m);
     let centry = std::ffi::CString::new(entry).unwrap();
     let f = LLVMGetNamedFunction(m, centry.as_ptr());
@@ -399,6 +420,8 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
         facts: facts.to_vec(),
+        files: files.cloned(),
+        execs: Vec::new(),
         cold_arms: std::env::var("MIX_COLD").map(|v| v != "0").unwrap_or(true),
         tracked: None,
         tame: false,
@@ -572,7 +595,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
     for c in &ev.calls {
         report.push_str(&format!("mix: call: {c}\n"));
     }
-    report
+    (report, std::mem::take(&mut ev.execs))
 }
 
 /// Give every value that lives across blocks a stack slot, in every
@@ -2033,6 +2056,8 @@ impl Ev {
                         self.rloops,
                         self.conts.len()
                     );
+                    let stack: Vec<String> = self.va_stack.iter().map(|f| ir::name(f.0)).collect();
+                    eprintln!("mix:   in {}", stack.join(" > "));
                 }
                 let r = if self.steps > self.budget {
                     abort("the evaluation budget is spent")
@@ -2578,6 +2603,28 @@ impl Ev {
         if let Some(v) = self.string_known(i, name.trim_start_matches("__"), &args)? {
             return Ok(Some(v));
         }
+        if std::env::var("MIX_STR").is_ok() && (name.starts_with("str") || name.contains("mem")) {
+            let show: Vec<String> = args
+                .iter()
+                .map(|a| match a {
+                    V::P(id, off) => {
+                        let Some(o) = self.st.objs.get(id) else { return format!("P({},{}) not loaded", id, off) };
+                        let b: Vec<String> = o.bytes.iter().skip((*off).max(0) as usize).take(6).map(|b| match b {
+                            B::K(c) => format!("{:02x}", c),
+                            B::P(..) => "P".into(),
+                            B::R(..) => "R".into(),
+                            B::U => "U".into(),
+                            _ => "?".into(),
+                        }).collect();
+                        format!("P({},{}) {:?} len {} [{}]", id, off, o.kind, o.bytes.len(), b.join(" "))
+                    }
+                    V::C(_) => "C".into(),
+                    V::R(_) => "R".into(),
+                    V::Q(id, _) => format!("Q({})", id),
+                })
+                .collect();
+            eprintln!("mix: str: {} not known: {}", name, show.join("; "));
+        }
         if let Some(v) = self.string_function(i, name.trim_start_matches("__"), &args, env)? {
             return Ok(Some(v));
         }
@@ -2803,7 +2850,9 @@ impl Ev {
             108, 110, 111, 186, 200, 202, 218, 231, 234, 257, 258, 263, 273, 292,
         ];
         const DEEP: &[u64] = &[13, 16, 19, 47, 56, 295, 299, 327];
-        let quiet = matches!(number, Some(n) if QUIET.contains(&n));
+        // prctl requests that set something read what they are given.
+        let sets = number == Some(157) && matches!(args.get(1).and_then(|v| const_int(*v)), Some(1 | 4 | 8 | 15 | 35 | 36 | 38));
+        let quiet = sets || matches!(number, Some(n) if QUIET.contains(&n));
         if text == b"syscall" && !matches!(number, Some(n) if n != 13 && n != 56 && n != 435) {
             // rt_sigaction, clone, clone3, or a call not known.
             self.set_asynch();
@@ -2836,6 +2885,12 @@ impl Ev {
             self.ensure(id)?;
             if wild {
                 self.escape(id)?;
+            }
+            // What is handed over is read where it stands: give it its
+            // place before what was written to it is written out.
+            let o = &self.st.objs[&id];
+            if o.rt.is_null() && !o.dead && o.kind != Kind::Func && o.kind != Kind::Global {
+                self.materialize(id);
             }
         }
         self.flush_all();
@@ -2889,6 +2944,60 @@ impl Ev {
             }
         }
         if let (Some(n), true) = (number, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind) {
+            // Calls that name a file, where the files that exist are given.
+            let at = match n {
+                2 | 4 | 6 | 21 | 59 | 89 => Some(1),
+                257 | 262 | 269 | 439 => Some(2),
+                _ => None,
+            };
+            let path = match at.and_then(|k| args.get(k).copied()) {
+                Some(v) => self.known_bytes(v, None, true).filter(|p| p.first() == Some(&b'/')),
+                None => None,
+            };
+            if let Some(path) = path {
+                let exists = self.files.as_ref().map(|f| f.contains(&path));
+                // A file given as a directory on the way is ENOTDIR.
+                let through = self.files.as_ref().map_or(false, |f| {
+                    (1..path.len()).any(|k| path[k] == b'/' && f.contains(&path[..k]))
+                });
+                if n == 59 {
+                    let ptrt = self.ptrt;
+                    let mut vector = |ev: &mut Ev, v: Option<V>| -> Option<Vec<Vec<u8>>> {
+                        let Some(V::P(id, off)) = v else { return None };
+                        let mut out = Vec::new();
+                        for k in 0..4096 {
+                            match ev.load(id, off + 8 * k, ptrt).ok()? {
+                                V::C(c) if LLVMIsNull(c) != 0 => return Some(out),
+                                p @ V::P(..) => out.push(ev.known_bytes(p, None, true)?),
+                                _ => return None,
+                            }
+                        }
+                        None
+                    };
+                    let argv = vector(self, args.get(2).copied());
+                    let envp = vector(self, args.get(3).copied());
+                    self.execs.push(Exec { path: path.clone(), argv, envp, exists, under: self.active.len() });
+                }
+                match exists {
+                    Some(false) => {
+                        let v = self.assume(c, (if through { -20i64 } else { -2 }) as u64);
+                        return Ok(Some(v));
+                    }
+                    Some(true) if n == 59 => {
+                        // The program is replaced; should the call come
+                        // back, it goes on as it was written.
+                        self.settle();
+                        self.deopt(Some(V::R(c)));
+                        *self.endings.entry("another program is started".to_string()).or_default() += 1;
+                        return Err(Stop::Halt);
+                    }
+                    Some(true) if n == 21 || n == 269 || n == 439 => {
+                        let v = self.assume(c, 0);
+                        return Ok(Some(v));
+                    }
+                    _ => {}
+                }
+            }
             let first = args.get(1).and_then(|v| const_int(*v));
             let fact = self.facts.iter().find(|(nr, a, _)| *nr == n && (a.is_none() || *a == first)).map(|f| f.2);
             if let Some(expected) = fact {
@@ -3271,7 +3380,26 @@ impl Ev {
                 let (Some(a), Some(b)) = (get(self, args[0]), get(self, args[1])) else { return Ok(None) };
                 Some(int(diff(&a, &b, n, name == "strncasecmp")))
             }
-            ("memcmp", 3) => {
+            ("memrchr", 3) => {
+                let (Some(n), Some(c), V::P(id, off)) = (const_int(args[2]), const_int(args[1]), args[0]) else { return Ok(None) };
+                let Some(a) = self.known_bytes(args[0], Some(n as usize), false) else { return Ok(None) };
+                Some(match a.iter().rposition(|x| *x == c as u8) {
+                    Some(k) => V::P(id, off + k as i64),
+                    None => V::C(LLVMConstNull(self.ptrt)),
+                })
+            }
+            ("strnlen", 2) => {
+                let Some(n) = const_int(args[1]) else { return Ok(None) };
+                let a = match self.known_bytes(args[0], None, true) {
+                    Some(a) => a.len().min(n as usize),
+                    None => match self.known_bytes(args[0], Some(n as usize), false) {
+                        Some(a) if !a.contains(&0) => n as usize,
+                        _ => return Ok(None),
+                    },
+                };
+                Some(int(a as i64))
+            }
+            ("memcmp" | "bcmp", 3) => {
                 let Some(n) = const_int(args[2]) else { return Ok(None) };
                 let n = n as usize;
                 let (Some(a), Some(b)) = (self.known_bytes(args[0], Some(n), false), self.known_bytes(args[1], Some(n), false)) else { return Ok(None) };

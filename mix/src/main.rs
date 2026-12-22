@@ -28,6 +28,8 @@ fn main() {
     let mut stats = false;
     let mut facts: Vec<(u64, Option<u64>, i64)> = Vec::new();
     let mut argv: Vec<Vec<u8>> = Vec::new();
+    let mut files: Option<std::collections::HashSet<Vec<u8>>> = None;
+    let mut execs_out: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-o" => output = args.next(),
@@ -37,6 +39,21 @@ fn main() {
                 env.get_or_insert_with(Vec::new);
             }
             "--stats" => stats = true,
+            // The files that exist, each by its absolute path: one, or a
+            // list of them, one to a line. Any other absolute path is
+            // then taken not to exist (checked where the program runs).
+            "--file" => {
+                files.get_or_insert_with(Default::default).insert(args.next().unwrap_or_else(|| die("--file PATH")).into_bytes());
+            }
+            "--files" => {
+                let list = args.next().unwrap_or_else(|| die("--files LIST"));
+                let text = std::fs::read(&list).unwrap_or_else(|_| die(&format!("cannot read {list}")));
+                let set = files.get_or_insert_with(Default::default);
+                for line in text.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
+                    set.insert(line.to_vec());
+                }
+            }
+            "--execs" => execs_out = args.next(),
             "--sys" => {
                 // NR=RESULT or NR:ARG=RESULT
                 let a = args.next().unwrap_or_else(|| die("--sys NR[:ARG]=RESULT"));
@@ -69,7 +86,42 @@ fn main() {
             let start = llvm_sys::core::LLVMGetNamedFunction(m, c"_start_c".as_ptr());
             if !start.is_null() && llvm_sys::core::LLVMCountBasicBlocks(start) > 0 { "_start_c" } else { "main" }.to_string()
         });
-        let report = eval::specialize(m, &entry, &argv, env.as_deref(), &facts);
+        let (report, execs) = eval::specialize(m, &entry, &argv, env.as_deref(), &facts, files.as_ref());
+        if let Some(path) = &execs_out {
+            // One line to a call: where it stands, the file, then the
+            // argument vector and the environment as JSON arrays.
+            let quote = |b: &[u8]| {
+                let mut s = String::from("\"");
+                for &c in b {
+                    match c {
+                        b'"' => s.push_str("\\\""),
+                        b'\\' => s.push_str("\\\\"),
+                        0x20..=0x7e => s.push(c as char),
+                        _ => s.push_str(&format!("\\u{:04x}", c)),
+                    }
+                }
+                s.push('"');
+                s
+            };
+            let list = |v: &Option<Vec<Vec<u8>>>| match v {
+                Some(v) => format!("[{}]", v.iter().map(|x| quote(x)).collect::<Vec<_>>().join(",")),
+                None => "null".to_string(),
+            };
+            let mut text = String::new();
+            for e in &execs {
+                text.push_str(&format!(
+                    "{{\"path\":{},\"exists\":{},\"under_branches\":{},\"argv\":{},\"env\":{}}}\n",
+                    quote(&e.path),
+                    e.exists.map_or("null".to_string(), |b| b.to_string()),
+                    e.under,
+                    list(&e.argv),
+                    list(&e.envp)
+                ));
+            }
+            if std::fs::write(path, text).is_err() {
+                die("cannot write the list of programs started");
+            }
+        }
         if stats {
             eprint!("{report}");
         }
