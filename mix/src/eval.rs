@@ -3227,7 +3227,7 @@ impl Ev {
         if self.worth > 0 {
             // A call in progress whose branches nearly all hang on what is
             // not known is given up, innermost first.
-            for &(id, steps0, forks0, wasted0) in self.frames.iter().skip(2).rev() {
+            for &(id, steps0, forks0, wasted0) in self.frames.iter().skip(4).rev() {
                 let forks = self.hforks - forks0;
                 let steps = (self.steps - steps0).saturating_sub(self.wasted - wasted0);
                 if forks >= 4 * self.worth_min && steps / forks < self.worth / 3 {
