@@ -196,6 +196,7 @@ struct Ev {
     tame: bool,
     carried: Vec<(ObjId, ObjId)>,
     xor_of: HashMap<LLVMValueRef, (ObjId, i64, ObjId, i64)>,
+    inv_of: HashMap<LLVMValueRef, (ObjId, i64, i64)>,
     note: &'static str,
     last_left: String,
     in_deopt: u32,
@@ -403,6 +404,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         tame: false,
         carried: Vec::new(),
         xor_of: HashMap::new(),
+        inv_of: HashMap::new(),
         note: "",
         last_left: String::new(),
         in_deopt: 0,
@@ -1244,6 +1246,9 @@ impl Ev {
             if self.log_havoc > 0 && o.kind == Kind::Arg {
                 let at = LLVMGetLastInstruction(self.cur);
                 let frame = self.va_stack.last().map(|f| ir::name(f.0)).unwrap_or_default();
+                if let Some((_, insts, n, _)) = self.dframes.last() {
+                    eprintln!("mix: argument object {} leaves the model at: {}", id, ir::text(insts[*n]).trim().chars().take(200).collect::<String>());
+                }
                 eprintln!("mix: argument object {} leaves the model{} ({}, last left {}) in {} after: {}", id, if self.in_deopt > 0 { " on a path as written" } else { "" }, self.note, self.last_left, frame, if at.is_null() { String::new() } else { ir::text(at).trim().chars().take(150).collect() });
             }
             if o.rt.is_null() {
@@ -2303,6 +2308,24 @@ impl Ev {
                         }
                     }
                     return Ok(V::R(self.emit(i, env, false)?));
+                }
+                (V::P(id, off), k @ V::C(_)) if op == LLVMXor && const_int(k) == Some(u64::MAX) && LLVMGetIntTypeWidth(ty) == 64 => {
+                    // -address - 1: half of a difference of two addresses,
+                    // as the compiler writes x - y - 1.
+                    self.ensure(id)?;
+                    let r = self.emit(i, env, false)?;
+                    self.inv_of.insert(r, (id, off, -1));
+                    return Ok(V::R(r));
+                }
+                (V::C(z), V::P(id, off)) if op == LLVMSub && LLVMIsNull(z) != 0 => {
+                    self.ensure(id)?;
+                    let r = self.emit(i, env, false)?;
+                    self.inv_of.insert(r, (id, off, 0));
+                    return Ok(V::R(r));
+                }
+                (V::P(a, x), V::R(r)) | (V::R(r), V::P(a, x)) if op == LLVMAdd && matches!(self.inv_of.get(&r), Some(&(b, _, _)) if b == a) => {
+                    let (_, y, k) = self.inv_of[&r];
+                    return Ok(V::C(LLVMConstInt(ty, (x - y + k) as u64, 1)));
                 }
                 (V::P(a, x), V::P(b, y)) if op == LLVMXor && a != b => {
                     // Two addresses compared bit by bit, as for how they
