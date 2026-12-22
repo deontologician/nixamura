@@ -283,6 +283,8 @@ struct Ev {
     /// A run-time value that is another plus a constant.
     plus: HashMap<LLVMValueRef, (LLVMValueRef, u64)>,
     path_results: Vec<(Vec<u8>, i64)>,
+    /// The path of the last call on one, with what was expected (for MIX_GUARDS).
+    last_path: Vec<u8>,
     /// The functions from which a call that starts a process or a program
     /// can be reached by direct calls (found when first asked for).
     starters: Option<HashSet<LLVMValueRef>>,
@@ -588,6 +590,7 @@ pub unsafe fn specialize(
         path_results: std::env::var("MIX_PATH_RESULTS")
             .map(|s| s.split('\n').filter_map(|r| r.rsplit_once('=').and_then(|(p, v)| Some((p.as_bytes().to_vec(), v.parse().ok()?)))).collect())
             .unwrap_or_default(),
+        last_path: Vec::new(),
         sys_out: std::env::var("MIX_SYS_OUT")
             .map(|s| {
                 s.split(',')
@@ -4108,6 +4111,7 @@ impl Ev {
                     85 => Some(0o1101),
                     _ => None,
                 };
+                self.last_path = format!("{} (call {n}, exists {exists:?})", String::from_utf8_lossy(&path)).into_bytes();
                 if std::env::var("MIX_FDT").is_ok() && oflags.is_some() {
                     eprintln!("mix: fdt: open of {} (exists {:?}, flags {:?}), table {:?}", String::from_utf8_lossy(&path), exists, oflags, opened_before.as_ref().map(|t| t.iter().copied().collect::<Vec<u64>>()));
                 }
@@ -4172,8 +4176,21 @@ impl Ev {
                         let at = self.address(buf, boff + 24);
                         let l = LLVMBuildLoad2(self.b, i32t, at, c"".as_ptr());
                         LLVMSetAlignment(l, 1);
-                        let other = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, want, c"".as_ptr());
                         let failed = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, LLVMConstInt(LLVMTypeOf(c), 0, 0), c"".as_ptr());
+                        if dir {
+                            // Of a directory only that it is one: its
+                            // permission bits on the machine that
+                            // specializes say nothing of the one it runs on.
+                            let kind = LLVMBuildAnd(self.b, l, LLVMConstInt(i32t, 0o170000, 0), c"".as_ptr());
+                            let other = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, kind, LLVMConstInt(i32t, 0o040000, 0), c"".as_ptr());
+                            let differs = LLVMBuildOr(self.b, other, failed, c"".as_ptr());
+                            self.unless(differs, Some(V::R(c)));
+                            self.maybe.insert(l, 0o047777);
+                            self.surely.insert(l, 0o040000);
+                            self.store(buf, boff + 24, V::R(l), i32t)?;
+                            return Ok(Some(V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0))));
+                        }
+                        let other = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, l, want, c"".as_ptr());
                         let differs = LLVMBuildOr(self.b, other, failed, c"".as_ptr());
                         self.unless(differs, Some(V::R(c)));
                         self.store(buf, boff + 24, V::C(want), i32t)?;
@@ -6656,6 +6673,9 @@ impl Ev {
             // as it was written, and where it left.
             self.announced += 1;
             let stack: Vec<String> = self.va_stack.iter().rev().take(3).map(|f| ir::name(f.0)).collect();
+            if std::env::var("MIX_GUARDS").is_ok() {
+                eprintln!("mix: guard #{}: in {}; the last call on a path was on {}", self.announced, stack.join(" < "), String::from_utf8_lossy(&self.last_path));
+            }
             say(self.b, self.i64t, &format!("mix: as written from here (#{} in {})\n", self.announced, stack.join(" < ")));
         }
         self.in_deopt += 1;
