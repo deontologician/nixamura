@@ -262,10 +262,16 @@ struct Ev {
     root_of: HashMap<LLVMValueRef, LLVMValueRef>,
     /// A child waited for is expected to have exited.
     exits_expected: bool,
+    /// How many branches may be open where arms are still kept apart to
+    /// the function's end, and how often that was done.
+    apart_depth: usize,
+    kept_apart: u64,
     /// Which frame `finish` is finishing, when not the innermost.
     finish_frame: Option<usize>,
     /// The bits of a run-time value that can be set, where some cannot.
     maybe: HashMap<LLVMValueRef, u64>,
+    /// The bits of a run-time value that are certainly set.
+    surely: HashMap<LLVMValueRef, u64>,
     /// A run-time value that is another plus a constant.
     plus: HashMap<LLVMValueRef, (LLVMValueRef, u64)>,
     path_results: Vec<(Vec<u8>, i64)>,
@@ -546,7 +552,10 @@ pub unsafe fn specialize(
         root_of: HashMap::new(),
         exits_expected: std::env::var("MIX_CHILD_STATUS_ANY").is_err(),
         finish_frame: None,
+        apart_depth: std::env::var("MIX_APART").ok().and_then(|s| s.parse().ok()).unwrap_or(6),
+        kept_apart: 0,
         maybe: HashMap::new(),
+        surely: HashMap::new(),
         plus: HashMap::new(),
         path_results: std::env::var("MIX_PATH_RESULTS")
             .map(|s| s.split('\n').filter_map(|r| r.rsplit_once('=').and_then(|(p, v)| Some((p.as_bytes().to_vec(), v.parse().ok()?)))).collect())
@@ -2053,26 +2062,43 @@ impl Ev {
             }
             _ => None,
         };
-        let mut can: Option<u64> = None;
-        if kind == LLVMTypeKind::LLVMIntegerTypeKind && size <= 8 && LLVMGetIntTypeWidth(ty) as usize == 8 * size {
+        let mut can: Option<(u64, u64)> = None;
+        if size <= 8 && (kind == LLVMTypeKind::LLVMIntegerTypeKind && LLVMGetIntTypeWidth(ty) as usize == 8 * size || kind == LLVMTypeKind::LLVMPointerTypeKind) {
             let o = &self.st.objs[&id];
-            let mut m = 0u64;
+            let (mut m, mut sure) = (0u64, 0u64);
             for k in 0..size {
-                m |= match (o.bytes[at + k], o.dirty[at + k]) {
-                    (B::K(x), false) => x as u64,
-                    _ => 0xff,
-                } << (8 * k);
+                let (a, b) = match o.bytes[at + k] {
+                    B::K(x) => (x as u64, x as u64),
+                    // A byte of a run-time value some of whose bits are known.
+                    B::R(v, j, _) if j < 8 => (
+                        (self.maybe.get(&v).copied().unwrap_or(u64::MAX) >> (8 * j as u32)) & 0xff,
+                        (self.surely.get(&v).copied().unwrap_or(0) >> (8 * j as u32)) & 0xff,
+                    ),
+                    _ => (0xff, 0),
+                };
+                m |= a << (8 * k);
+                sure |= b << (8 * k);
             }
-            if size < 8 && m != (1u64 << (8 * size)) - 1 || size == 8 && m != u64::MAX {
-                can = Some(m);
+            if m == sure && kind == LLVMTypeKind::LLVMIntegerTypeKind {
+                // Every bit is known.
+                return Ok(V::C(LLVMConstInt(ty, m, 0)));
+            }
+            if size < 8 && m != (1u64 << (8 * size)) - 1 || size == 8 && m != u64::MAX || sure != 0 {
+                can = Some((m, sure));
             }
         }
         self.flush(id);
         let a = self.address(id, off);
         let l = LLVMBuildLoad2(self.b, ty, a, c"".as_ptr());
         LLVMSetAlignment(l, 1);
-        if let Some(m) = can {
+        if let Some((m, sure)) = can {
+            if std::env::var("MIX_BITS").is_ok() {
+                eprintln!("mix: bits: load {} of object {id}+{off}: maybe {m:x} surely {sure:x}", ir::text(l));
+            }
             self.maybe.insert(l, m);
+            if sure != 0 {
+                self.surely.insert(l, sure);
+            }
         }
         if let Some(x) = into {
             self.q_of.insert(l, x);
@@ -2420,6 +2446,51 @@ impl Ev {
         }
     }
 
+    /// Whether the arms of a branch hold different known addresses (or one
+    /// an address and another none) in the same register or stack slot.
+    unsafe fn addresses_part(&self, ends: &[PathEnd]) -> bool {
+        let differ = |targets: &[Option<Option<(ObjId, i64)>>]| {
+            targets.iter().all(|t| t.is_some()) && targets.iter().any(|t| matches!(t, Some(Some(_)))) && targets.iter().any(|t| *t != targets[0])
+        };
+        for (k, _) in &ends[0].env {
+            let targets: Vec<Option<Option<(ObjId, i64)>>> = ends
+                .iter()
+                .map(|e| match e.env.get(k) {
+                    Some(V::P(id, off)) => Some(Some((*id, *off))),
+                    Some(V::C(c)) if LLVMGetTypeKind(LLVMTypeOf(*c)) == LLVMTypeKind::LLVMPointerTypeKind && LLVMIsNull(*c) != 0 => Some(None),
+                    _ => None,
+                })
+                .collect();
+            if differ(&targets) {
+                return true;
+            }
+        }
+        let mut ids: Vec<ObjId> = ends.iter().flat_map(|e| e.touched.iter().copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let objs: Option<Vec<&Rc<Obj>>> = ends.iter().map(|e| e.state.objs.get(&id)).collect();
+            let Some(objs) = objs else { continue };
+            if objs[0].kind != Kind::Alloca || objs[0].bytes.len() > 64 || objs.iter().any(|o| o.bytes.len() != objs[0].bytes.len() || o.dead) {
+                continue;
+            }
+            for at in (0..objs[0].bytes.len().saturating_sub(7)).step_by(8) {
+                let targets: Vec<Option<Option<(ObjId, i64)>>> = objs
+                    .iter()
+                    .map(|o| match o.bytes[at] {
+                        B::P(t, off, 0) if (1..8).all(|j| o.bytes[at + j] == B::P(t, off, j as u8)) => Some(Some((t, off))),
+                        B::K(0) if (1..8).all(|j| o.bytes[at + j] == B::K(0)) => Some(None),
+                        _ => None,
+                    })
+                    .collect();
+                if differ(&targets) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Go on after instruction `n` of `bb` once for each side of a fork, to
     /// the function's end.
     #[allow(clippy::too_many_arguments)]
@@ -2688,7 +2759,7 @@ impl Ev {
                 let mut v = self.compute(i, op, env)?;
                 // Which bits of the result can be set.
                 if let (V::R(r), true) = (v, LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMTypeKind::LLVMIntegerTypeKind && LLVMGetIntTypeWidth(LLVMTypeOf(i)) <= 64) {
-                    if matches!(op, LLVMAnd | LLVMOr | LLVMXor | LLVMShl | LLVMLShr | LLVMAShr | LLVMTrunc | LLVMZExt | LLVMSExt | LLVMMul | LLVMAdd | LLVMFreeze) {
+                    if matches!(op, LLVMAnd | LLVMOr | LLVMXor | LLVMShl | LLVMLShr | LLVMAShr | LLVMTrunc | LLVMZExt | LLVMSExt | LLVMMul | LLVMAdd | LLVMFreeze | LLVMPtrToInt) {
                         let w = LLVMGetIntTypeWidth(LLVMTypeOf(i));
                         let full = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                         let x = LLVMGetOperand(i, 0);
@@ -2706,7 +2777,7 @@ impl Ev {
                             LLVMLShr => kb.filter(|k| *k < 64).map(|k| pa >> k),
                             LLVMAShr if pa >> (w - 1) == 0 => kb.filter(|k| *k < 64).map(|k| pa >> k),
                             LLVMTrunc => Some(pa & full),
-                            LLVMZExt | LLVMFreeze => Some(pa),
+                            LLVMZExt | LLVMFreeze | LLVMPtrToInt => Some(pa),
                             LLVMSExt if pa >> (aw - 1) == 0 => Some(pa),
                             LLVMMul => kb.and_then(|k| {
                                 // A sum of shifted copies that do not overlap.
@@ -2724,11 +2795,39 @@ impl Ev {
                             }),
                             _ => None,
                         };
+                        // Which are certainly set.
+                        let sa = match a {
+                            V::C(_) => const_int(a).unwrap_or(0),
+                            V::R(x) => self.surely.get(&x).copied().unwrap_or(0),
+                            _ => 0,
+                        } & afull;
+                        let sb = match b {
+                            Some(V::C(k)) => const_int(V::C(k)).unwrap_or(0),
+                            Some(V::R(x)) => self.surely.get(&x).copied().unwrap_or(0),
+                            _ => 0,
+                        } & full;
+                        let sure = match op {
+                            LLVMAnd => sa & sb,
+                            LLVMOr => sa | sb,
+                            LLVMShl => kb.filter(|k| *k < 64).map(|k| (sa << k) & full).unwrap_or(0),
+                            LLVMLShr => kb.filter(|k| *k < 64).map(|k| sa >> k).unwrap_or(0),
+                            LLVMTrunc => sa & full,
+                            LLVMZExt | LLVMFreeze | LLVMPtrToInt => sa,
+                            _ => 0,
+                        };
                         if let Some(p) = p {
                             if p == 0 {
                                 v = V::C(LLVMConstInt(LLVMTypeOf(i), 0, 0));
-                            } else if p != full {
-                                self.maybe.insert(r, p);
+                            } else if p == sure {
+                                // Every bit that can be set is set.
+                                v = V::C(LLVMConstInt(LLVMTypeOf(i), sure, 0));
+                            } else {
+                                if p != full {
+                                    self.maybe.insert(r, p);
+                                }
+                                if sure != 0 {
+                                    self.surely.insert(r, sure);
+                                }
                             }
                         }
                         if let (LLVMAnd, V::R(x), Some(k)) = (op, a, kb) {
@@ -4962,7 +5061,7 @@ impl Ev {
         }
         self.forks += 1;
         *self.fork_sites.entry(ir::name(f)).or_default() += 1;
-        if self.why.iter().any(|w| *w == ir::name(f) || (w == "*" && self.in_deopt == 0)) && self.why_seen.insert(i) {
+        if self.why.iter().any(|w| *w == ir::name(f) || (w == "*" && self.in_deopt == 0)) && (self.why_seen.insert(i) || std::env::var("MIX_WHY_AGAIN").is_ok()) {
             // Say what the branch depends on, back through its block.
             eprintln!("mix: why: in {}: {}", ir::name(f), ir::text(i).trim());
             if let V::R(r) = self.opnd(env, LLVMGetOperand(i, 0)) {
@@ -5085,10 +5184,23 @@ impl Ev {
             self.st = base;
             return Err(e);
         }
+        // Where the arms hold different known addresses in the same place
+        // (which command to run next, say), meeting here would lose them:
+        // each arm goes on to the function's end instead.
+        let mut apart = ends.iter().any(|e| e.ret.is_some()) && ends.iter().any(|e| e.ret.is_none());
+        if !apart && ends.len() > 1 && ends.iter().all(|e| e.ret.is_none()) && self.active.len() < self.apart_depth && self.addresses_part(&ends) {
+            apart = true;
+            self.kept_apart += 1;
+        }
         // Where one arm ran to the function's end, the others do too.
-        if ends.iter().any(|e| e.ret.is_some()) && ends.iter().any(|e| e.ret.is_none()) {
+        if apart {
             let mut done = Vec::new();
+            self.active.push((act, i));
+            let mut failed = None;
             for mut e in ends {
+                if failed.is_some() {
+                    break;
+                }
                 if e.ret.is_some() {
                     done.push(e);
                     continue;
@@ -5113,11 +5225,13 @@ impl Ev {
                             done.push(PathEnd { block: o.block, env: e.env.clone(), slots: e.slots.clone(), state: o.state, touched: o.touched, ret: Some(o.ret), child: o.child });
                         }
                     }
-                    Err(x) => {
-                        self.st = base;
-                        return Err(x);
-                    }
+                    Err(x) => failed = Some(x),
                 }
+            }
+            self.active.pop();
+            if let Some(x) = failed {
+                self.st = base;
+                return Err(x);
             }
             ends = done;
         }
@@ -5145,6 +5259,26 @@ impl Ev {
         }
         if ends.is_empty() {
             return Err(Stop::Halt);
+        }
+        if ends.len() > 1 && ends.iter().all(|e| e.ret.is_some()) {
+            // At the function's end its stack slots that never needed an
+            // address are gone; they do not take part in the meeting.
+            let keep = self.st.clone();
+            for e in ends.iter_mut() {
+                self.st = e.state.clone();
+                self.touched.push(HashSet::new());
+                for id in std::mem::take(&mut e.slots) {
+                    if self.st.objs.get(&id).map(|o| o.rt.is_null()).unwrap_or(false) {
+                        self.remove(id);
+                        e.touched.remove(&id);
+                    } else {
+                        e.slots.push(id);
+                    }
+                }
+                self.touched.pop();
+                e.state = self.st.clone();
+            }
+            self.st = keep;
         }
         let ret = self.merge(f, &base, ends, env, slots);
         Ok(match ret {
