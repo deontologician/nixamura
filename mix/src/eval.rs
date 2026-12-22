@@ -185,6 +185,10 @@ struct Ev {
     slot_of: HashMap<ObjId, LLVMValueRef>,
     fork_sites: HashMap<String, u64>,
     why: Vec<String>,
+    private: HashSet<LLVMValueRef>,
+    mods: HashMap<LLVMValueRef, Rc<Vec<LLVMValueRef>>>,
+    mods_any: Rc<Vec<LLVMValueRef>>,
+    all_private: Option<Rc<Vec<LLVMValueRef>>>,
     /// The instructions being evaluated, outermost first: the function,
     /// its block's instructions, the position, and the values in scope.
     dframes: Vec<(LLVMValueRef, Rc<Vec<LLVMValueRef>>, usize, *const Env)>,
@@ -379,6 +383,10 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         fork_sites: HashMap::new(),
         why: std::env::var("MIX_WHY").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
         why_seen: HashSet::new(),
+        private: HashSet::new(),
+        mods: HashMap::new(),
+        mods_any: Rc::new(Vec::new()),
+        all_private: None,
         dframes: Vec::new(),
         wasted: 0,
         hforks: 0,
@@ -416,6 +424,7 @@ pub unsafe fn specialize(m: LLVMModuleRef, entry: &str, argv: &[Vec<u8>], envp: 
         watch: std::env::var("MIX_WATCH").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default(),
     };
     ev.find_indirect();
+    ev.analyse_writes();
     if !from_start {
         ev.before_entry(f);
     }
@@ -873,6 +882,164 @@ impl Ev {
 
     /// A call through a pointer may reach any function whose address is
     /// taken somewhere.
+    /// Which globals only ever have their own memory read and written
+    /// (their address is never a value), and for each function the ones
+    /// of those that running it can store to. Code that is not evaluated
+    /// can change such a global in no other way.
+    unsafe fn analyse_writes(&mut self) {
+        unsafe fn uses_ok(v: LLVMValueRef, depth: u32) -> bool {
+            if depth > 8 {
+                return false;
+            }
+            let mut u = LLVMGetFirstUse(v);
+            while !u.is_null() {
+                let user = LLVMGetUser(u);
+                let ok = if !LLVMIsALoadInst(user).is_null() {
+                    true
+                } else if !LLVMIsAStoreInst(user).is_null() {
+                    LLVMGetOperand(user, 1) == v && LLVMGetOperand(user, 0) != v
+                } else if !LLVMIsAGetElementPtrInst(user).is_null() {
+                    LLVMGetOperand(user, 0) == v && (1..LLVMGetNumOperands(user) as u32).all(|k| LLVMGetOperand(user, k) != v) && uses_ok(user, depth + 1)
+                } else if !LLVMIsAConstantExpr(user).is_null() {
+                    LLVMGetConstOpcode(user) == LLVMOpcode::LLVMGetElementPtr && LLVMGetOperand(user, 0) == v && uses_ok(user, depth + 1)
+                } else {
+                    false
+                };
+                if !ok {
+                    return false;
+                }
+                u = LLVMGetNextUse(u);
+            }
+            true
+        }
+        let mut index: HashMap<LLVMValueRef, usize> = HashMap::new();
+        let mut list = Vec::new();
+        for g in ir::globals(self.m) {
+            if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 && uses_ok(g, 0) {
+                index.insert(g, list.len());
+                list.push(g);
+                self.private.insert(g);
+            }
+        }
+        let words = list.len().div_ceil(64).max(1);
+        let funcs: Vec<LLVMValueRef> = ir::functions(self.m).into_iter().filter(|&f| LLVMCountBasicBlocks(f) > 0).collect();
+        let fidx: HashMap<LLVMValueRef, usize> = funcs.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+        let mut sets: Vec<Vec<u64>> = vec![vec![0u64; words]; funcs.len()];
+        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); funcs.len()];
+        let mut through: Vec<bool> = vec![false; funcs.len()];
+        for (k, &f) in funcs.iter().enumerate() {
+            for b in ir::blocks(f) {
+                for x in ir::instructions(b) {
+                    match LLVMGetInstructionOpcode(x) {
+                        LLVMOpcode::LLVMStore => {
+                            let mut p = LLVMGetOperand(x, 1);
+                            for _ in 0..16 {
+                                if !LLVMIsAGetElementPtrInst(p).is_null() || (!LLVMIsAConstantExpr(p).is_null() && LLVMGetConstOpcode(p) == LLVMOpcode::LLVMGetElementPtr) {
+                                    p = LLVMGetOperand(p, 0);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(&g) = index.get(&p) {
+                                sets[k][g / 64] |= 1 << (g % 64);
+                            }
+                        }
+                        LLVMOpcode::LLVMCall | LLVMOpcode::LLVMInvoke => {
+                            let callee = LLVMGetCalledValue(x);
+                            if !LLVMIsAInlineAsm(callee).is_null() {
+                                continue;
+                            }
+                            let callee = if LLVMIsAGlobalAlias(callee).is_null() { callee } else { LLVMAliasGetAliasee(callee) };
+                            if LLVMIsAFunction(callee).is_null() {
+                                through[k] = true;
+                            } else if let Some(&c) = fidx.get(&callee) {
+                                edges[k].push(c);
+                            }
+                            // A function handed on may be called.
+                            for a in 0..LLVMGetNumArgOperands(x) {
+                                let v = LLVMGetOperand(x, a);
+                                if !LLVMIsAFunction(v).is_null() {
+                                    if let Some(&c) = fidx.get(&v) {
+                                        edges[k].push(c);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let taken: Vec<usize> = self.indirect.iter().filter_map(|f| fidx.get(f).copied()).collect();
+        let mut any = vec![0u64; words];
+        loop {
+            let mut changed = false;
+            for &t in &taken {
+                for w in 0..words {
+                    let n = any[w] | sets[t][w];
+                    if n != any[w] {
+                        any[w] = n;
+                        changed = true;
+                    }
+                }
+            }
+            for k in 0..funcs.len() {
+                for e in 0..edges[k].len() {
+                    let c = edges[k][e];
+                    if c == k {
+                        continue;
+                    }
+                    for w in 0..words {
+                        let n = sets[k][w] | sets[c][w];
+                        if n != sets[k][w] {
+                            sets[k][w] = n;
+                            changed = true;
+                        }
+                    }
+                }
+                if through[k] {
+                    for w in 0..words {
+                        let n = sets[k][w] | any[w];
+                        if n != sets[k][w] {
+                            sets[k][w] = n;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let unpack = |bits: &Vec<u64>| -> Rc<Vec<LLVMValueRef>> { Rc::new(list.iter().enumerate().filter(|(g, _)| bits[g / 64] >> (g % 64) & 1 == 1).map(|(_, &v)| v).collect()) };
+        for (k, &f) in funcs.iter().enumerate() {
+            self.mods.insert(f, unpack(&sets[k]));
+        }
+        self.mods_any = unpack(&any);
+    }
+
+    /// The globals of the kind above that running the callee can store to.
+    unsafe fn mods_of(&mut self, callee: LLVMValueRef) -> Rc<Vec<LLVMValueRef>> {
+        let callee = if !callee.is_null() && !LLVMIsAGlobalAlias(callee).is_null() { LLVMAliasGetAliasee(callee) } else { callee };
+        if callee.is_null() || LLVMIsAFunction(callee).is_null() {
+            return self.mods_any.clone();
+        }
+        match self.mods.get(&callee) {
+            Some(m) => m.clone(),
+            None => Rc::new(Vec::new()),
+        }
+    }
+
+    /// They hold what the code left in the program put there.
+    unsafe fn wipe_mods(&mut self, mods: &[LLVMValueRef]) {
+        for &g in mods {
+            let id = self.global_id(g);
+            if self.ensure(id).is_ok() {
+                self.wipe(id, None);
+            }
+        }
+    }
+
     unsafe fn find_indirect(&mut self) {
         for f in ir::functions(self.m) {
             let mut u = LLVMGetFirstUse(f);
@@ -1205,6 +1372,10 @@ impl Ev {
             if o.read_only || o.dead || o.kind == Kind::Func || o.bytes.is_empty() {
                 continue;
             }
+            if self.gval.get(&id).map(|g| self.private.contains(g)).unwrap_or(false) {
+                // Stored to only by name: see wipe_mods.
+                continue;
+            }
             let o = self.obj_mut(id);
             o.bytes.fill(B::U);
             o.dirty.fill(false);
@@ -1317,20 +1488,42 @@ impl Ev {
             for &g in &r.globals {
                 if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
                     let id = self.global_id(g);
-                    self.escape(id)?;
+                    if self.private.contains(&g) {
+                        // Only what it points to can be got at through it.
+                        self.ensure(id)?;
+                        self.leak_pointees(id, None);
+                    } else {
+                        self.escape(id)?;
+                    }
                 }
             }
         }
-        if all && !self.st.all_escaped {
-            let roots = self.indirect.clone();
-            let r = self.closure(&roots, std::ptr::null_mut());
-            for g in r.globals {
-                if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
-                    let id = self.global_id(g);
-                    self.escape(id)?;
+        if all {
+            if self.all_private.is_none() {
+                let roots = self.indirect.clone();
+                let r = self.closure(&roots, std::ptr::null_mut());
+                let mut private = Vec::new();
+                for g in r.globals {
+                    if LLVMIsGlobalConstant(g) == 0 && LLVMIsThreadLocal(g) == 0 {
+                        if self.private.contains(&g) {
+                            private.push(g);
+                        } else {
+                            let id = self.global_id(g);
+                            self.escape(id)?;
+                        }
+                    }
+                }
+                self.all_private = Some(Rc::new(private));
+                self.st.all_escaped = true;
+            }
+            let private = self.all_private.clone().unwrap();
+            for &g in private.iter() {
+                if let Some(&id) = self.gid.get(&g) {
+                    if self.st.objs.contains_key(&id) {
+                        self.leak_pointees(id, None);
+                    }
                 }
             }
-            self.st.all_escaped = true;
         }
         Ok(())
     }
@@ -2490,6 +2683,16 @@ impl Ev {
         self.flush_all();
         let c = self.emit(i, env, true)?;
         self.flush_all();
+        {
+            let callee = LLVMGetCalledValue(i);
+            let mods = if wild && !LLVMIsAFunction(callee).is_null() && LLVMCountBasicBlocks(callee) == 0 {
+                // An assembly routine handed a function may call it.
+                self.mods_any.clone()
+            } else {
+                self.mods_of(callee)
+            };
+            self.wipe_mods(&mods);
+        }
         if wild {
             self.havoc();
         } else {
@@ -3427,6 +3630,10 @@ impl Ev {
                 }
             }
         }
+        for c in &callees {
+            let mods = self.mods_of(c.unwrap_or(std::ptr::null_mut()));
+            self.wipe_mods(&mods);
+        }
         match writes {
             None => self.havoc(),
             Some((written, _, mut roots, wild_call)) => {
@@ -4216,6 +4423,8 @@ impl Ev {
         let _ = self.escape_reach(Some(r));
         self.flush_all();
         let c = LLVMBuildCall2(self.b, LLVMGlobalGetValueType(g), g, args.as_mut_ptr(), args.len() as u32, c"".as_ptr());
+        let mods = self.mods_of(f);
+        self.wipe_mods(&mods);
         self.havoc();
         if LLVMGetTypeKind(LLVMTypeOf(c)) == LLVMTypeKind::LLVMVoidTypeKind {
             None
