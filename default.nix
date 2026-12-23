@@ -76,6 +76,21 @@ let
       ./tests/socket-accept.nix
       { nixamura.assume = needed; }
     ]).config.system.build.nixamura;
+  # The same in source form: sshd linked into the kernel, one process of it
+  # for each connection.
+  socketAcceptSource =
+    let
+      needed =
+        (evalNixos [
+          ./tests/socket-accept.nix
+          inSourceForm
+        ]).config.system.build.nixamura.assumptionIds;
+    in
+    (evalNixos [
+      ./tests/socket-accept.nix
+      inSourceForm
+      { nixamura.assume = needed; }
+    ]).config.system.build.nixamura;
   volumeTest = (evalNixos [ ./tests/volume.nix ]).config.system.build.nixamura;
   stopTest = (evalNixos [ ./tests/stop.nix ]).config.system.build.nixamura;
   secretTest = (evalNixos [ ./tests/secret.nix ]).config.system.build.nixamura;
@@ -581,6 +596,20 @@ in
     socket-source = qemuTest "socket-source" (pkgs.writeShellScript "socket-test" ''
       REQUEST_TIMEOUT=120 TIMEOUT=900 exec bash ${./tests/restart-test.sh} "$@"
     '') "${socketSource.image}/bzImage";
+    socket-accept-source =
+      pkgs.runCommand "nixamura-socket-accept-source-test"
+        {
+          nativeBuildInputs = [
+            pkgs.qemu_kvm
+            socketAcceptSource.tools
+          ];
+        }
+        ''
+          for round in 1 2; do
+            bash ${./tests/smoke-test.sh} sshd-per-connection ${socketAcceptSource.image}/bzImage 22 tcp \
+              'banner:SSH-2.0' | tee -a $out
+          done
+        '';
     socket-accept =
       pkgs.runCommand "nixamura-socket-accept-test"
         {
