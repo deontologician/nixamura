@@ -1211,8 +1211,11 @@ A program the specializer does not get through in fifteen minutes (or a
 script, or a file without bitcode) is started as before, and the build
 says which. dnsmasq's image boots this way with `mkdir`, `touch` and
 `chown` specialized and `dnsmasq --test` as before
-(`nix-build -A smoke-source-compiled-commands.dnsmasq`); it is the one
-module tried.
+(`nix-build -A smoke-source-compiled-commands.dnsmasq`). openssh's image
+boots this way too and answers with its banner: all eight commands of
+its key script are specialized, both `ssh-keygen` runs among them, and
+the script still leaves the compiled path once, at its first `$(...)`.
+Both results are from the tree before socket units were added.
 
 With `nixamura.callCommands = true` on top of that, a specialized
 command is also made a part of the compiled script, and the script
