@@ -65,6 +65,7 @@ let
     ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   socketTest = (evalNixos [ ./tests/socket.nix ]).config.system.build.nixamura;
+  socketSource = (evalNixos [ ./tests/socket-source.nix ]).config.system.build.nixamura;
   # sshd for each connection; the assumptions it needs are acknowledged as
   # the smoke corpus does.
   socketAcceptTest =
@@ -576,6 +577,9 @@ in
     socket = qemuTest "socket" (pkgs.writeShellScript "socket-test" ''
       REQUEST_TIMEOUT=60 exec bash ${./tests/restart-test.sh} "$@"
     '') "${socketTest.image}/bzImage";
+    socket-source = qemuTest "socket-source" (pkgs.writeShellScript "socket-test" ''
+      REQUEST_TIMEOUT=120 TIMEOUT=900 exec bash ${./tests/restart-test.sh} "$@"
+    '') "${socketSource.image}/bzImage";
     socket-accept =
       pkgs.runCommand "nixamura-socket-accept-test"
         {
