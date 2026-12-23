@@ -1307,11 +1307,11 @@ nothing booted, so it says the module's systemd settings are within what
 the generated init carries, and nothing about whether its packages build
 in the source-form set or whether the service then works.
 
-- **Accepted as they are (48):** adguardhome, httpd, atd, atftpd, bind,
+- **Accepted as they are (49):** adguardhome, httpd, atd, atftpd, bind,
   bird, blocky, couchdb, cron, dnscrypt-proxy, dovecot, endlessh,
   forgejo, frr, gotify, headscale, i2pd, icecast, influxdb, iperf3, kea,
   loki, miniflux, monit, murmur, nginx, ngircd, ntp, ntfy-sh, openntpd,
-  opensmtpd, pgbouncer, postfix, privoxy, radvd, redis, rspamd, squid,
+  opensmtpd, pgbouncer, postfix, privoxy, radvd, redis, rspamd, samba, squid,
   sslh, stubby, telegraf, tinyproxy, traefik, transmission, vector,
   victoriametrics, yggdrasil, zabbix-agent. (blocky, dnscrypt-proxy and
   miniflux after two more `serviceConfig` keys were classified:
@@ -1323,11 +1323,11 @@ in the source-form set or whether the service then works.
   .NET).
 - **Refused by nixpkgs in this package set (2):** varnish (marked
   insecure) and netdata (marked broken).
-- **Not determined (14):** tailscale, static-web-server, smartdns, nfs,
+- **Not determined (13):** tailscale, static-web-server, smartdns, nfs,
   pdns-recursor, powerdns, mpd, fail2ban and syncthing need a package
-  built before they can be evaluated, which was not done; postgresql,
-  samba and keepalived hang their service under a target the script does
-  not follow (PostgreSQL has its own check above); nsd and the node
+  built before they can be evaluated, which was not done; for postgresql
+  and keepalived the script does not find which unit to name (PostgreSQL
+  has its own check above); nsd and the node
   exporter failed on the test's own configuration.
 
 Whether those results hold for the tree as it is now was checked without
