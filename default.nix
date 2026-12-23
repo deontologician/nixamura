@@ -65,6 +65,16 @@ let
     ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
   socketTest = (evalNixos [ ./tests/socket.nix ]).config.system.build.nixamura;
+  # sshd for each connection; the assumptions it needs are acknowledged as
+  # the smoke corpus does.
+  socketAcceptTest =
+    let
+      needed = (evalNixos [ ./tests/socket-accept.nix ]).config.system.build.nixamura.assumptionIds;
+    in
+    (evalNixos [
+      ./tests/socket-accept.nix
+      { nixamura.assume = needed; }
+    ]).config.system.build.nixamura;
   volumeTest = (evalNixos [ ./tests/volume.nix ]).config.system.build.nixamura;
   stopTest = (evalNixos [ ./tests/stop.nix ]).config.system.build.nixamura;
   secretTest = (evalNixos [ ./tests/secret.nix ]).config.system.build.nixamura;
@@ -561,6 +571,20 @@ in
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
     socket = qemuTest "socket" ./tests/restart-test.sh "${socketTest.image}/bzImage";
+    socket-accept =
+      pkgs.runCommand "nixamura-socket-accept-test"
+        {
+          nativeBuildInputs = [
+            pkgs.qemu_kvm
+            socketAcceptTest.tools
+          ];
+        }
+        ''
+          for round in 1 2; do
+            bash ${./tests/smoke-test.sh} sshd-per-connection ${socketAcceptTest.image}/bzImage 22 tcp \
+              'banner:SSH-2.0' | tee -a $out
+          done
+        '';
     # The same service behind a launcher that forks and exits.
     forking = qemuTest "forking" ./tests/restart-test.sh "${forkingTest.image}/bzImage";
     # A program that opens a path fixed at compile time: the sealed store,

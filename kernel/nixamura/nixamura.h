@@ -373,9 +373,17 @@ static inline int nxm_exec(const char *name, const char *path,
  */
 #define NXM_LISTEN_ANY	0	/* a bare port: IPv6 and IPv4 where IPv6 is there */
 
+static struct task_struct *nxm_init_task;
+
+static inline void nxm_listen_data_ready(struct sock *sk)
+{
+	if (nxm_init_task)
+		wake_up_process(nxm_init_task);
+}
+
 static inline void nxm_listen_open(struct file **slot, const char *unit,
 				   int family, int type, const char *host,
-				   unsigned int port)
+				   unsigned int port, bool accept)
 {
 	struct sockaddr_storage ss = { };
 	struct socket *sock = NULL;
@@ -434,6 +442,9 @@ static inline void nxm_listen_open(struct file **slot, const char *unit,
 		err = PTR_ERR(file);
 		goto fail;
 	}
+	/* Accept=true: a connection wakes PID 1, which accepts it. */
+	if (accept)
+		sock->sk->sk_data_ready = nxm_listen_data_ready;
 	*slot = file;
 	return;
 release:
@@ -441,6 +452,40 @@ release:
 fail:
 	pr_err("nixamura: %s: cannot listen on %s port %u (%d)\n", unit,
 	       host ?: "any address", port, err);
+}
+
+/*
+ * Accept=true. PID 1, whenever it wakes: every connection waiting on the
+ * socket becomes a thread that runs the unit with the connection as its
+ * standard input and output (nxm_conn_stdio). PID 1 reaps it like any
+ * other child.
+ */
+static inline void nxm_accept_each(struct file *listening, const char *unit,
+				   int (*fn)(void *))
+{
+	struct socket *conn;
+
+	if (!listening)
+		return;
+	while (!kernel_accept(sock_from_file(listening), &conn, O_NONBLOCK)) {
+		struct file *file = sock_alloc_file(conn, 0, NULL);
+		pid_t pid;
+
+		if (IS_ERR(file))
+			continue;
+		pid = user_mode_thread(fn, file, SIGCHLD);
+		if (pid < 0) {
+			pr_err("nixamura: %s: cannot start for a connection (%d)\n", unit, pid);
+			fput(file);
+		}
+	}
+}
+
+static inline void nxm_conn_stdio(void *conn)
+{
+	replace_fd(0, conn, 0);
+	replace_fd(1, conn, 0);
+	fput(conn);
 }
 
 /* The calling thread, about to exec the unit's main program, takes them. */
@@ -550,7 +595,6 @@ static inline void nxm_kill(struct nxm_unit *unit)
  * Type=notify. Each notify unit has its own datagram socket, named in its
  * NOTIFY_SOCKET, so a readiness message needs no sender check.
  */
-static struct task_struct *nxm_init_task;
 
 static inline void nxm_notify_data_ready(struct sock *sk)
 {

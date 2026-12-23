@@ -79,6 +79,12 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     for svc in &notify {
         w!(out, "\tnxm_notify_drain(&{}_unit);", svc.ident);
     }
+    for svc in services.iter().filter(|s| s.accept) {
+        for k in 0..svc.listen.len() {
+            w!(out, "\tif ({}_accepting)", svc.ident);
+            w!(out, "\t\tnxm_accept_each({0}_listen[{k}], {1}, {0}_start);", svc.ident, c_string(&svc.name));
+        }
+    }
     w!(out, "}}");
     w!(out, "");
     w!(out, "/*");
@@ -118,13 +124,14 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
         for (k, l) in svc.listen.iter().enumerate() {
             w!(
                 out,
-                "\tnxm_listen_open(&{}_listen[{k}], {}, {}, {}, {}, {});",
+                "\tnxm_listen_open(&{}_listen[{k}], {}, {}, {}, {}, {}, {});",
                 svc.ident,
                 c_string(&svc.name),
                 l.family,
                 if l.stream { "SOCK_STREAM" } else { "SOCK_DGRAM" },
                 l.host.as_deref().map(c_string).unwrap_or("NULL".into()),
-                l.port
+                l.port,
+                svc.accept
             );
         }
     }
@@ -264,6 +271,8 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
         // The main program's environment: the unit's, and what
         // sd_listen_fds(3) reads. The process id is written before exec.
         w!(out, "static struct file *{ident}_listen[{}];", svc.listen.len());
+    }
+    if !svc.listen.is_empty() && !svc.accept {
         w!(out, "static char {ident}_listen_pid[32];");
         w!(out, "static const char *const {ident}_listen_envp[] = {{");
         for (key, value) in &svc.env {
@@ -372,11 +381,20 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
         w!(out, "}};");
     }
     w!(out, "");
-    w!(out, "static int {ident}_start(void *restart_delay_ms)");
-    w!(out, "{{");
-    w!(out, "\tnxm_delay((unsigned long)restart_delay_ms);");
-    w!(out, "\tnxm_setsid();");
-    w!(out, "\tnxm_stdin_null();");
+    if svc.accept {
+        w!(out, "static bool {ident}_accepting;");
+        w!(out, "/* One connection: it is the standard input and output. */");
+        w!(out, "static int {ident}_start(void *connection)");
+        w!(out, "{{");
+        w!(out, "\tnxm_setsid();");
+        w!(out, "\tnxm_conn_stdio(connection);");
+    } else {
+        w!(out, "static int {ident}_start(void *restart_delay_ms)");
+        w!(out, "{{");
+        w!(out, "\tnxm_delay((unsigned long)restart_delay_ms);");
+        w!(out, "\tnxm_setsid();");
+        w!(out, "\tnxm_stdin_null();");
+    }
     for (label, _) in &steps {
         if svc.forking && label == "start0" {
             w!(out, "\tnxm_subreaper();");
@@ -398,17 +416,23 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
         }
         w!(out, "\tif ({ident}_enter({privileged}))");
         w!(out, "\t\tgoto fail;");
-        w!(out, "\tnxm_started(&{u}, false);");
+        if !svc.accept {
+            w!(out, "\tnxm_started(&{u}, false);");
+        }
         let skip = usize::from(svc.start[0].flags.contains(&"NXM_ARGV0"));
         let mut envp = format!("{ident}_envp");
-        if !svc.listen.is_empty() {
+        if !svc.listen.is_empty() && !svc.accept {
             w!(out, "\tif (nxm_listen_pass({ident}_listen, {}, {ident}_listen_pid, sizeof({ident}_listen_pid)))", svc.listen.len());
             w!(out, "\t\tgoto fail;");
             envp = format!("{ident}_listen_envp");
         }
         w!(out, "\treturn nxm_exec({}, {ident}_argv[0], {ident}_argv + {skip}, {envp});", c_string(name));
     }
-    if !steps.is_empty() || !runs {
+    if svc.accept {
+        w!(out, "fail:");
+        w!(out, "\tpr_err(\"nixamura: {name}: not started for a connection\\n\");");
+        w!(out, "\tdo_exit(1 << 8);");
+    } else if !steps.is_empty() || !runs {
         w!(out, "fail:");
         w!(out, "\tnxm_started(&{u}, true);");
         w!(out, "\tdo_exit(1 << 8);");
@@ -473,7 +497,11 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
         w!(out, "\t\treturn;");
         w!(out, "\t}}");
     }
-    w!(out, "\tnxm_spawn(&{u}, {ident}_start, 0);");
+    if svc.accept {
+        w!(out, "\t{ident}_accepting = true;");
+    } else {
+        w!(out, "\tnxm_spawn(&{u}, {ident}_start, 0);");
+    }
     if oneshot {
         w!(out, "\tstatus = nxm_wait_exit(&{u});");
         w!(out, "\tif (status) {{");

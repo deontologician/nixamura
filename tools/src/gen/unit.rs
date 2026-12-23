@@ -477,6 +477,8 @@ pub struct Service {
     pub notify_path: String,
     /// What the unit's socket unit listens on, in descriptor order.
     pub listen: Vec<Listen>,
+    /// Accept=true: one process of the unit for each connection.
+    pub accept: bool,
     pub pre: Vec<Command>,
     pub start: Vec<Command>,
     pub post: Vec<Command>,
@@ -825,6 +827,10 @@ impl Service {
             let stream = py::to_str(entry.at("type")?) == "stream";
             listen.push(Listen::parse(stream, &py::to_str(entry.at("address")?)).map_err(|e| format!("{where_}: {e}"))?);
         }
+        let accept = fact.get("accept").is_some_and(py::truthy);
+        if accept && (kind != "simple" || restart != "no") {
+            return Err(format!("{where_}: a per-connection service must be Type=simple without Restart="));
+        }
         if !listen.is_empty() && kind != "simple" && kind != "notify" {
             return Err(format!("{where_}: a socket unit with Type={kind} is not supported"));
         }
@@ -938,6 +944,7 @@ impl Service {
             credentials_dir,
             notify_path,
             listen,
+            accept,
             pre,
             start,
             post,

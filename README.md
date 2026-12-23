@@ -1308,10 +1308,24 @@ The departure from systemd is that the service is started at boot, not
 at the first connection (assumption `service/<name>/socket`). A unit that
 orders itself after the socket or requires it gets the service. Only
 `ListenStream=` and `ListenDatagram=` with a port, an address and a
-port, or a path are taken; any other `socketConfig` key, and
-`Accept=true`, fail the build. `tests/socket.nix` is the check
-(`checks.socket`): three requests to one port answered by three
-processes. It has not been built or booted yet.
+port, or a path are taken; any other `socketConfig` key fails the build.
+`tests/socket.nix` is the check (`checks.socket`): three requests to one
+port answered by three processes.
+
+A socket unit with `Accept=true` starts a process for each connection.
+The unit to name in `nixamura.services` is then the template
+(`sshd@` for `services.openssh.startWhenNeeded`, `rsync@` for
+`services.rsyncd.socketActivated`), which must take the connection as
+`StandardInput=socket`. PID 1 is woken by the listening socket, accepts
+every waiting connection and starts a thread that runs the unit with the
+connection as its standard input and output. What systemd adds and this
+does not: an instance name (`%i` is empty), `REMOTE_ADDR` and
+`REMOTE_PORT`, and limits on connections (assumption
+`service/<name>@/socket`). `tests/socket-accept.nix` is the check
+(`checks.socket-accept`): an SSH banner from sshd started that way.
+
+Neither check has been built or booted yet; the generator's unit tests
+pass and the C it emits for both was read.
 
 ### Seventy more, evaluated only
 
@@ -1323,18 +1337,18 @@ nothing booted, so it says the module's systemd settings are within what
 the generated init carries, and nothing about whether its packages build
 in the source-form set or whether the service then works.
 
-- **Accepted as they are (49):** adguardhome, httpd, atd, atftpd, bind,
+- **Accepted as they are (51):** adguardhome, httpd, atd, atftpd, bind,
   bird, blocky, couchdb, cron, dnscrypt-proxy, dovecot, endlessh,
   forgejo, frr, gotify, headscale, i2pd, icecast, influxdb, iperf3, kea,
   loki, miniflux, monit, murmur, nginx, ngircd, ntp, ntfy-sh, openntpd,
-  opensmtpd, pgbouncer, postfix, privoxy, radvd, redis, rspamd, samba, squid,
+  opensmtpd, pgbouncer, postfix, privoxy, rabbitmq, radvd, redis, rspamd, rsyncd, samba, squid,
   sslh, stubby, telegraf, tinyproxy, traefik, transmission, vector,
   victoriametrics, yggdrasil, zabbix-agent. (blocky, dnscrypt-proxy and
   miniflux after two more `serviceConfig` keys were classified:
   `NonBlocking`, `WatchdogSignal`.)
-- **Refused by the extractor (1):** rsyncd, whose socket unit has
-  `Accept=true` (a process for each connection). rabbitmq was refused for
-  its `epmd.socket` until socket units were carried (below).
+- **Refused by the extractor (0):** rsyncd was refused because its
+  disabled socket unit was taken for an active one, and rabbitmq for its
+  `epmd.socket`, until socket units were carried (above).
 - **Cannot be source form (4):** vaultwarden, zookeeper, collectd and
   jellyfin need a compiler nixpkgs itself takes as a binary (Dart, a JDK,
   .NET).

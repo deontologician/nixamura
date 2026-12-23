@@ -400,7 +400,11 @@ let
     let
       n = lib.removeSuffix ".socket" u;
     in
-    if lib.hasSuffix ".socket" u && config.systemd.sockets ? ${n} && config.systemd.services ? ${n} then
+    if
+      lib.hasSuffix ".socket" u
+      && (config.systemd.sockets.${n}.enable or false)
+      && (config.systemd.services.${n}.enable or false)
+    then
       "${n}.service"
     else
       u;
@@ -633,7 +637,7 @@ let
         ++ map (k: p "${k}=${toString sc.${k}} is not supported") (
           builtins.filter (k: !(elem sc.${k} consoleLike)) stdio
         )
-        ++ optional ((sc.StandardInput or "null") != "null") (
+        ++ optional ((sc.StandardInput or "null") != (if perConnection then "socket" else "null")) (
           p "StandardInput=${sc.StandardInput} is not supported"
         )
         ++ map (u: p "conflicts with ${u}, which is also in the appliance") (
@@ -642,8 +646,20 @@ let
         ++ empty "bindsTo" unit.bindsTo
         ++ empty "onFailure" unit.onFailure
         ++ empty "startAt" (list unit.startAt)
-        ++ optional (socket != null && acceptEach) (
-          p "socket activation with Accept=true (a process for each connection) is not supported"
+        ++ optional (socket != null && acceptEach != perConnection) (
+          p (
+            if acceptEach then
+              "its socket unit has Accept=true, which starts ${name}@ for each connection; name that unit instead"
+            else
+              "is a template unit, but its socket unit does not have Accept=true"
+          )
+        )
+        ++ optional (perConnection && socket == null) (p "is a template unit with no socket unit to start it")
+        ++ optional (perConnection && (sc.StandardInput or "null") != "socket") (
+          p "is started for each connection but does not take it as StandardInput=socket"
+        )
+        ++ optional (perConnection && (sc.Restart or "no") != "no") (
+          p "Restart= on a per-connection service is not supported"
         )
         ++ optional (socketUnknown != [ ]) (
           p "unsupported socketConfig keys: ${concatStringsSep ", " socketUnknown}"
@@ -678,7 +694,13 @@ let
         ]);
       # The unit's socket unit, if it has one: what it listens on is opened
       # by PID 1 and handed to the service as systemd does (LISTEN_FDS).
-      socket = config.systemd.sockets.${name} or null;
+      # A template unit (name@) is the per-connection service of the
+      # socket unit without the @, which must then say Accept=true: PID 1
+      # accepts and starts one process of the unit for each connection,
+      # with the connection as its standard input and output.
+      perConnection = lib.hasSuffix "@" name;
+      socketUnit = config.systemd.sockets.${lib.removeSuffix "@" name} or null;
+      socket = if socketUnit != null && socketUnit.enable then socketUnit else null;
       socketCfg = if socket == null then { } else socket.socketConfig;
       listOf = v: if builtins.isList v then v else [ v ];
       listen =
@@ -702,11 +724,15 @@ let
       ];
       socketUnknown = builtins.filter (
         k:
-        !(elem k [
-          "ListenStream"
-          "ListenDatagram"
-          "Accept"
-        ])
+        !(
+          elem k [
+            "ListenStream"
+            "ListenDatagram"
+            "Accept"
+          ]
+          # How fast systemd lets a socket start its service: no limit here.
+          || (perConnection && hasPrefix "TriggerLimit" k)
+        )
       ) (attrNames socketCfg);
       a = suffix: statement: detail: {
         id = "service/${name}/${suffix}";
@@ -729,9 +755,14 @@ let
             { }
         )
         ++ optional (reload != { }) (a "reload" "is never reloaded" reload)
-        ++ optional (socket != null) (
+        ++ optional (socket != null && !perConnection) (
           a "socket"
             "is started at boot with its sockets already listening, where systemd would start it at the first connection"
+            { }
+        )
+        ++ optional (socket != null && perConnection) (
+          a "socket"
+            "does not need its instance name (%i is empty), REMOTE_ADDR or REMOTE_PORT, and is given no limit on connections at once or on how fast they come"
             { }
         )
         ++ optional (stop != { }) (
@@ -753,7 +784,7 @@ let
         ++ optional runtimeDir (
           a "runtime-directory" "finds the contents of its RuntimeDirectory still there after a restart" { }
         );
-      carried = lib.optionalAttrs (listen != [ ]) { inherit listen; } // {
+      carried = lib.optionalAttrs (listen != [ ]) { inherit listen; accept = perConnection; } // {
         inherit
           name
           type
