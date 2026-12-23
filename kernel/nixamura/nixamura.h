@@ -42,6 +42,9 @@
 #include <linux/completion.h>
 #include <linux/oom.h>
 #include <net/sock.h>
+#include <linux/in.h>
+#include <linux/in6.h>
+#include <linux/inet.h>
 #include <net/net_namespace.h>
 #ifdef CONFIG_NF_CONNTRACK
 #include <linux/icmp.h>
@@ -359,6 +362,101 @@ static inline int nxm_exec(const char *name, const char *path,
 		return 0;
 	pr_err("nixamura: %s: exec %s failed (%d)\n", name, path, err);
 	do_exit(127 << 8);
+}
+
+/*
+ * A socket unit's sockets. PID 1 opens each once, before any unit starts,
+ * and keeps it for the life of the machine: connections made while the
+ * service is down wait in the backlog. The service's main process gets
+ * them as descriptors 3 and up, with LISTEN_FDS and LISTEN_PID set, as
+ * sd_listen_fds(3) expects.
+ */
+#define NXM_LISTEN_ANY	0	/* a bare port: IPv6 and IPv4 where IPv6 is there */
+
+static inline void nxm_listen_open(struct file **slot, const char *unit,
+				   int family, int type, const char *host,
+				   unsigned int port)
+{
+	struct sockaddr_storage ss = { };
+	struct socket *sock = NULL;
+	struct file *file;
+	int len, err;
+
+	if (family == NXM_LISTEN_ANY) {
+		family = AF_INET6;
+		err = sock_create(AF_INET6, type, 0, &sock);
+		if (err) {
+			family = AF_INET;
+			err = sock_create(AF_INET, type, 0, &sock);
+		}
+	} else {
+		err = sock_create(family, type, 0, &sock);
+	}
+	if (err)
+		goto fail;
+	if (family == AF_UNIX) {
+		struct sockaddr_un *un = (struct sockaddr_un *)&ss;
+
+		un->sun_family = AF_UNIX;
+		strscpy(un->sun_path, host, sizeof(un->sun_path));
+		len = sizeof(*un);
+	} else if (family == AF_INET6) {
+		struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&ss;
+
+		in6->sin6_family = AF_INET6;
+		in6->sin6_port = htons(port);
+		if (host && !in6_pton(host, -1, (u8 *)&in6->sin6_addr, -1, NULL)) {
+			err = -EINVAL;
+			goto release;
+		}
+		len = sizeof(*in6);
+	} else {
+		struct sockaddr_in *in = (struct sockaddr_in *)&ss;
+
+		in->sin_family = AF_INET;
+		in->sin_port = htons(port);
+		if (host && !in4_pton(host, -1, (u8 *)&in->sin_addr, -1, NULL)) {
+			err = -EINVAL;
+			goto release;
+		}
+		len = sizeof(*in);
+	}
+	if (family != AF_UNIX)
+		sock->sk->sk_reuse = SK_CAN_REUSE;
+	err = kernel_bind(sock, (struct sockaddr *)&ss, len);
+	if (!err && type == SOCK_STREAM)
+		err = kernel_listen(sock, SOMAXCONN);
+	if (err)
+		goto release;
+	/* (On failure sock_alloc_file releases the socket itself.) */
+	file = sock_alloc_file(sock, 0, NULL);
+	if (IS_ERR(file)) {
+		err = PTR_ERR(file);
+		goto fail;
+	}
+	*slot = file;
+	return;
+release:
+	sock_release(sock);
+fail:
+	pr_err("nixamura: %s: cannot listen on %s port %u (%d)\n", unit,
+	       host ?: "any address", port, err);
+}
+
+/* The calling thread, about to exec the unit's main program, takes them. */
+static inline int nxm_listen_pass(struct file *const *files, unsigned int n,
+				  char *listen_pid, size_t size)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		int err = files[i] ? replace_fd(3 + i, files[i], 0) : -EBADF;
+
+		if (err < 0)
+			return err;
+	}
+	snprintf(listen_pid, size, "LISTEN_PID=%d", task_tgid_vnr(current));
+	return 0;
 }
 
 #define NXM_PRIVILEGED		1	/* "+" prefix: run as root */

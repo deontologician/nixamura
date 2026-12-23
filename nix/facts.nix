@@ -392,7 +392,30 @@ let
         wants = unique (words (unit.Wants or [ ]) ++ u.wants);
         requires = unique (words (unit.Requires or [ ]) ++ u.requires);
       };
-  svcs = lib.mapAttrs withPackaged (filterAttrs (_: u: u.enable) config.systemd.services);
+  # A socket unit stands for the service it starts: the image starts that
+  # service at boot with the sockets open (see `listen` below), so what
+  # orders itself after the socket, or needs it, gets the service.
+  socketService =
+    u:
+    let
+      n = lib.removeSuffix ".socket" u;
+    in
+    if lib.hasSuffix ".socket" u && config.systemd.sockets ? ${n} && config.systemd.services ? ${n} then
+      "${n}.service"
+    else
+      u;
+  socketServices =
+    u:
+    u
+    // {
+      after = unique (map socketService u.after);
+      before = unique (map socketService u.before);
+      wants = unique (map socketService u.wants);
+      requires = unique (map socketService u.requires);
+    };
+  svcs = lib.mapAttrs (n: u: socketServices (withPackaged n u)) (
+    filterAttrs (_: u: u.enable) config.systemd.services
+  );
   tgts = filterAttrs (_: u: u.enable) config.systemd.targets;
   isService = lib.hasSuffix ".service";
   isTarget = lib.hasSuffix ".target";
@@ -619,7 +642,16 @@ let
         ++ empty "bindsTo" unit.bindsTo
         ++ empty "onFailure" unit.onFailure
         ++ empty "startAt" (list unit.startAt)
-        ++ optional (config.systemd.sockets ? ${name}) (p "socket activation is not supported")
+        ++ optional (socket != null && acceptEach) (
+          p "socket activation with Accept=true (a process for each connection) is not supported"
+        )
+        ++ optional (socketUnknown != [ ]) (
+          p "unsupported socketConfig keys: ${concatStringsSep ", " socketUnknown}"
+        )
+        ++ optional (socket != null && listen == [ ]) (p "its socket unit listens on nothing")
+        ++ optional (socket != null && !(elem "sockets.target" socket.wantedBy)) (
+          p "its socket unit is not wanted by sockets.target"
+        )
         ++ optional (config.systemd.timers ? ${name}) (p "timer activation is not supported")
         ++ optional (config.systemd.paths ? ${name}) (p "path activation is not supported")
         ++ optional (userCfg == null && !dynamic) (p "User=${user} is not declared in users.users")
@@ -644,6 +676,38 @@ let
           "restart"
           true
         ]);
+      # The unit's socket unit, if it has one: what it listens on is opened
+      # by PID 1 and handed to the service as systemd does (LISTEN_FDS).
+      socket = config.systemd.sockets.${name} or null;
+      socketCfg = if socket == null then { } else socket.socketConfig;
+      listOf = v: if builtins.isList v then v else [ v ];
+      listen =
+        if socket == null then
+          [ ]
+        else
+          map (address: {
+            type = "stream";
+            address = toString address;
+          }) (socket.listenStreams ++ listOf (socketCfg.ListenStream or [ ]))
+          ++ map (address: {
+            type = "datagram";
+            address = toString address;
+          }) (socket.listenDatagrams ++ listOf (socketCfg.ListenDatagram or [ ]));
+      acceptEach = elem (socketCfg.Accept or false) [
+        true
+        "true"
+        "yes"
+        "1"
+        "on"
+      ];
+      socketUnknown = builtins.filter (
+        k:
+        !(elem k [
+          "ListenStream"
+          "ListenDatagram"
+          "Accept"
+        ])
+      ) (attrNames socketCfg);
       a = suffix: statement: detail: {
         id = "service/${name}/${suffix}";
         statement = "${name} ${statement}${
@@ -665,6 +729,11 @@ let
             { }
         )
         ++ optional (reload != { }) (a "reload" "is never reloaded" reload)
+        ++ optional (socket != null) (
+          a "socket"
+            "is started at boot with its sockets already listening, where systemd would start it at the first connection"
+            { }
+        )
         ++ optional (stop != { }) (
           a "stop"
             "is stopped only when the whole machine is asked to stop, by its KillSignal to all its processes and SIGKILL after TimeoutStopSec, whatever KillMode and ExecStop say; start timeouts are not enforced, and processes it leaves behind when it exits by itself are not killed"
@@ -684,7 +753,7 @@ let
         ++ optional runtimeDir (
           a "runtime-directory" "finds the contents of its RuntimeDirectory still there after a restart" { }
         );
-      carried = {
+      carried = lib.optionalAttrs (listen != [ ]) { inherit listen; } // {
         inherit
           name
           type

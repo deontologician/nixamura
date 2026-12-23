@@ -475,6 +475,8 @@ pub struct Service {
     pub credentials: Vec<Credential>,
     pub credentials_dir: String,
     pub notify_path: String,
+    /// What the unit's socket unit listens on, in descriptor order.
+    pub listen: Vec<Listen>,
     pub pre: Vec<Command>,
     pub start: Vec<Command>,
     pub post: Vec<Command>,
@@ -488,6 +490,41 @@ pub struct Service {
     pub argv: Vec<String>,
     /// Another unit is ordered after this one. Set by order_services.
     pub sync: bool,
+}
+
+/// One ListenStream= or ListenDatagram= of a socket unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listen {
+    pub stream: bool,
+    /// "NXM_LISTEN_ANY", "AF_INET", "AF_INET6" or "AF_UNIX".
+    pub family: &'static str,
+    /// An address, a path for AF_UNIX, or nothing for any address.
+    pub host: Option<String>,
+    pub port: u16,
+}
+
+impl Listen {
+    /// systemd.socket(5): a path, a port, "address:port" or "[address]:port".
+    pub fn parse(stream: bool, text: &str) -> Result<Listen, String> {
+        let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p != 0);
+        let made = |family, host: Option<&str>, port| Listen { stream, family, host: host.map(str::to_string), port };
+        if text.starts_with('/') {
+            return Ok(made("AF_UNIX", Some(text), 0));
+        }
+        if let Some(port) = port(text) {
+            return Ok(made("NXM_LISTEN_ANY", None, port));
+        }
+        if let Some((host, p)) = text.strip_prefix('[').and_then(|rest| rest.split_once("]:")) {
+            if let (Ok(_), Some(port)) = (host.parse::<std::net::Ipv6Addr>(), port(p)) {
+                return Ok(made("AF_INET6", Some(host), port));
+            }
+        } else if let Some((host, p)) = text.rsplit_once(':') {
+            if let (Ok(_), Some(port)) = (host.parse::<std::net::Ipv4Addr>(), port(p)) {
+                return Ok(made("AF_INET", Some(host), port));
+            }
+        }
+        Err(format!("a socket unit listening on {text:?} is not supported (a path, a port, or an address and a port)"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -783,6 +820,14 @@ impl Service {
             credentials_dir = format!("/run/credentials/{name}.service");
             env.insert("CREDENTIALS_DIRECTORY".into(), credentials_dir.clone());
         }
+        let mut listen = Vec::new();
+        for entry in fact.get("listen").map(Json::items).unwrap_or_default() {
+            let stream = py::to_str(entry.at("type")?) == "stream";
+            listen.push(Listen::parse(stream, &py::to_str(entry.at("address")?)).map_err(|e| format!("{where_}: {e}"))?);
+        }
+        if !listen.is_empty() && kind != "simple" && kind != "notify" {
+            return Err(format!("{where_}: a socket unit with Type={kind} is not supported"));
+        }
         let mut notify_path = String::new();
         if kind == "notify" {
             notify_path = format!("{NOTIFY_DIR}/{ident}");
@@ -892,6 +937,7 @@ impl Service {
             credentials,
             credentials_dir,
             notify_path,
+            listen,
             pre,
             start,
             post,

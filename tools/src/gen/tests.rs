@@ -243,3 +243,18 @@ fn python_text() {
     assert_eq!(py::splitlines("a\r\nb\rc\n"), ["a", "b", "c"]);
     assert_eq!(py::split(" a\tb\u{1f}c ").collect::<Vec<_>>(), ["a", "b", "c"]);
 }
+
+#[test]
+fn socket_unit_addresses() {
+    use super::unit::Listen;
+    let l = Listen::parse(true, "80").unwrap();
+    assert_eq!((l.family, l.host.as_deref(), l.port), ("NXM_LISTEN_ANY", None, 80));
+    let l = Listen::parse(true, "[::]:4369").unwrap();
+    assert_eq!((l.family, l.host.as_deref(), l.port), ("AF_INET6", Some("::"), 4369));
+    let l = Listen::parse(false, "127.0.0.1:53").unwrap();
+    assert_eq!((l.stream, l.family, l.host.as_deref(), l.port), (false, "AF_INET", Some("127.0.0.1"), 53));
+    let l = Listen::parse(true, "/run/x.sock").unwrap();
+    assert_eq!((l.family, l.host.as_deref()), ("AF_UNIX", Some("/run/x.sock")));
+    assert!(Listen::parse(true, "eth0:80").is_err());
+    assert!(Listen::parse(true, "@abstract").is_err());
+}

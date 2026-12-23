@@ -115,6 +115,20 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
         w!(out, "\tnxm_notify_open(&{}_unit, {});", svc.ident, c_string(&svc.notify_path));
     }
     for svc in services {
+        for (k, l) in svc.listen.iter().enumerate() {
+            w!(
+                out,
+                "\tnxm_listen_open(&{}_listen[{k}], {}, {}, {}, {}, {});",
+                svc.ident,
+                c_string(&svc.name),
+                l.family,
+                if l.stream { "SOCK_STREAM" } else { "SOCK_DGRAM" },
+                l.host.as_deref().map(c_string).unwrap_or("NULL".into()),
+                l.port
+            );
+        }
+    }
+    for svc in services {
         w!(out, "\t{}_up();", svc.ident);
     }
     w!(out, "");
@@ -246,6 +260,20 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
     }
     w!(out, "\tNULL,");
     w!(out, "}};");
+    if !svc.listen.is_empty() {
+        // The main program's environment: the unit's, and what
+        // sd_listen_fds(3) reads. The process id is written before exec.
+        w!(out, "static struct file *{ident}_listen[{}];", svc.listen.len());
+        w!(out, "static char {ident}_listen_pid[32];");
+        w!(out, "static const char *const {ident}_listen_envp[] = {{");
+        for (key, value) in &svc.env {
+            w!(out, "\t{},", c_string(&format!("{key}={value}")));
+        }
+        w!(out, "\t{},", c_string(&format!("LISTEN_FDS={}", svc.listen.len())));
+        w!(out, "\t{ident}_listen_pid,");
+        w!(out, "\tNULL,");
+        w!(out, "}};");
+    }
     if !svc.groups.is_empty() {
         let gids: Vec<String> = svc.groups.iter().map(|group| group.gid.to_string()).collect();
         w!(out, "static const gid_t {ident}_groups[] = {{ {} }};", gids.join(", "));
@@ -372,7 +400,13 @@ fn emit_service(out: &mut Vec<String>, svc: &Service) {
         w!(out, "\t\tgoto fail;");
         w!(out, "\tnxm_started(&{u}, false);");
         let skip = usize::from(svc.start[0].flags.contains(&"NXM_ARGV0"));
-        w!(out, "\treturn nxm_exec({}, {ident}_argv[0], {ident}_argv + {skip}, {ident}_envp);", c_string(name));
+        let mut envp = format!("{ident}_envp");
+        if !svc.listen.is_empty() {
+            w!(out, "\tif (nxm_listen_pass({ident}_listen, {}, {ident}_listen_pid, sizeof({ident}_listen_pid)))", svc.listen.len());
+            w!(out, "\t\tgoto fail;");
+            envp = format!("{ident}_listen_envp");
+        }
+        w!(out, "\treturn nxm_exec({}, {ident}_argv[0], {ident}_argv + {skip}, {envp});", c_string(name));
     }
     if !steps.is_empty() || !runs {
         w!(out, "fail:");

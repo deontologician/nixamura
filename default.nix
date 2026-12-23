@@ -64,6 +64,7 @@ let
       { nixamura.platform = "firecracker-x86_64"; }
     ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
+  socketTest = (evalNixos [ ./tests/socket.nix ]).config.system.build.nixamura;
   volumeTest = (evalNixos [ ./tests/volume.nix ]).config.system.build.nixamura;
   stopTest = (evalNixos [ ./tests/stop.nix ]).config.system.build.nixamura;
   secretTest = (evalNixos [ ./tests/secret.nix ]).config.system.build.nixamura;
@@ -446,6 +447,7 @@ in
     ;
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
+  socket-test-image = socketTest.image;
   inherit
     smoke
     smoke-source
@@ -558,6 +560,7 @@ in
     firewall = qemuTest "firewall" ./tests/firewall-test.sh "${nixamura.image}/bzImage";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
+    socket = qemuTest "socket" ./tests/restart-test.sh "${socketTest.image}/bzImage";
     # The same service behind a launcher that forks and exits.
     forking = qemuTest "forking" ./tests/restart-test.sh "${forkingTest.image}/bzImage";
     # A program that opens a path fixed at compile time: the sealed store,

@@ -1297,6 +1297,22 @@ CONNACK, an NTP reply.
   vsftpd (a forking service with a restart policy) and tor (`RootDirectory=`
   with bind mounts) were refused until those settings were carried.
 
+### Socket units
+
+A service with a socket unit of its own name (`systemd.sockets.<name>`,
+`Accept=false`) is carried: PID 1 opens what the unit listens on once,
+before any unit starts, and the service's main process gets the sockets
+as descriptors 3 and up with `LISTEN_FDS` and `LISTEN_PID` set. The
+sockets outlive the process, so connections made during a restart wait.
+The departure from systemd is that the service is started at boot, not
+at the first connection (assumption `service/<name>/socket`). A unit that
+orders itself after the socket or requires it gets the service. Only
+`ListenStream=` and `ListenDatagram=` with a port, an address and a
+port, or a path are taken; any other `socketConfig` key, and
+`Accept=true`, fail the build. `tests/socket.nix` is the check
+(`checks.socket`): three requests to one port answered by three
+processes. It has not been built or booted yet.
+
 ### Seventy more, evaluated only
 
 To see how far "a stock module as nixpkgs ships it" goes beyond the
@@ -1316,8 +1332,9 @@ in the source-form set or whether the service then works.
   victoriametrics, yggdrasil, zabbix-agent. (blocky, dnscrypt-proxy and
   miniflux after two more `serviceConfig` keys were classified:
   `NonBlocking`, `WatchdogSignal`.)
-- **Refused by the extractor (2):** rsyncd and rabbitmq, both for socket
-  activation, which the generated init does not do.
+- **Refused by the extractor (1):** rsyncd, whose socket unit has
+  `Accept=true` (a process for each connection). rabbitmq was refused for
+  its `epmd.socket` until socket units were carried (below).
 - **Cannot be source form (4):** vaultwarden, zookeeper, collectd and
   jellyfin need a compiler nixpkgs itself takes as a binary (Dart, a JDK,
   .NET).
