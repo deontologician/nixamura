@@ -176,7 +176,8 @@ for ((i = 0; i < n; i++)); do
     # The second clone.lo of the archive is the assembly one.
     (cd "$work/asm" && llvm-ar x "$MUSL/lib/libc.a" restore.lo __set_thread_area.lo && llvm-ar xN 2 "$MUSL/lib/libc.a" clone.lo)
     "$LINK_CC" "$work/linked.o" "$work/asm/clone.lo" "$work/asm/restore.lo" "$work/asm/__set_thread_area.lo" -o "$dir/program"
-    llvm-readelf -S "$dir/program" | grep -q 'nxm_bitcode' || die "$name: the linked program carries no bitcode"
+    sections=$(llvm-readelf -S "$dir/program")
+    case "$sections" in *nxm_bitcode*) ;; *) die "$name: the linked program carries no bitcode" ;; esac
   fi
 
   [ -n "$first" ] || echo ',' >> "$work/list"
