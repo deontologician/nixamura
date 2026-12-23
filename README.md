@@ -1214,8 +1214,19 @@ says which. dnsmasq's image boots this way with `mkdir`, `touch` and
 (`nix-build -A smoke-source-compiled-commands.dnsmasq`); it is the one
 module tried.
 
-The specialized program is still started with `execve`, as a process of
-its own. Running it as a call inside the script's process is not done.
+With `nixamura.callCommands = true` on top of that, a specialized
+command is also made a part of the compiled script, and the script
+enters it as a call: after its fork, where it would have called
+`execve`, it does by hand what `execve` does to a process
+(`source/exec-call.c`: close-on-exec descriptors closed, caught signals
+back to their defaults, a new stack with the arguments, environment and
+auxiliary vector) and jumps to the command's specialized start. The
+script's memory stays mapped and the process keeps its name. A command
+that was not specialized is started as a file as before. So far this is
+checked on the build machine only: run there under `strace`, the
+compiled dnsmasq script creates its directory with no `execve` of
+`mkdir`. No image with it has been booted yet. The fork is still there;
+a command is not yet a plain function call in the script's own flow.
 
 ## Results
 

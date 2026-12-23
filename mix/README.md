@@ -188,6 +188,16 @@ command reports leaving its compiled path. Run by hand on the build
 machine with the script's arguments and environment, the specialized
 `mkdir` and `touch` did what the originals do.
 
+With `nixamura.callCommands` (`mix --exec-call`) the specialized
+script calls `mix.exec.<name>(argv, envp)` before each such `execve`.
+`source/scripts.sh` defines it: `mix-part` renames the specialized
+command's entry, makes the rest of it private (names it shares with
+objects without bitcode get a prefix on both sides, since two commands
+can hold the same library), the part is linked into the script, and
+`source/exec-call.c` enters it. Checked by hand on the build machine
+(`strace -f -e trace=execve`): no `execve` of `mkdir`, and the directory
+is made.
+
 For coreutils the specializer needed one more rule: a function that
 calls itself again on the same known objects, past a branch the build
 could not decide, is left as a call (`MIX_SAME_AGAIN`, 2 by default; 0
