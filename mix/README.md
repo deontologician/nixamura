@@ -196,7 +196,8 @@ objects without bitcode get a prefix on both sides, since two commands
 can hold the same library), the part is linked into the script, and
 `source/exec-call.c` enters it. Checked by hand on the build machine
 (`strace -f -e trace=execve`): no `execve` of `mkdir`, and the directory
-is made.
+is made. In the booted dnsmasq image the system-call record shows four
+`fork` calls and one `execve` (the unspecialized `dnsmasq --test`).
 
 For coreutils the specializer needed one more rule: a function that
 calls itself again on the same known objects, past a branch the build
