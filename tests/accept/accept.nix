@@ -3,9 +3,8 @@
 #
 #   nix-instantiate --eval --strict --json tests/accept/accept.nix --argstr name squid
 #
-# The services named are the units the module adds that some target wants
-# directly under multi-user.target; a module that hangs its service under
-# a target of its own (postgresql, samba) needs them named by hand.
+# The services named are the units the module adds that some unit or
+# target wants.
 { name, form ? "source" }:
 let
   repo = ../..;
@@ -31,7 +30,7 @@ let
   before = (evalNixos [ base ]).config.systemd.services;
   after = (evalNixos [ base module ]).config.systemd.services;
   roots = builtins.filter (
-    n: !(before ? ${n}) && builtins.elem "multi-user.target" (after.${n}.wantedBy or [ ])
+    n: !(before ? ${n}) && (after.${n}.wantedBy or [ ]) != [ ] && !(lib.hasSuffix "@" n)
   ) (builtins.attrNames after);
   extra = lib.optional (form == "source") {
     nixamura.sourceForm = true;
