@@ -1233,8 +1233,24 @@ system-call record on (`nixamura.snapshot=`), the script's process tree
 made four `fork` calls and one `execve`: `mkdir`, `touch` and `chown`
 ran without one, and the one is `dnsmasq --test`, which was not
 specialized. The result is from the tree before socket units were
-added. The fork is still there; a command is not yet a plain function
-call in the script's own flow.
+added. The fork is still there, and that is bash's meaning for an external
+command, not an oversight: the command may change its directory, its
+umask (`mkdir -m` does) or its descriptors, and may call `exit`, and none
+of that may reach the shell. Dropping the fork would need a proof, per
+command, that what is left of it after specialization changes nothing
+of the process that lasts, and its `exit` turned into a return. That is
+not done.
+
+One place where a compiled script still goes back to bash as written is
+by design and stays: after `$(...)`, bash's SIGCHLD handler has usually
+collected the child before the shell waits for it, and the handler
+writes bash's process table, which the specializer (which takes a
+handler to write only `volatile` objects) would then know wrongly. The
+check on the wait's result catches exactly that case and hands over to
+the program as written, which is the right answer. Staying on the
+compiled path there would mean holding the signal back across that
+stretch and accounting for every mask the program sets meanwhile; that
+is not done either.
 
 ## Results
 
