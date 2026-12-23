@@ -155,12 +155,15 @@ scripts and comparing what they print (same output, no fallback):
   followed back to its `setjmp`), on one script with `-s` and `-d`, and
   on `tests/t18.c`.
 
-What has not been checked: any module but dnsmasq in a booted image.
-unbound's script (`unbound-anchor ... || echo ...`) now compiles in the
-image build, but its image was not built: the build machine's disk filled
-during the kernel link. mosquitto's compiles and its image was not built
-either. chrony and lighttpd have no script. sshd's key generation still
-fails the build, because it uses `$(...)`.
+Booted with their scripts compiled (`smoke-source-compiled-separate`,
+each probed from outside, the console read for fallback lines):
+
+- unbound: `unbound-anchor ... || echo ...`; answers a query; no
+  fallback.
+- mosquitto: its password-file script; answers a CONNECT; no fallback.
+
+chrony and lighttpd have no script. sshd's key generation needs
+`$(...)`, below.
 
 `$(...)` with `--run-commands`: the command inside is run while
 specializing, and what it wrote is what the script is expected to read
