@@ -39,7 +39,7 @@ pids=()
 while [ "${#pids[@]}" -lt 3 ]; do
   kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited"
   [ "$(date +%s)" -lt "$deadline" ] || fail "only ${#pids[@]} of 3 answers within ${timeout}s"
-  if answer=$(curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$port/" 2>/dev/null); then
+  if answer=$(curl -fsS --noproxy '*' --max-time "${REQUEST_TIMEOUT:-5}" "http://127.0.0.1:$port/" 2>/dev/null); then
     pids+=("${answer#pid }")
   else
     sleep 0.2

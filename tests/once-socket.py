@@ -12,6 +12,7 @@ class Once(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        self.server.answered = True
 
     def log_message(self, fmt, *args):
         pass
@@ -25,4 +26,9 @@ if __name__ == "__main__":
     server = HTTPServer(("", 0), Once, bind_and_activate=False)
     server.socket.close()
     server.socket = socket.socket(fileno=3)
-    server.handle_request()
+    # The socket outlives this process, so connections a client gave up on
+    # while nobody was listening are still waiting on it: one of those is
+    # not a request answered.
+    server.answered = False
+    while not server.answered:
+        server.handle_request()

@@ -570,7 +570,12 @@ in
     firewall = qemuTest "firewall" ./tests/firewall-test.sh "${nixamura.image}/bzImage";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
-    socket = qemuTest "socket" ./tests/restart-test.sh "${socketTest.image}/bzImage";
+    # The socket outlives the service, so a request the client gives up on
+    # is still answered by the next process, to nobody: the client waits
+    # longer than the service takes to come back.
+    socket = qemuTest "socket" (pkgs.writeShellScript "socket-test" ''
+      REQUEST_TIMEOUT=60 exec bash ${./tests/restart-test.sh} "$@"
+    '') "${socketTest.image}/bzImage";
     socket-accept =
       pkgs.runCommand "nixamura-socket-accept-test"
         {

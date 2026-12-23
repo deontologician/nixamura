@@ -1318,7 +1318,10 @@ orders itself after the socket or requires it gets the service. Only
 `ListenStream=` and `ListenDatagram=` with a port, an address and a
 port, or a path are taken; any other `socketConfig` key fails the build.
 `tests/socket.nix` is the check (`checks.socket`): three requests to one
-port answered by three processes.
+port answered by three processes. It passes. (Its first two runs failed
+for a reason worth knowing about a socket that outlives its service: a
+request the client had given up on was still waiting, and the next
+process answered that one, to nobody.)
 
 A socket unit with `Accept=true` starts a process for each connection.
 The unit to name in `nixamura.services` is then the template
@@ -1330,10 +1333,13 @@ connection as its standard input and output. What systemd adds and this
 does not: an instance name (`%i` is empty), `REMOTE_ADDR` and
 `REMOTE_PORT`, and limits on connections (assumption
 `service/<name>@/socket`). `tests/socket-accept.nix` is the check
-(`checks.socket-accept`): an SSH banner from sshd started that way.
+(`checks.socket-accept`): an SSH banner from sshd started that way. It
+passes, over two boots with one connection each; two connections in one
+boot have not been tried.
 
-Neither check has been built or booted yet; the generator's unit tests
-pass and the C it emits for both was read.
+Both checks are images in ELF form. No source-form image with a socket
+unit has been built, and no other check or module has been rebuilt since
+the generator and the kernel helper changed for this.
 
 ### Seventy more, evaluated only
 
