@@ -1353,9 +1353,15 @@ does not: an instance name (`%i` is empty), `REMOTE_ADDR` and
 passes, over two boots with one connection each; two connections in one
 boot have not been tried.
 
-Both checks are images in ELF form. No source-form image with a socket
-unit has been built, and no other check or module has been rebuilt since
-the generator and the kernel helper changed for this.
+Both of those are images in ELF form. `checks.socket-source` is the first
+one again with its service in source form: CPython linked into the
+kernel, in ring 0, serving on the socket PID 1 opened, across restarts.
+It passes. A per-connection unit has not been built in source form.
+
+After the generator and the kernel helper changed for socket units, all
+29 of `checks` were rebuilt on that tree, one at a time, on 2026-12-23,
+and all pass, as does `checks.socket-source`. The stock-module corpora
+(ELF form and source form) have not been rebuilt since that change.
 
 ### Seventy more, evaluated only
 
@@ -1391,8 +1397,8 @@ in the source-form set or whether the service then works.
   has its own check above); nsd and the node
   exporter failed on the test's own configuration.
 
-Whether those results hold for the tree as it is now was checked without
-rebuilding, on 2026-12-23: a Nix derivation names all of its inputs, so
+Whether those results held for the tree as it was before socket units
+were added was checked without rebuilding, on 2026-12-23: a Nix derivation names all of its inputs, so
 if the derivation the current tree gives for a check is one whose output
 is already in the store, that check has passed on exactly these inputs.
 That is so for all 27 of `checks`, all 21 ELF-form modules, all 21

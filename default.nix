@@ -459,6 +459,7 @@ in
   baseline-vm = appliance.config.system.build.vm;
   restart-test-image = restartTest.image;
   socket-test-image = socketTest.image;
+  socket-source-image = socketSource.image;
   inherit
     smoke
     smoke-source
