@@ -1166,6 +1166,30 @@ What it does not do yet:
   multi-threaded service has been run under load on several CPUs, and no
   race detector has been used.
 
+## Unit scripts compiled ahead of time
+
+A unit's `script =`, `preStart` and the like are bash scripts, and bash
+decides at run time which programs to start. With
+`nixamura.compileScripts = true` (source form only) each such script is
+specialized at build time: [`mix/`](mix/README.md), a partial evaluator
+over LLVM bitcode, runs bash's own bitcode on the script with what the
+configuration fixes (the script's text, `PATH`, the sealed store, the
+user) and writes out what is left. For dnsmasq's `preStart` that is the
+four programs it starts, each with its path and arguments as constants,
+and a check at every point where the build assumed something about the
+running system. A check that fails goes on from there as bash was
+written, so the result is right either way. The build fails if a script
+cannot be followed to its end or starts a command it cannot name.
+
+Four stock modules boot with their scripts compiled and answer their
+probe: dnsmasq, unbound and mosquitto run the whole script on the
+compiled path; openssh's key generation leaves it at its first `$(...)`
+and finishes as bash wrote it. The compiled script is still a program of
+its own started by the generated init, and the commands it names are
+still started with `execve`: turning those into calls is what this is
+for and is not done. The option is off by default and changes no image
+that does not set it.
+
 ## Results
 
 Measured in QEMU 10.1 with software emulation (TCG, no KVM), one vCPU and
