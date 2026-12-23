@@ -147,6 +147,7 @@ let
       "SendSIGKILL"
       "SendSIGHUP"
       "WatchdogSec"
+      "WatchdogSignal"
     ];
 
   # Resource control. cgroup limits are not applied.
@@ -551,6 +552,9 @@ let
           || elem k stdio
           || k == "StandardInput"
           || k == "DynamicUser"
+          # Only acts on descriptors a socket unit passes in, and a
+          # service with a socket unit is refused below.
+          || k == "NonBlocking"
         )
       ) (attrNames sc);
       unknownUnitKeys = builtins.filter (

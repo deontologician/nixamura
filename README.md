@@ -1297,6 +1297,39 @@ CONNACK, an NTP reply.
   vsftpd (a forking service with a restart policy) and tor (`RootDirectory=`
   with bind mounts) were refused until those settings were carried.
 
+### Seventy more, evaluated only
+
+To see how far "a stock module as nixpkgs ships it" goes beyond the
+corpus, `tests/accept/` runs seventy more service modules through the
+extractor in source form, each with `enable = true` and whatever options
+the module insists on. This is evaluation only: nothing was built and
+nothing booted, so it says the module's systemd settings are within what
+the generated init carries, and nothing about whether its packages build
+in the source-form set or whether the service then works.
+
+- **Accepted as they are (48):** adguardhome, httpd, atd, atftpd, bind,
+  bird, blocky, couchdb, cron, dnscrypt-proxy, dovecot, endlessh,
+  forgejo, frr, gotify, headscale, i2pd, icecast, influxdb, iperf3, kea,
+  loki, miniflux, monit, murmur, nginx, ngircd, ntp, ntfy-sh, openntpd,
+  opensmtpd, pgbouncer, postfix, privoxy, radvd, redis, rspamd, squid,
+  sslh, stubby, telegraf, tinyproxy, traefik, transmission, vector,
+  victoriametrics, yggdrasil, zabbix-agent. (blocky, dnscrypt-proxy and
+  miniflux after two more `serviceConfig` keys were classified:
+  `NonBlocking`, `WatchdogSignal`.)
+- **Refused by the extractor (2):** rsyncd and rabbitmq, both for socket
+  activation, which the generated init does not do.
+- **Cannot be source form (4):** vaultwarden, zookeeper, collectd and
+  jellyfin need a compiler nixpkgs itself takes as a binary (Dart, a JDK,
+  .NET).
+- **Refused by nixpkgs in this package set (2):** varnish (marked
+  insecure) and netdata (marked broken).
+- **Not determined (14):** tailscale, static-web-server, smartdns, nfs,
+  pdns-recursor, powerdns, mpd, fail2ban and syncthing need a package
+  built before they can be evaluated, which was not done; postgresql,
+  samba and keepalived hang their service under a target the script does
+  not follow (PostgreSQL has its own check above); nsd and the node
+  exporter failed on the test's own configuration.
+
 Whether those results hold for the tree as it is now was checked without
 rebuilding, on 2026-12-23: a Nix derivation names all of its inputs, so
 if the derivation the current tree gives for a check is one whose output
