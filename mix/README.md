@@ -162,8 +162,13 @@ each probed from outside, the console read for fallback lines):
   fallback.
 - mosquitto: its password-file script; answers a CONNECT; no fallback.
 
-chrony and lighttpd have no script. sshd's key generation needs
-`$(...)`, below.
+- openssh: the key-generation script, with `$(...)` (below). sshd
+  answers. The console shows one fallback line, at the wait for the
+  first `$(dirname ...)`: from there the script runs as bash wrote it,
+  and both host keys are made. So for this script only the part up to
+  the first substitution runs on the compiled path.
+
+chrony and lighttpd have no script.
 
 `$(...)` with `--run-commands`: the command inside is run while
 specializing, and what it wrote is what the script is expected to read
@@ -187,7 +192,7 @@ specializes with the flag: sixteen commands with constant arguments,
 them. Run on the build machine in a private mount namespace with an
 empty `/etc`, the specialized program made both host keys, as bash did
 there. How much of that run stayed on the compiled path was not looked
-at. The Nix step builds it too; it has not been booted in an image.
+at. The Nix step builds it too, and the image boots (above).
 
 Its size needed two changes. Every check carries the calls that go on
 as written, one per function in progress; the specializer used to write
