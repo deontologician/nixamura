@@ -175,9 +175,11 @@ program beside the image but one of the programs linked into the kernel
 (`source/scripts.sh`: the module's names are all made private but a
 `main` that hands the specialized start the stack the kernel made; the
 package set's compiler driver links it and leaves its bitcode in it).
-Checked for dnsmasq, unbound and mosquitto
-(`smoke-source-linked-scripts`): each boots, answers its probe, and
-shows no fallback.
+Checked for dnsmasq, unbound, mosquitto and openssh
+(`smoke-source-linked-scripts`): each boots and answers its probe. The
+first three show no fallback; openssh shows the same single one as
+above, at the wait for its first `$(dirname ...)`, and the fallback
+itself (bash as written, inside the kernel image) makes both host keys.
 
 `$(...)` with `--run-commands`: the command inside is run while
 specializing, and what it wrote is what the script is expected to read

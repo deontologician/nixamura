@@ -1192,10 +1192,10 @@ statically linked program the image carries as machine code (which needs
 `machineCodePrograms`). With `nixamura.linkCompiledScripts = true` it is
 built as a program of the source-form package set, by the set's own
 compiler driver, and the projection links it into the kernel with the
-closure's other programs: the dnsmasq, unbound and mosquitto images boot
-that way and run the whole script on the compiled path, and the kernel's
-symbol table holds the script's code
-(`nix-build -A smoke-source-linked-scripts.dnsmasq`). The
+closure's other programs: the dnsmasq, unbound, mosquitto and openssh
+images boot that way and answer their probes, with the scripts behaving
+as described above, and the kernel's symbol table holds the script's
+code (`nix-build -A smoke-source-linked-scripts.dnsmasq`). The
 specialized module brings its own private copy of the C library, as the
 build left it.
 
