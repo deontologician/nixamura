@@ -24,3 +24,7 @@ im-rc = "15"
 [profile.release]
 opt-level = 2
 debug = 1
+
+[[bin]]
+name = "mix-part"
+path = "src/part.rs"

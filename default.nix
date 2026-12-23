@@ -253,6 +253,21 @@ let
       nixamura.level = 0;
     }
   ];
+  # And with those programs entered as calls in the script's own process
+  # (nixamura.callCommands).
+  smoke-source-called-commands = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.separatePlugins = true;
+      nixamura.compileScripts = true;
+      nixamura.compileScriptsAnnounce = true;
+      nixamura.linkCompiledScripts = true;
+      nixamura.compileCommands = true;
+      nixamura.callCommands = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   # And with store checks compiled into every program (nixamura.enforce).
   smoke-source-enforced = smokeWith [
     {
@@ -438,6 +453,7 @@ in
     smoke-source-compiled-separate
     smoke-source-linked-scripts
     smoke-source-compiled-commands
+    smoke-source-called-commands
     smoke-source-enforced
     smoke-source-checked
     smoke-source-separate

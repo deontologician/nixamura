@@ -396,6 +396,9 @@ struct Ev {
     /// environment is started from this directory instead, under a name
     /// made of the three, where a form of it specialized to them is put.
     exec_dir: Option<String>,
+    /// --exec-call: and before it is started there, it is entered as a
+    /// call, by a function the build provides.
+    exec_call: bool,
     next_pipe: u64,
     /// What the command writing to a pipe wrote when it was run here.
     pipe_out: HashMap<u64, Vec<u8>>,
@@ -737,6 +740,7 @@ pub unsafe fn specialize(
         last_path: Vec::new(),
         run_commands: std::env::var("MIX_RUN_COMMANDS").is_ok(),
         exec_dir: std::env::var("MIX_EXEC_DIR").ok(),
+        exec_call: std::env::var("MIX_EXEC_CALL").is_ok(),
         next_pipe: 0,
         pipe_out: HashMap::new(),
         sys_out: std::env::var("MIX_SYS_OUT")
@@ -4473,6 +4477,35 @@ impl Ev {
                             LLVMConstPtrToInt(g, LLVMTypeOf(old))
                         };
                         LLVMSetOperand(c, k as u32, new);
+                        if self.exec_call {
+                            // Before the call that starts it, a call
+                            // that enters the specialized program in this
+                            // process where there is one, and returns
+                            // where there is not: void mix.exec.H(argv, envp).
+                            let fname = std::ffi::CString::new(format!("mix.exec.{h:016x}")).unwrap();
+                            let i64t = LLVMInt64TypeInContext(self.ctx);
+                            let mut params = [i64t, i64t];
+                            let fty = LLVMFunctionType(LLVMVoidTypeInContext(self.ctx), params.as_mut_ptr(), 2, 0);
+                            let mut f = LLVMGetNamedFunction(self.m, fname.as_ptr());
+                            if f.is_null() {
+                                f = LLVMAddFunction(self.m, fname.as_ptr(), fty);
+                            }
+                            let word = |ev: &mut Ev, v: LLVMValueRef, b: LLVMBuilderRef| {
+                                let _ = ev;
+                                if LLVMGetTypeKind(LLVMTypeOf(v)) == llvm_sys::LLVMTypeKind::LLVMPointerTypeKind {
+                                    LLVMBuildPtrToInt(b, v, i64t, c"".as_ptr())
+                                } else {
+                                    v
+                                }
+                            };
+                            let b = LLVMCreateBuilderInContext(self.ctx);
+                            LLVMPositionBuilderBefore(b, c);
+                            let av = word(self, LLVMGetOperand(c, k as u32 + 1), b);
+                            let ev = word(self, LLVMGetOperand(c, k as u32 + 2), b);
+                            let mut call_args = [av, ev];
+                            LLVMBuildCall2(b, fty, f, call_args.as_mut_ptr(), 2, c"".as_ptr());
+                            LLVMDisposeBuilder(b);
+                        }
                     }
                     self.execs.push(Exec { path: path.clone(), argv, envp, exists, under: self.active.len(), started_as });
                 }

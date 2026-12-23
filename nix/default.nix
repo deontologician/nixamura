@@ -192,6 +192,8 @@ rec {
       throw "nixamura: scripts are specialized for a source-form closure only (nixamura.sourceForm)"
     else if config.nixamura.compileCommands && !config.nixamura.linkCompiledScripts then
       throw "nixamura: compileCommands needs linkCompiledScripts"
+    else if config.nixamura.callCommands && !config.nixamura.compileCommands then
+      throw "nixamura: callCommands needs compileCommands"
     else
       pkgs.runCommand "nixamura-scripts"
         {
@@ -219,6 +221,7 @@ rec {
           ${lib.optionalString config.nixamura.compileScriptsAnnounce "export MIX_ANNOUNCE=1"}
           ${lib.optionalString config.nixamura.linkCompiledScripts "export LINK_CC=${hostPkgs.stdenv.cc}/bin/${hostPkgs.stdenv.cc.targetPrefix}cc"}
           ${lib.optionalString config.nixamura.compileCommands "export COMMANDS_DIR=$commands"}
+          ${lib.optionalString config.nixamura.callCommands "export CALL_COMMANDS=1 EXEC_CALL_C=${../source/exec-call.c}"}
           mix-units ${factsPlain} > commands.json
           bash ${../source/scripts.sh} commands.json ${plainClosure}/store-paths ${generate "nixamura-etc" factsPlain "${plainClosure}/store-paths" null null}/etc $out
         '';

@@ -114,6 +114,22 @@
       '';
     };
 
+    callCommands = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With compileCommands: a specialized command is also made a part of
+        the compiled script that starts it, and the script enters it in
+        its own process (after its fork, where it would have called
+        execve) with the changes execve makes to a process done by hand:
+        close-on-exec descriptors closed, caught signals back to their
+        defaults, a new stack with the arguments, environment and
+        auxiliary vector. The memory of the script stays mapped and the
+        process keeps its name. A command that was not specialized is
+        started as a file as before.
+      '';
+    };
+
     compileScriptsAnnounce = lib.mkOption {
       type = lib.types.bool;
       default = false;

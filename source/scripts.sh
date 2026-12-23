@@ -12,7 +12,10 @@
 #
 # With COMMANDS_DIR set (and LINK_CC), each program a compiled script
 # starts is specialized to the arguments and environment it is started
-# with, and put in that directory: see commands() below.
+# with, and put in that directory: see commands() below. With
+# CALL_COMMANDS=1 as well (and EXEC_CALL_C, the file exec-call.c), the
+# specialized programs are also made parts of the compiled script, which
+# enters them in its own process where it would have started the file.
 #
 # Environment: MUSL (the C library with bitcode in its archive), BUILTINS
 # (compiler-rt's helpers), TARGET, and SERIAL_CONSOLE=1 where the image's
@@ -104,7 +107,7 @@ assembly() {
 # argv[0]). The routines the C library has only as assembly come from
 # its archive as they are.
 linked_program() {
-  local module=$1 out=$2 natives=$3 w
+  local module=$1 out=$2 natives=$3 execs=${4:-} w
   w=$(mktemp -d -p "$work")
   llvm-dis "$module" -o - | grep -v '^module asm' > "$w/program.ll"
   {
@@ -117,11 +120,65 @@ linked_program() {
     echo '  unreachable'
     echo '}'
   } > "$w/main.ll"
-  llvm-link "$w/program.ll" "$w/main.ll" -o "$w/both.bc" || return 1
+  local objects=() object parts=()
+  mapfile -t objects < "$natives"
+  if [ -n "$execs" ]; then
+    # CALL_COMMANDS: the specialized programs this one starts become
+    # parts of it. mix.exec.<name>, which the module calls before it
+    # starts the file of that name, enters the part (exec-call.c) or,
+    # where the program was not specialized, returns.
+    local h shared k
+    {
+      grep -m1 '^target datalayout' "$w/program.ll"
+      grep -m1 '^target triple' "$w/program.ll"
+      echo 'declare void @mix_exec_enter(ptr, ptr, ptr)'
+    } > "$w/thunks.ll"
+    while IFS= read -r h; do
+      if [ -e "$work/calls/$h.bc" ]; then
+        # Names the part shares with its objects without bitcode get a
+        # prefix on both sides: two parts may hold the same library.
+        : > "$w/$h.shared"
+        k=0
+        while IFS= read -r object; do
+          [ -n "$object" ] || continue
+          {
+            llvm-nm --defined-only --extern-only "$object" | awk '{ print $NF }'
+            llvm-nm --undefined-only "$object" | awk '{ print $NF }' | sort -u \
+              | comm -12 - <(llvm-nm --defined-only "$work/calls/$h.bc" | awk '{ print $NF }' | sort -u)
+          } >> "$w/$h.shared"
+        done < "$work/calls/$h.natives"
+        sort -u -o "$w/$h.shared" "$w/$h.shared"
+        awk -v p="c${h}_" '{ print $1 " " p $1 }' "$w/$h.shared" > "$w/$h.redefine"
+        while IFS= read -r object; do
+          [ -n "$object" ] || continue
+          k=$((k + 1))
+          llvm-objcopy --redefine-syms="$w/$h.redefine" "$object" "$w/$h.$k.o" || return 1
+          objects+=("$w/$h.$k.o")
+        done < "$work/calls/$h.natives"
+        mix-part "$work/calls/$h.bc" -o "$w/$h.part.bc" --entry "mix.cmd.$h" --prefix "c${h}_" --names "$w/$h.shared" || return 1
+        parts+=("$w/$h.part.bc")
+        {
+          echo "declare void @\"mix.cmd.$h\"(ptr)"
+          echo "define void @\"mix.exec.$h\"(i64 %argv, i64 %envp) {"
+          echo '  %a = inttoptr i64 %argv to ptr'
+          echo '  %e = inttoptr i64 %envp to ptr'
+          echo "  call void @mix_exec_enter(ptr @\"mix.cmd.$h\", ptr %a, ptr %e)"
+          echo '  ret void'
+          echo '}'
+        } >> "$w/thunks.ll"
+      else
+        echo "define void @\"mix.exec.$h\"(i64 %argv, i64 %envp) { ret void }" >> "$w/thunks.ll"
+      fi
+    done < <(jq -r 'select(.as != null) | .as | split("/") | last' "$execs" | sort -u)
+    # (The set's compiler also puts a copy of the module into it, for
+    # the object file it expects to write; the function alone is taken.)
+    NIX_HARDENING_ENABLE= "$LINK_CC" -x c -O2 -ffreestanding -fno-stack-protector -emit-llvm -c "$EXEC_CALL_C" -o "$w/enter.whole.bc" || return 1
+    llvm-extract --func=mix_exec_enter "$w/enter.whole.bc" -o "$w/enter.bc" || return 1
+    parts+=("$w/thunks.ll" "$w/enter.bc")
+  fi
+  llvm-link "$w/program.ll" "$w/main.ll" "${parts[@]}" -o "$w/both.bc" || return 1
   # main stays a name, and so does what the objects without bitcode
   # refer to.
-  local objects=() object
-  mapfile -t objects < "$natives"
   echo main > "$w/names"
   for object in "${objects[@]}" "$(assembly)"; do
     llvm-nm --undefined-only "$object" 2> /dev/null | awk 'NF >= 2 { print $NF }' >> "$w/names"
@@ -240,6 +297,10 @@ commands() {
     if [ -n "$reason" ]; then
       [ ! -e "$as" ] || mv "$as" "$work/failed.$RANDOM"
       ln -s "$path" "$as"
+    elif [ -n "${CALL_COMMANDS:-}" ]; then
+      mkdir -p "$work/calls"
+      cp "$work/command.static.bc" "$work/calls/$(basename "$as").bc"
+      cp "$(dirname "$module")/natives" "$work/calls/$(basename "$as").natives"
     fi
     printf '%s\t%s\t%s\t%s\n' "$(basename "$as")" "${reason:-specialized}" "$path" "${argv[*]}" >> "$COMMANDS_DIR/commands.tsv"
     echo "scripts: command ${argv[*]}: ${reason:-specialized}" >&2
@@ -274,6 +335,7 @@ for ((i = 0; i < n; i++)); do
   args=(--run-commands --files "$work/files" --sealed-file "$file" --sealed-file "/etc/passwd=$etc/passwd" --execs "$dir/execs" --stats)
   # The programs it starts are started in their specialized form.
   if [ -n "${COMMANDS_DIR:-}" ]; then args+=(--exec-dir "$COMMANDS_DIR"); fi
+  if [ -n "${CALL_COMMANDS:-}" ]; then args+=(--exec-call); fi
   mapfile -t env < <(cmd '.env[]')
   if [ "${#env[@]}" -eq 0 ]; then args+=(--no-env); fi
   for e in "${env[@]}"; do args+=(--env "$e"); done
@@ -317,6 +379,10 @@ for ((i = 0; i < n; i++)); do
     die "$name: $file starts a program that is not there, or with arguments that are not known when the image is built"
   fi
 
+  if [ -n "${COMMANDS_DIR:-}" ]; then
+    commands "$dir/execs" "$uid" "$gid"
+  fi
+
   opt -O2 "$dir/module.bc" -o "$work/opt.bc"
   # What is left of the entry function's stack slots goes to static
   # storage: a long script leaves more of them than a stack holds.
@@ -327,11 +393,7 @@ for ((i = 0; i < n; i++)); do
     llc -O2 -filetype=obj -relocation-model=static "$work/static.bc" -o "$work/program.o"
     ld.lld -static --unresolved-symbols=ignore-all -o "$dir/program" "$MUSL/lib/crti.o" "$work/program.o" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o"
   else
-    linked_program "$work/static.bc" "$dir/program" /dev/null || die "$name: the linked program carries no bitcode"
-  fi
-
-  if [ -n "${COMMANDS_DIR:-}" ]; then
-    commands "$dir/execs" "$uid" "$gid"
+    linked_program "$work/static.bc" "$dir/program" /dev/null "${CALL_COMMANDS:+$dir/execs}" || die "$name: the linked program carries no bitcode"
   fi
 
   [ -n "$first" ] || echo ',' >> "$work/list"

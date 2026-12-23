@@ -50,6 +50,11 @@ fn main() {
             // A program started with a known file, arguments and
             // environment is started from DIR instead, under a name made
             // of the three ("as" in the --execs list).
+            // With --exec-dir: before such a program is started, the
+            // function mix.exec.<name>(argv, envp) is called, which whoever
+            // links the result defines: it enters the specialized program
+            // in this process, or returns.
+            "--exec-call" => std::env::set_var("MIX_EXEC_CALL", "1"),
             "--exec-dir" => std::env::set_var("MIX_EXEC_DIR", args.next().unwrap_or_else(|| die("--exec-dir DIR"))),
             // The files that exist, each by its absolute path: one, or a
             // list of them, one to a line. Any other absolute path is
