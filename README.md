@@ -1259,6 +1259,16 @@ CONNACK, an NTP reply.
   vsftpd (a forking service with a restart policy) and tor (`RootDirectory=`
   with bind mounts) were refused until those settings were carried.
 
+Whether those results hold for the tree as it is now was checked without
+rebuilding, on 2026-12-23: a Nix derivation names all of its inputs, so
+if the derivation the current tree gives for a check is one whose output
+is already in the store, that check has passed on exactly these inputs.
+That is so for all 27 of `checks`, all 21 ELF-form modules, all 21
+source-form modules (each in the variant it was verified in: plain,
+`separatePlugins`, `machineCodePrograms`, the two together, the fixes
+overlay, or `linkedPrograms` for mariadb), and the redis and PostgreSQL
+source tests. The variants with checks compiled in were not looked at.
+
 One answer is a shallow test. It shows the service started with the files,
 directories, accounts and privileges it needs; it does not show that every
 feature of the service works without what the acknowledged assumptions
