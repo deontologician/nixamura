@@ -1199,8 +1199,23 @@ code (`nix-build -A smoke-source-linked-scripts.dnsmasq`). The
 specialized module brings its own private copy of the C library, as the
 build left it.
 
-The commands a script names are still started with `execve`; turning
-those into calls is what this is for and is not done.
+With `nixamura.compileCommands = true` as well, each program a compiled
+script starts with a file, arguments and environment known at build time
+is itself specialized to them: `mkdir -m 755 -p /var/lib/dnsmasq` becomes
+a program that does that, with the option parsing already done, and the
+script starts that program. It checks at its start that it was given
+what it was built for, and is the program as written where it was not.
+It is built from the program's own bitcode and that of the shared
+libraries it names, and is linked into the kernel like the script.
+A program the specializer does not get through in fifteen minutes (or a
+script, or a file without bitcode) is started as before, and the build
+says which. dnsmasq's image boots this way with `mkdir`, `touch` and
+`chown` specialized and `dnsmasq --test` as before
+(`nix-build -A smoke-source-compiled-commands.dnsmasq`); it is the one
+module tried.
+
+The specialized program is still started with `execve`, as a process of
+its own. Running it as a call inside the script's process is not done.
 
 ## Results
 

@@ -100,6 +100,20 @@
       '';
     };
 
+    compileCommands = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With linkCompiledScripts: each program a compiled script starts
+        with a file, arguments and environment known when the image is
+        built is specialized to them as well, and the script starts that
+        form of it. The specialized program checks that it was started
+        as expected and is the program as written where it was not. A
+        program the specializer does not get through is started as
+        before.
+      '';
+    };
+
     compileScriptsAnnounce = lib.mkOption {
       type = lib.types.bool;
       default = false;

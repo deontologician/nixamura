@@ -10,6 +10,10 @@
 # of its link) that needs no shared library but the C library. Any other
 # script fails the build: there is no partial result.
 #
+# With COMMANDS_DIR set (and LINK_CC), each program a compiled script
+# starts is specialized to the arguments and environment it is started
+# with, and put in that directory: see commands() below.
+#
 # Environment: MUSL (the C library with bitcode in its archive), BUILTINS
 # (compiler-rt's helpers), TARGET, and SERIAL_CONSOLE=1 where the image's
 # console is a serial line. On PATH: the LLVM tools, ld.lld, mix, jq.
@@ -71,6 +75,177 @@ whole() {
   echo "$dir/whole.bc"
 }
 
+# The members of the C library's archive that are assembly alone (they
+# have no bitcode, so no specialized module holds them), as an archive.
+assembly() {
+  local dir=$work/assembly member n sections
+  if [ ! -e "$dir/assembly.a" ]; then
+    mkdir -p "$dir/members"
+    declare -A count=()
+    while IFS= read -r member; do
+      n=$((${count[$member]:-0} + 1))
+      count[$member]=$n
+      (cd "$dir/members" && llvm-ar xN "$n" "$MUSL/lib/libc.a" "$member" && mv "$member" "$n.$member")
+      sections=$(llvm-readelf -S "$dir/members/$n.$member")
+      case "$sections" in *' .llvm.lto '*) mv "$dir/members/$n.$member" "$dir/members/$n.$member.bitcode" ;; esac
+    done < <(llvm-ar t "$MUSL/lib/libc.a")
+    llvm-ar rcs "$dir/assembly.a" "$dir"/members/*.lo
+  fi
+  echo "$dir/assembly.a"
+}
+
+# linked_program <module> <out> <file listing native objects>: a program
+# like any other of the package set, linked by the set's own compiler
+# driver, which leaves its bitcode in it, so that the projection links it
+# into the kernel with the rest. The specialized module brings its own
+# copy of the C library, already started as far as the build could know;
+# all of it is made private, and the one name left is a main() that hands
+# the specialized start the stack the kernel made (argc sits just below
+# argv[0]). The routines the C library has only as assembly come from
+# its archive as they are.
+linked_program() {
+  local module=$1 out=$2 natives=$3 w
+  w=$(mktemp -d -p "$work")
+  llvm-dis "$module" -o - | grep -v '^module asm' > "$w/program.ll"
+  {
+    grep -m1 '^target datalayout' "$w/program.ll"
+    grep -m1 '^target triple' "$w/program.ll"
+    echo 'declare void @_start_c(ptr)'
+    echo 'define i32 @main(i32 %argc, ptr %argv, ptr %envp) {'
+    echo '  %sp = getelementptr i64, ptr %argv, i64 -1'
+    echo '  call void @_start_c(ptr %sp)'
+    echo '  unreachable'
+    echo '}'
+  } > "$w/main.ll"
+  llvm-link "$w/program.ll" "$w/main.ll" -o "$w/both.bc" || return 1
+  # main stays a name, and so does what the objects without bitcode
+  # refer to.
+  local objects=() object
+  mapfile -t objects < "$natives"
+  echo main > "$w/names"
+  for object in "${objects[@]}" "$(assembly)"; do
+    llvm-nm --undefined-only "$object" 2> /dev/null | awk 'NF >= 2 { print $NF }' >> "$w/names"
+  done
+  opt -passes='internalize,globaldce' -internalize-public-api-file="$w/names" "$w/both.bc" -o "$w/linked.bc" || return 1
+  "$LINK_CC" -c -x ir "$w/linked.bc" -O1 -o "$w/linked.o" || return 1
+  "$LINK_CC" "$w/linked.o" "${objects[@]}" "$(assembly)" -o "$out" || return 1
+  local sections
+  sections=$(llvm-readelf -S "$out")
+  case "$sections" in *nxm_bitcode*) return 0 ;; *) return 1 ;; esac
+}
+
+# command_module <program>: the whole program a command is, for the
+# specializer: its own module, those of the shared libraries it names
+# (each with all but what it exports made private, as it is when loaded),
+# and the C library's members they use. Prints the module's file; beside
+# it "natives" lists the objects of those files that have no bitcode,
+# which are linked to the result as they are. Fails, with the reason on
+# standard error, where a file carries no bitcode.
+command_module() {
+  local prog=$1 dir
+  dir=$work/command/$(printf '%s' "$prog" | sha256sum | cut -c1-16)
+  if [ ! -e "$dir/tried" ]; then
+    mkdir -p "$dir"
+    : > "$dir/tried"
+    : > "$dir/natives"
+    (
+      set -e
+      llvm-objcopy --dump-section ".nxm_bitcode=$dir/own.bc" "$prog" /dev/null 2> /dev/null && [ -s "$dir/own.bc" ] \
+        || { echo "$prog carries no bitcode" >&2; exit 1; }
+      if llvm-objcopy --dump-section ".nxm_native=$dir/own.o" "$prog" /dev/null 2> /dev/null && [ -s "$dir/own.o" ]; then
+        echo "$dir/own.o" >> "$dir/natives"
+      fi
+      # The libraries it names, and those they name.
+      echo "$prog" > "$dir/queue"
+      : > "$dir/seen"
+      modules=()
+      wanted=()
+      k=0
+      while IFS= read -r file; do
+        runpath=$(llvm-readelf -d "$file" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | tr ':' ' ')
+        while IFS= read -r needed; do
+          case "$needed" in "" | libc.so | libc.musl-*.so.1 | ld-musl-*.so.1) continue ;; esac
+          found=
+          for lib in $runpath; do
+            if [ -f "$lib/$needed" ]; then found=$(readlink -f "$lib/$needed"); break; fi
+          done
+          [ -n "$found" ] || { echo "$file names $needed, which is not on its RUNPATH" >&2; exit 1; }
+          grep -q -x -F "$found" "$dir/seen" && continue
+          echo "$found" >> "$dir/seen"
+          echo "$found" >> "$dir/queue"
+          k=$((k + 1))
+          have=
+          : > "$dir/lib$k.wanted"
+          if llvm-objcopy --dump-section ".nxm_native=$dir/lib$k.o" "$found" /dev/null 2> /dev/null && [ -s "$dir/lib$k.o" ]; then
+            echo "$dir/lib$k.o" >> "$dir/natives"
+            # What its machine code refers to stays a name.
+            llvm-nm --undefined-only "$dir/lib$k.o" | awk '{ print $NF }' > "$dir/lib$k.wanted"
+            while IFS= read -r name; do wanted+=(-u "$name"); done < "$dir/lib$k.wanted"
+            have=1
+          fi
+          if llvm-objcopy --dump-section ".nxm_bitcode=$dir/lib$k.raw.bc" "$found" /dev/null 2> /dev/null && [ -s "$dir/lib$k.raw.bc" ]; then
+            llvm-nm -D --defined-only "$found" | awk '{ print $NF }' | sed 's/@.*//' | sort -u - "$dir/lib$k.wanted" > "$dir/lib$k.exports"
+            opt -passes=internalize -internalize-public-api-file="$dir/lib$k.exports" "$dir/lib$k.raw.bc" -o "$dir/lib$k.bc"
+            modules+=("$dir/lib$k.bc")
+            have=1
+          fi
+          [ -n "$have" ] || { echo "$found carries no bitcode" >&2; exit 1; }
+        done < <(llvm-readelf -d "$file" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+      done < "$dir/queue"
+      # (-L: a module can name a library of the C library's for the
+      # linker to add, such as pthread.)
+      ld.lld -static --fat-lto-objects --lto-emit-llvm --lto-O0 --unresolved-symbols=ignore-all -L "$MUSL/lib" -o "$dir/linking.bc" \
+        "${wanted[@]}" "$MUSL/lib/crt1.o" "$MUSL/lib/crti.o" "$dir/own.bc" "${modules[@]}" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o"
+      mv "$dir/linking.bc" "$dir/whole.bc"
+    ) || return 1
+  fi
+  [ -s "$dir/whole.bc" ] || return 1
+  echo "$dir/whole.bc"
+}
+
+# commands <execs> <uid> <gid>: for each program a compiled script starts
+# with a known file, arguments and environment, the program specialized to
+# them, at the name the script starts it under (mix --exec-dir). The
+# specialized program checks at its start that it was given those, and is
+# the program as written where it was not. A program that cannot be
+# specialized (a script, a file without bitcode, one the specializer does
+# not get through in COMMAND_TIMEOUT seconds) is at that name as a link to
+# itself; commands.tsv says which and why.
+commands() {
+  local execs=$1 uid=$2 gid=$3 rec as path real module reason log
+  mkdir -p "$COMMANDS_DIR"
+  while IFS= read -r rec; do
+    as=$(jq -r .as <<< "$rec")
+    [ ! -e "$as" ] && [ ! -L "$as" ] || continue
+    path=$(jq -r .path <<< "$rec")
+    real=$(readlink -f "$path")
+    local argv=() env=() cargs=()
+    mapfile -d '' -t argv < <(jq -j '.argv[] | ., "\u0000"' <<< "$rec")
+    mapfile -d '' -t env < <(jq -j '.env[] | ., "\u0000"' <<< "$rec")
+    cargs=(--sys "102=$uid" --sys "107=$uid" --sys "104=$gid" --sys "108=$gid" --stats)
+    if [ "${#env[@]}" -eq 0 ]; then cargs+=(--no-env); fi
+    for e in "${env[@]}"; do cargs+=(--env "$e"); done
+    log=$work/command.log
+    reason=
+    if [ "$(head -c 4 "$real" | tr -d '\0')" != $'\177ELF' ]; then
+      reason="not a program"
+    elif ! module=$(command_module "$real" 2> "$log"); then
+      reason=$(tail -n 1 "$log")
+    elif ! MIX_WORTH=600 MIX_PROGRESS=0 timeout "${COMMAND_TIMEOUT:-900}" mix "$module" -o "$work/command.bc" "${cargs[@]}" -- "${argv[@]}" > "$log" 2>&1; then
+      reason="not specialized: $(tail -n 1 "$log")"
+    elif ! { opt -O2 "$work/command.bc" -o "$work/command.opt.bc" && mix-slots "$work/command.opt.bc" -o "$work/command.static.bc" \
+        && linked_program "$work/command.static.bc" "$as" "$(dirname "$module")/natives"; } > "$log" 2>&1; then
+      reason="not built: $(tail -n 1 "$log")"
+    fi
+    if [ -n "$reason" ]; then
+      [ ! -e "$as" ] || mv "$as" "$work/failed.$RANDOM"
+      ln -s "$path" "$as"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$(basename "$as")" "${reason:-specialized}" "$path" "${argv[*]}" >> "$COMMANDS_DIR/commands.tsv"
+    echo "scripts: command ${argv[*]}: ${reason:-specialized}" >&2
+  done < <(jq -c 'select(.as != null)' "$execs")
+}
+
 rlimit_number() {
   case "$1" in
     CPU) echo 0 ;; FSIZE) echo 1 ;; DATA) echo 2 ;; STACK) echo 3 ;; CORE) echo 4 ;; RSS) echo 5 ;; NPROC) echo 6 ;;
@@ -97,6 +272,8 @@ for ((i = 0; i < n; i++)); do
   # --run-commands: this runs in a build sandbox, so a command inside
   # $(...) can be run to learn what the script will read from it.
   args=(--run-commands --files "$work/files" --sealed-file "$file" --sealed-file "/etc/passwd=$etc/passwd" --execs "$dir/execs" --stats)
+  # The programs it starts are started in their specialized form.
+  if [ -n "${COMMANDS_DIR:-}" ]; then args+=(--exec-dir "$COMMANDS_DIR"); fi
   mapfile -t env < <(cmd '.env[]')
   if [ "${#env[@]}" -eq 0 ]; then args+=(--no-env); fi
   for e in "${env[@]}"; do args+=(--env "$e"); done
@@ -150,34 +327,11 @@ for ((i = 0; i < n; i++)); do
     llc -O2 -filetype=obj -relocation-model=static "$work/static.bc" -o "$work/program.o"
     ld.lld -static --unresolved-symbols=ignore-all -o "$dir/program" "$MUSL/lib/crti.o" "$work/program.o" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o"
   else
-    # A program like any other of the package set: linked by the set's own
-    # compiler driver, which leaves its bitcode in it, so that the
-    # projection links it into the kernel with the rest. The specialized
-    # module brings its own copy of the C library, already started as far
-    # as the build could know; all of it is made private, and the one
-    # name left is a main() that hands the specialized start the stack
-    # the kernel made (argc sits just below argv[0]). The few routines the
-    # C library has only as assembly come from its archive as they are.
-    llvm-dis "$work/static.bc" -o - | grep -v '^module asm' > "$work/program.ll"
-    {
-      grep -m1 '^target datalayout' "$work/program.ll"
-      grep -m1 '^target triple' "$work/program.ll"
-      echo 'declare void @_start_c(ptr)'
-      echo 'define i32 @main(i32 %argc, ptr %argv, ptr %envp) {'
-      echo '  %sp = getelementptr i64, ptr %argv, i64 -1'
-      echo '  call void @_start_c(ptr %sp)'
-      echo '  unreachable'
-      echo '}'
-    } > "$work/main.ll"
-    llvm-link "$work/program.ll" "$work/main.ll" -o "$work/both.bc"
-    opt -passes='internalize,globaldce' -internalize-public-api-list=main "$work/both.bc" -o "$work/linked.bc"
-    "$LINK_CC" -c -x ir "$work/linked.bc" -O1 -o "$work/linked.o"
-    mkdir -p "$work/asm"
-    # The second clone.lo of the archive is the assembly one.
-    (cd "$work/asm" && llvm-ar x "$MUSL/lib/libc.a" restore.lo __set_thread_area.lo && llvm-ar xN 2 "$MUSL/lib/libc.a" clone.lo)
-    "$LINK_CC" "$work/linked.o" "$work/asm/clone.lo" "$work/asm/restore.lo" "$work/asm/__set_thread_area.lo" -o "$dir/program"
-    sections=$(llvm-readelf -S "$dir/program")
-    case "$sections" in *nxm_bitcode*) ;; *) die "$name: the linked program carries no bitcode" ;; esac
+    linked_program "$work/static.bc" "$dir/program" /dev/null || die "$name: the linked program carries no bitcode"
+  fi
+
+  if [ -n "${COMMANDS_DIR:-}" ]; then
+    commands "$dir/execs" "$uid" "$gid"
   fi
 
   [ -n "$first" ] || echo ',' >> "$work/list"

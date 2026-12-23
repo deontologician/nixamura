@@ -239,6 +239,20 @@ let
       nixamura.level = 0;
     }
   ];
+  # And with the programs those scripts start specialized to how they are
+  # started (nixamura.compileCommands).
+  smoke-source-compiled-commands = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.separatePlugins = true;
+      nixamura.compileScripts = true;
+      nixamura.compileScriptsAnnounce = true;
+      nixamura.linkCompiledScripts = true;
+      nixamura.compileCommands = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   # And with store checks compiled into every program (nixamura.enforce).
   smoke-source-enforced = smokeWith [
     {
@@ -423,6 +437,7 @@ in
     smoke-source-compiled
     smoke-source-compiled-separate
     smoke-source-linked-scripts
+    smoke-source-compiled-commands
     smoke-source-enforced
     smoke-source-checked
     smoke-source-separate

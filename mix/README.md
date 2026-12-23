@@ -170,6 +170,30 @@ each probed from outside, the console read for fallback lines):
 
 chrony and lighttpd have no script.
 
+With `nixamura.compileCommands` the programs a compiled script starts are
+specialized too. `mix --exec-dir DIR` makes the script start each
+program whose file, arguments and environment are known from
+`DIR/<hash of the three>` and lists that name as `"as"` in `--execs`;
+`source/scripts.sh` then builds each of those: the program's bitcode and
+that of the shared libraries it names (each with all but its exports
+private) and the C library, as one module, specialized to the arguments
+and environment (`MIX_WORTH=600`, fifteen minutes at most), and linked
+like a compiled script. Objects those files hold without bitcode
+(assembly, as in GMP) are linked as they are. Where any step fails the
+name is a link to the program itself. Checked for dnsmasq
+(`smoke-source-compiled-commands`): `mkdir`, `touch` and `chown` are
+specialized, `dnsmasq --test` is not (the specializer does not finish
+on it), the image boots and answers, and neither the script nor a
+command reports leaving its compiled path. Run by hand on the build
+machine with the script's arguments and environment, the specialized
+`mkdir` and `touch` did what the originals do.
+
+For coreutils the specializer needed one more rule: a function that
+calls itself again on the same known objects, past a branch the build
+could not decide, is left as a call (`MIX_SAME_AGAIN`, 2 by default; 0
+turns it off). Its error-message quoting calls itself once per quoting
+style and was otherwise unfolded without end.
+
 With `nixamura.linkCompiledScripts` the compiled script is not a static
 program beside the image but one of the programs linked into the kernel
 (`source/scripts.sh`: the module's names are all made private but a

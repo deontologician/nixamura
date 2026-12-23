@@ -392,6 +392,10 @@ struct Ev {
     /// pipe is run while specializing, and what it wrote is what the
     /// program is expected to read (checked when it does).
     run_commands: bool,
+    /// --exec-dir: a program started with a known file, arguments and
+    /// environment is started from this directory instead, under a name
+    /// made of the three, where a form of it specialized to them is put.
+    exec_dir: Option<String>,
     next_pipe: u64,
     /// What the command writing to a pipe wrote when it was run here.
     pipe_out: HashMap<u64, Vec<u8>>,
@@ -443,6 +447,10 @@ struct Ev {
     hforks: u64,
     frame_id: u64,
     frames: Vec<(u64, u64, u64, u64)>,
+    /// The calls being evaluated: function, what is known of each
+    /// argument, and the count of run-time forks when it was entered.
+    running: Vec<(LLVMValueRef, Vec<(u8, usize, i64)>, u64)>,
+    same_again: u64,
     worth_min: u64,
     worth: u64,
     not_worth: HashSet<(LLVMValueRef, Vec<usize>)>,
@@ -522,6 +530,8 @@ pub struct Exec {
     pub exists: Option<bool>,
     /// Run-time branches the call is under.
     pub under: usize,
+    /// The file the specialized program starts in its place (--exec-dir).
+    pub started_as: Option<Vec<u8>>,
 }
 
 pub unsafe fn specialize(
@@ -726,6 +736,7 @@ pub unsafe fn specialize(
             .unwrap_or_default(),
         last_path: Vec::new(),
         run_commands: std::env::var("MIX_RUN_COMMANDS").is_ok(),
+        exec_dir: std::env::var("MIX_EXEC_DIR").ok(),
         next_pipe: 0,
         pipe_out: HashMap::new(),
         sys_out: std::env::var("MIX_SYS_OUT")
@@ -778,6 +789,8 @@ pub unsafe fn specialize(
         hforks: 0,
         frame_id: 0,
         frames: Vec::new(),
+        running: Vec::new(),
+        same_again: std::env::var("MIX_SAME_AGAIN").ok().and_then(|s| s.parse().ok()).unwrap_or(2),
         worth_min: std::env::var("MIX_WORTH_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(48),
         worth: std::env::var("MIX_WORTH").ok().and_then(|s| s.parse().ok()).unwrap_or(120),
         not_worth: HashSet::new(),
@@ -3758,13 +3771,38 @@ impl Ev {
             let c = self.leave(i, env, Some(r), &name)?;
             return Ok(ret(c));
         }
+        // A function that calls itself again on the same known objects,
+        // past a branch the build could not decide, makes its progress on
+        // what is not known: unfolding it copies it level after level.
+        // The call is left. (Arguments that are not known pointers do not
+        // tell two such calls apart: a quoting routine that calls itself
+        // with another style would be unfolded once per style, each time.)
+        let same: Vec<(u8, usize, i64)> = args.iter().map(|a| match a {
+            V::P(o, off) => (1u8, *o as usize, *off),
+            V::C(_) | V::R(_) | V::Q(..) => (0, 0, 0),
+        }).collect();
+        if self.why.iter().any(|w| *w == name) {
+            eprintln!("mix: why: call {} depth {} forks {} args {:?}", name, depth, self.hforks, same);
+        }
+        if self.same_again > 0 {
+            let mut earlier = self.running.iter().filter(|(g, k, _)| *g == f && *k == same);
+            if let Some(&(_, _, forks_then)) = earlier.next() {
+                if earlier.count() as u64 + 1 >= self.same_again && self.hforks > forks_then {
+                    let r = self.reach_of(f);
+                    let c = self.leave(i, env, Some(r), &name)?;
+                    return Ok(ret(c));
+                }
+            }
+        }
         let mark = self.trace_mark();
         let before = self.st.clone();
         let (steps0, merges0, wasted0, forks0) = (self.steps, self.merges, self.wasted, self.hforks);
         self.frame_id += 1;
         let frame = self.frame_id;
         self.frames.push((frame, steps0, forks0, wasted0));
+        self.running.push((f, same, forks0));
         let r = self.run(f, inner, depth + 1, va);
+        self.running.pop();
         self.frames.pop();
         let r = match r {
             Err(Stop::GiveUp(id)) if id == frame => {
@@ -4402,7 +4440,41 @@ impl Ev {
                             }
                         }
                     }
-                    self.execs.push(Exec { path: path.clone(), argv, envp, exists, under: self.active.len() });
+                    let mut started_as = None;
+                    if let (Some(dir), Some(true), Some(av), Some(ev), Some(k)) = (self.exec_dir.clone(), exists, &argv, &envp, at) {
+                        // FNV-1a over the file, the arguments and the
+                        // environment, each ended by a zero byte and each
+                        // list by a second one.
+                        let mut h: u64 = 0xcbf29ce484222325;
+                        let mut eat = |bytes: &[u8]| {
+                            for b in bytes.iter().chain([0u8].iter()) {
+                                h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+                            }
+                        };
+                        eat(&path);
+                        for a in av { eat(a); }
+                        eat(&[]);
+                        for e in ev { eat(e); }
+                        eat(&[]);
+                        let mut name = format!("{dir}/{h:016x}").into_bytes();
+                        started_as = Some(name.clone());
+                        name.push(0);
+                        let text = LLVMConstStringInContext2(self.ctx, name.as_ptr() as *const _, name.len(), 1);
+                        let g = LLVMAddGlobal(self.m, LLVMTypeOf(text), c"mix.exec".as_ptr());
+                        LLVMSetInitializer(g, text);
+                        LLVMSetGlobalConstant(g, 1);
+                        LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+                        // The call as emitted names the new file; what the
+                        // program holds is as it was.
+                        let old = LLVMGetOperand(c, k as u32);
+                        let new = if LLVMGetTypeKind(LLVMTypeOf(old)) == llvm_sys::LLVMTypeKind::LLVMPointerTypeKind {
+                            g
+                        } else {
+                            LLVMConstPtrToInt(g, LLVMTypeOf(old))
+                        };
+                        LLVMSetOperand(c, k as u32, new);
+                    }
+                    self.execs.push(Exec { path: path.clone(), argv, envp, exists, under: self.active.len(), started_as });
                 }
                 // What a call that names this path is given to answer
                 // (--path-result), such as -ENXIO for /dev/tty where the

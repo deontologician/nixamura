@@ -47,6 +47,10 @@ fn main() {
             // here and now, to know what it will read. Only where running
             // the program's commands is safe (a build sandbox).
             "--run-commands" => std::env::set_var("MIX_RUN_COMMANDS", "1"),
+            // A program started with a known file, arguments and
+            // environment is started from DIR instead, under a name made
+            // of the three ("as" in the --execs list).
+            "--exec-dir" => std::env::set_var("MIX_EXEC_DIR", args.next().unwrap_or_else(|| die("--exec-dir DIR"))),
             // The files that exist, each by its absolute path: one, or a
             // list of them, one to a line. Any other absolute path is
             // then taken not to exist (checked where the program runs).
@@ -169,8 +173,9 @@ fn main() {
             let mut text = String::new();
             for e in &execs {
                 text.push_str(&format!(
-                    "{{\"path\":{},\"exists\":{},\"under_branches\":{},\"argv\":{},\"env\":{}}}\n",
+                    "{{\"path\":{},\"as\":{},\"exists\":{},\"under_branches\":{},\"argv\":{},\"env\":{}}}\n",
                     quote(&e.path),
+                    e.started_as.as_ref().map_or("null".to_string(), |a| quote(a)),
                     e.exists.map_or("null".to_string(), |b| b.to_string()),
                     e.under,
                     list(&e.argv),

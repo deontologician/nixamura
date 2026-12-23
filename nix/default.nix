@@ -190,9 +190,14 @@ rec {
   scripts =
     if !sourceForm then
       throw "nixamura: scripts are specialized for a source-form closure only (nixamura.sourceForm)"
+    else if config.nixamura.compileCommands && !config.nixamura.linkCompiledScripts then
+      throw "nixamura: compileCommands needs linkCompiledScripts"
     else
       pkgs.runCommand "nixamura-scripts"
         {
+          # The specialized commands are an output of their own: the
+          # image carries them, and not the modules and logs beside them.
+          outputs = [ "out" ] ++ lib.optional config.nixamura.compileCommands "commands";
           nativeBuildInputs = [
             mix
             pkgs.jq
@@ -213,6 +218,7 @@ rec {
         ''
           ${lib.optionalString config.nixamura.compileScriptsAnnounce "export MIX_ANNOUNCE=1"}
           ${lib.optionalString config.nixamura.linkCompiledScripts "export LINK_CC=${hostPkgs.stdenv.cc}/bin/${hostPkgs.stdenv.cc.targetPrefix}cc"}
+          ${lib.optionalString config.nixamura.compileCommands "export COMMANDS_DIR=$commands"}
           mix-units ${factsPlain} > commands.json
           bash ${../source/scripts.sh} commands.json ${plainClosure}/store-paths ${generate "nixamura-etc" factsPlain "${plainClosure}/store-paths" null null}/etc $out
         '';
