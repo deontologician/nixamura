@@ -88,6 +88,18 @@
       '';
     };
 
+    linkCompiledScripts = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With compileScripts: a compiled script is built as a program of the
+        source-form package set and linked into the kernel with the
+        closure's other programs. Without it the compiled script is a
+        statically linked program the image carries as machine code,
+        which needs machineCodePrograms.
+      '';
+    };
+
     compileScriptsAnnounce = lib.mkOption {
       type = lib.types.bool;
       default = false;

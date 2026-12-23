@@ -170,6 +170,13 @@ each probed from outside, the console read for fallback lines):
 
 chrony and lighttpd have no script.
 
+With `nixamura.linkCompiledScripts` the compiled script is not a static
+program beside the image but one of the programs linked into the kernel
+(`source/scripts.sh`: the module's names are all made private but a
+`main` that hands the specialized start the stack the kernel made; the
+package set's compiler driver links it and leaves its bitcode in it).
+Checked for dnsmasq: boots, answers, no fallback.
+
 `$(...)` with `--run-commands`: the command inside is run while
 specializing, and what it wrote is what the script is expected to read
 from it; the count and the bytes are checked when the script runs, and

@@ -144,8 +144,40 @@ for ((i = 0; i < n; i++)); do
   # What is left of the entry function's stack slots goes to static
   # storage: a long script leaves more of them than a stack holds.
   mix-slots "$work/opt.bc" -o "$work/static.bc"
-  llc -O2 -filetype=obj -relocation-model=static "$work/static.bc" -o "$work/program.o"
-  ld.lld -static --unresolved-symbols=ignore-all -o "$dir/program" "$MUSL/lib/crti.o" "$work/program.o" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o"
+  if [ -z "${LINK_CC:-}" ]; then
+    # A statically linked program of its own, which the image carries as
+    # machine code.
+    llc -O2 -filetype=obj -relocation-model=static "$work/static.bc" -o "$work/program.o"
+    ld.lld -static --unresolved-symbols=ignore-all -o "$dir/program" "$MUSL/lib/crti.o" "$work/program.o" "$MUSL/lib/libc.a" "$BUILTINS" "$MUSL/lib/crtn.o"
+  else
+    # A program like any other of the package set: linked by the set's own
+    # compiler driver, which leaves its bitcode in it, so that the
+    # projection links it into the kernel with the rest. The specialized
+    # module brings its own copy of the C library, already started as far
+    # as the build could know; all of it is made private, and the one
+    # name left is a main() that hands the specialized start the stack
+    # the kernel made (argc sits just below argv[0]). The few routines the
+    # C library has only as assembly come from its archive as they are.
+    llvm-dis "$work/static.bc" -o - | grep -v '^module asm' > "$work/program.ll"
+    {
+      grep -m1 '^target datalayout' "$work/program.ll"
+      grep -m1 '^target triple' "$work/program.ll"
+      echo 'declare void @_start_c(ptr)'
+      echo 'define i32 @main(i32 %argc, ptr %argv, ptr %envp) {'
+      echo '  %sp = getelementptr i64, ptr %argv, i64 -1'
+      echo '  call void @_start_c(ptr %sp)'
+      echo '  unreachable'
+      echo '}'
+    } > "$work/main.ll"
+    llvm-link "$work/program.ll" "$work/main.ll" -o "$work/both.bc"
+    opt -passes='internalize,globaldce' -internalize-public-api-list=main "$work/both.bc" -o "$work/linked.bc"
+    "$LINK_CC" -c -x ir "$work/linked.bc" -O1 -o "$work/linked.o"
+    mkdir -p "$work/asm"
+    # The second clone.lo of the archive is the assembly one.
+    (cd "$work/asm" && llvm-ar x "$MUSL/lib/libc.a" restore.lo __set_thread_area.lo && llvm-ar xN 2 "$MUSL/lib/libc.a" clone.lo)
+    "$LINK_CC" "$work/linked.o" "$work/asm/clone.lo" "$work/asm/restore.lo" "$work/asm/__set_thread_area.lo" -o "$dir/program"
+    llvm-readelf -S "$dir/program" | grep -q 'nxm_bitcode' || die "$name: the linked program carries no bitcode"
+  fi
 
   [ -n "$first" ] || echo ',' >> "$work/list"
   first=

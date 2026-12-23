@@ -42,8 +42,8 @@ rec {
   facts =
     if !config.nixamura.compileScripts then
       factsPlain
-    else if !(sourceForm && config.nixamura.machineCodePrograms) then
-      throw "nixamura: compileScripts needs sourceForm and machineCodePrograms"
+    else if !(sourceForm && (config.nixamura.machineCodePrograms || config.nixamura.linkCompiledScripts)) then
+      throw "nixamura: compileScripts needs sourceForm, and machineCodePrograms or linkCompiledScripts"
     else
       pkgs.runCommand "nixamura-facts.json" { nativeBuildInputs = [ pkgs.jq ]; } ''
         jq -c --slurpfile scripts ${scripts}/scripts.json --arg programs ${scriptPrograms} '
@@ -212,6 +212,7 @@ rec {
         }
         ''
           ${lib.optionalString config.nixamura.compileScriptsAnnounce "export MIX_ANNOUNCE=1"}
+          ${lib.optionalString config.nixamura.linkCompiledScripts "export LINK_CC=${hostPkgs.stdenv.cc}/bin/${hostPkgs.stdenv.cc.targetPrefix}cc"}
           mix-units ${factsPlain} > commands.json
           bash ${../source/scripts.sh} commands.json ${plainClosure}/store-paths ${generate "nixamura-etc" factsPlain "${plainClosure}/store-paths" null null}/etc $out
         '';

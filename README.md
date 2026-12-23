@@ -1184,11 +1184,22 @@ cannot be followed to its end or starts a command it cannot name.
 Four stock modules boot with their scripts compiled and answer their
 probe: dnsmasq, unbound and mosquitto run the whole script on the
 compiled path; openssh's key generation leaves it at its first `$(...)`
-and finishes as bash wrote it. The compiled script is still a program of
-its own started by the generated init, and the commands it names are
-still started with `execve`: turning those into calls is what this is
-for and is not done. The option is off by default and changes no image
-that does not set it.
+and finishes as bash wrote it. Either option is off by default and changes no image that does not set
+it.
+
+A compiled script can be in the image in two forms. By default it is a
+statically linked program the image carries as machine code (which needs
+`machineCodePrograms`). With `nixamura.linkCompiledScripts = true` it is
+built as a program of the source-form package set, by the set's own
+compiler driver, and the projection links it into the kernel with the
+closure's other programs: dnsmasq's image boots that way, runs the whole
+script on the compiled path, and the kernel's symbol table holds the
+script's code (`nix-build -A smoke-source-linked-scripts.dnsmasq`). The
+specialized module brings its own private copy of the C library, as the
+build left it.
+
+The commands a script names are still started with `execve`; turning
+those into calls is what this is for and is not done.
 
 ## Results
 

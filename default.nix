@@ -226,6 +226,19 @@ let
       nixamura.level = 0;
     }
   ];
+  # With the compiled scripts linked into the kernel like the closure's
+  # other programs (nixamura.linkCompiledScripts).
+  smoke-source-linked-scripts = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.separatePlugins = true;
+      nixamura.compileScripts = true;
+      nixamura.compileScriptsAnnounce = true;
+      nixamura.linkCompiledScripts = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   # And with store checks compiled into every program (nixamura.enforce).
   smoke-source-enforced = smokeWith [
     {
@@ -409,6 +422,7 @@ in
     smoke-source
     smoke-source-compiled
     smoke-source-compiled-separate
+    smoke-source-linked-scripts
     smoke-source-enforced
     smoke-source-checked
     smoke-source-separate
