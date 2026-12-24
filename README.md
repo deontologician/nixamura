@@ -1356,7 +1356,10 @@ boot have not been tried.
 Both of those are images in ELF form. `checks.socket-source` is the first
 one again with its service in source form: CPython linked into the
 kernel, in ring 0, serving on the socket PID 1 opened, across restarts.
-It passes. A per-connection unit has not been built in source form.
+It passes. `checks.socket-accept-source` is the second one in source
+form: sshd linked into the kernel, one process of it for each
+connection. It passes too, with the same thin test (one connection per
+boot, over two boots).
 
 After the generator and the kernel helper changed for socket units, all
 29 of `checks` were rebuilt on that tree, one at a time, on 2026-12-23,
