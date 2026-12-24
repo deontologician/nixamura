@@ -11,6 +11,14 @@
 # the real ones.
 # (nixpkgs' wrapper adds its own after this script has run; a directory
 # named twice is searched where it is named first.)
-if [ $# -ge 1 ] && [ "${1:0:1}" != "@" ]; then
+if [ $# -eq 1 ] && [ "${1:0:1}" = "@" ] && [ -f "${1:1}" ]; then
+  # The wrapper's response file (one argument a line), which is how it
+  # passes everything where the compiler takes one: a copy with the two
+  # arguments first.
+  libc_first=$("$coreutils/mktemp" "${TMPDIR:-/tmp}/cc-libc-first.XXXXXX")
+  trap '"$coreutils/rm" -f "$libc_first"' EXIT
+  { echo -idirafter; echo "$libc_include"; "$coreutils/cat" "${1:1}"; } > "$libc_first"
+  set -- "@$libc_first"
+elif [ $# -ge 1 ]; then
   set -- -idirafter "$libc_include" "$@"
 fi
