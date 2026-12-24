@@ -29,9 +29,12 @@ struct nxm_unit {
 };
 
 int NXM_MAIN(int, char **, char **);
+/* glibc's takes the stack's end as a seventh argument; musl's ignores it. */
 int NXM_LIBC_START_MAIN(int (*)(int, char **, char **), int, char **,
-			void (*)(void), void (*)(void), void (*)(void));
-int NXM_ATEXIT(void (*)(void));
+			void (*)(void), void (*)(void), void (*)(void), void *);
+/* __cxa_atexit: both C libraries export it. glibc's atexit is not in the
+ * library but a few instructions linked into each file. */
+int NXM_ATEXIT(void (*)(void *), void *, void *);
 #ifdef NXM_UNWIND_ADD
 /* The unwind tables of every program in the image (vmlinux.lds.S). */
 extern const char __nxm_eh_frame[];
@@ -128,7 +131,7 @@ static void nxm_run(const struct nxm_ctor *list, unsigned long count)
 	}
 }
 
-static void nxm_run_dtors(void)
+static void nxm_run_dtors(void *unused)
 {
 	unsigned long i;
 
@@ -151,7 +154,7 @@ static int nxm_main(int argc, char **argv, char **envp)
 	NXM_UNWIND_ADD((unsigned long)__nxm_eh_frame);
 	nxm_unwind_resume = NXM_UNWIND_RESUME;
 #endif
-	NXM_ATEXIT(nxm_run_dtors);
+	NXM_ATEXIT(nxm_run_dtors, 0, 0);
 	/* Each file after the ones it names, as the loader starts them. */
 	for (i = 0; i < NXM_COUNT(nxm_units); i++) {
 		*nxm_units[i]->state = 1;
@@ -163,7 +166,7 @@ static int nxm_main(int argc, char **argv, char **envp)
 
 __attribute__((used)) static void nxm_start_c(long *p)
 {
-	NXM_LIBC_START_MAIN(nxm_main, (int)p[0], (char **)(p + 1), 0, 0, 0);
+	NXM_LIBC_START_MAIN(nxm_main, (int)p[0], (char **)(p + 1), 0, 0, 0, p);
 }
 
 __attribute__((naked)) void NXM_ENTRY(void)

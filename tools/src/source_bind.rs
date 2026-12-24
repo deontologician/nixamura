@@ -39,7 +39,6 @@ struct Unit {
     opaque: bool,
     /// name -> kind (func, glob, alias, native)
     defs: HashMap<u32, String>,
-    native_defs: HashSet<u32>,
     /// (name, weak)
     undef: Vec<(u32, bool)>,
     exports: HashSet<u32>,
@@ -82,14 +81,11 @@ fn read_unit(dir: &str, names: &mut Names) -> Result<Unit, String> {
     unit.opaque = std::path::Path::new(&format!("{dir}/opaque")).exists();
     for line in lines(dir, "defs")? {
         let mut it = line.split(' ');
-        let (Some(name), Some(origin), Some(kind)) = (it.next(), it.next(), it.next()) else {
+        let (Some(name), Some(_origin), Some(kind)) = (it.next(), it.next(), it.next()) else {
             return Err(format!("{dir}/defs: bad line {line:?}"));
         };
         let id = names.id(name);
         unit.defs.insert(id, kind.to_string());
-        if origin == "N" {
-            unit.native_defs.insert(id);
-        }
     }
     for line in lines(dir, "undef")? {
         let (kind, name) = line.split_once(' ').ok_or_else(|| format!("{dir}/undef: bad line {line:?}"))?;
@@ -288,12 +284,6 @@ impl Binder {
                 }
                 if let Some((definer, at)) = self.find(scope, local, *name) {
                     if at < position && definer != unit {
-                        if u.native_defs.contains(name) {
-                            return Err(format!(
-                                "{}'s definition of {} is machine code, and {}'s takes its place: that cannot be undone",
-                                u.path, self.names.text[*name as usize], self.units[definer].path
-                            ));
-                        }
                         binds.push((*name, Some(target(definer, *name)?)));
                         undefine.push(*name);
                     }
@@ -718,7 +708,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         writeln!(h, "#define NXM_ENTRY {entry}").unwrap();
         writeln!(h, "#define NXM_MAIN nxu{}_main", v(program.exe)).unwrap();
         writeln!(h, "#define NXM_LIBC_START_MAIN {}", global("__libc_start_main")?).unwrap();
-        writeln!(h, "#define NXM_ATEXIT {}", global("atexit")?).unwrap();
+        writeln!(h, "#define NXM_ATEXIT {}", global("__cxa_atexit")?).unwrap();
         // A program linked against an unwinder has it read the image's
         // unwind tables: the loader it would ask describes no such file.
         // So does `_Unwind_Resume`, which compiled code calls by that one

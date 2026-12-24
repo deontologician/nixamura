@@ -2,7 +2,7 @@
 # library, once, whatever number of programs use it.
 #
 #   unit.sh file <ELF file> <out directory>
-#   unit.sh archive <name> <archive> <out directory> <shared library> <support archive> <file of names>
+#   unit.sh archive <name> <archive>[:<archive>...] <out directory> <shared library>[:...] <support archive> <file of names>
 #   unit.sh module <name> <module> <out directory> <exported name>...
 #   unit.sh object <object> <out object>
 #
@@ -83,11 +83,11 @@ place() {
       if (seen[$1]++) next
       print $1, $2, flags
     }')
-  if [ "${#renames[@]}" -gt 0 ]; then
-    llvm-objcopy "${renames[@]}" "$1" "$2"
-  else
-    cp "$1" "$2"
-  fi
+  # GCC moves a function's unlikely paths to a fragment named after it
+  # (`f.cold`), and objtool looks for the function a fragment belongs to by
+  # that name, which each copy of a file changes. Nothing refers to the
+  # fragments' names, so they go.
+  llvm-objcopy --wildcard --strip-unneeded-symbol='*.cold' --strip-unneeded-symbol='*.cold.*' "${renames[@]}" "$1" "$2"
 }
 
 kind=$1
@@ -156,6 +156,8 @@ case "$kind" in
     while IFS= read -r needed; do
       [ -n "$needed" ] || continue
       case "$needed" in libc.so | libc.musl-*.so.1 | ld-musl-*.so.1) continue ;; esac
+      # glibc's files: all of them are the one C library of the image.
+      case "$needed" in libc.so.6 | libm.so.6 | libmvec.so.1 | libresolv.so.2 | libanl.so.1 | libdl.so.2 | libpthread.so.0 | librt.so.1 | libutil.so.1 | ld-linux-x86-64.so.2) continue ;; esac
       found=
       while IFS= read -r dir; do
         if [ -f "$dir/$needed" ]; then found=$(realpath "$dir/$needed"); break; fi
@@ -248,36 +250,101 @@ case "$kind" in
     unpack() {
       llvm-ar t "$1" | awk '{ seen[$0]++; print seen[$0], $0 }' | while read -r nth member; do
         (cd "$work/tmp" && llvm-ar xN "$nth" "$1" "$member")
-        mv "$work/tmp/$member" "$2/$nth-$member"
+        mv "$work/tmp/$member" "$2/$3$nth-$member"
       done
     }
-    unpack "$archive" "$work/libc"
-    unpack "$support" "$work/support"
+    # glibc is several archives (the mathematics and the resolver have
+    # their own); the list is separated by colons.
+    nth_archive=0
+    while IFS= read -r one; do
+      nth_archive=$((nth_archive + 1))
+      if [ "$nth_archive" = 1 ]; then unpack "$one" "$work/libc" ""; else unpack "$one" "$work/libc" "a$nth_archive-"; fi
+    done < <(tr ':' '\n' <<< "$archive")
+    unpack "$support" "$work/support" ""
     sed 's/^/--undefined=/' "$roots" > "$work/roots.args"
+    first=()
+    if [ -n "${LIBC_LINK:-}" ]; then
+      clang --target="$TARGET" -c -DNXM_FIRST -o "$work/first.o" "$LIBC_LINK"
+      clang --target="$TARGET" -c -DNXM_LAST -o "$work/last.o" "$LIBC_LINK"
+      first=("$work/first.o")
+    fi
     ld.lld -static -z muldefs --unresolved-symbols=ignore-all --fat-lto-objects --no-dependent-libraries \
-      --lto-emit-llvm --lto-O0 --trace "@$work/roots.args" \
+      --lto-emit-llvm --lto-O0 --trace "@$work/roots.args" "${first[@]}" \
       --start-lib "$work"/libc/* "$work"/support/* --end-lib -o "$work/link.bc" > "$work/trace" 2> "$work/link.log" \
       || { cat "$work/link.log" >&2; die "the members of $archive do not link"; }
     while IFS= read -r member; do
       case "$member" in "$work"/libc/* | "$work"/support/*) cp "$member" "$work/members/$(basename "$(dirname "$member")")-$(basename "$member")" ;; esac
     done < "$work/trace"
     modules=()
-    objects=()
+    objects=("${first[@]}")
+    : > "$work/ifuncs"
     for member in "$work"/members/*; do
+      # (No `grep -q` in these tests: it stops reading at the first match,
+      # and the pipeline then fails with the writer.)
+      # A member's own constructors, between the two bounds of
+      # source/libc-link.S; and notes for the person linking, dropped.
+      if llvm-readelf -S --wide "$member" | grep ' INIT_ARRAY ' > /dev/null; then
+        # (The type by number: 1 is SHT_PROGBITS. A rename keeps it.)
+        llvm-objcopy --set-section-type .init_array=1 "$member"
+        llvm-objcopy --rename-section .init_array=.rodata.nxm_init,alloc,load,readonly,data,contents "$member"
+      fi
+      llvm-objcopy --wildcard --remove-section '.gnu.warning.*' "$member"
+      # Indirect functions: the symbol becomes the resolver's own name, and
+      # the function a jump through a pointer (below).
+      llvm-readelf -s --wide "$member" | awk '$4 == "IFUNC" && $7 != "UND" { print $8, $5 }' > "$work/ifunc"
+      if [ -s "$work/ifunc" ]; then
+        args=()
+        while read -r name binding; do
+          ! llvm-readelf -r --wide "$member" | awk '{ print $5 }' | grep -x "$name" > /dev/null \
+            || die "$member calls its own indirect function $name"
+          args+=(--redefine-sym "$name=__nxm_ifr_$name")
+        done < "$work/ifunc"
+        llvm-objcopy "${args[@]}" "$member"
+        nixamura native-ifunc "$member"
+        cat "$work/ifunc" >> "$work/ifuncs"
+      fi
       if llvm-objcopy --dump-section ".llvm.lto=$member.bc" "$member" /dev/null 2> /dev/null && [ -s "$member.bc" ]; then
         modules+=("$member.bc")
       else
         objects+=("$member")
       fi
     done
-    [ "${#modules[@]}" -gt 0 ] || die "$archive has no member with bitcode"
-    llvm-link "${modules[@]}" -o "$work/unit.bc" || die "the modules of $archive do not link"
+    if [ "${#modules[@]}" -gt 0 ]; then
+      llvm-link "${modules[@]}" -o "$work/unit.bc" || die "the modules of $archive do not link"
+    else
+      printf 'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\ntarget triple = "%s"\n' "$TARGET" | llvm-as -o "$work/unit.bc"
+    fi
+    if [ -s "$work/ifuncs" ]; then
+      {
+        printf '\t.section .rodata.nxm_irel, "a", @progbits\n\t.balign 8\n\t.globl __rela_iplt_start\n__rela_iplt_start:\n'
+        while read -r name binding; do
+          case "$binding" in WEAK) directive=.weak ;; *) directive=.globl ;; esac
+          printf '\t.section .text.nxm_ifunc, "ax", @progbits\n\t%s %s\n\t.type %s, @function\n%s:\n\tjmp *nxm_ifs_%s(%%rip)\n\t.size %s, . - %s\n' \
+            "$directive" "$name" "$name" "$name" "$name" "$name" "$name"
+          printf '\t.section .data.nxm_ifunc, "aw", @progbits\n\t.balign 8\nnxm_ifs_%s:\n\t.quad 0\n' "$name"
+          # One Elf64_Rela: where, R_X86_64_IRELATIVE, the resolver.
+          printf '\t.section .rodata.nxm_irel, "a", @progbits\n\t.quad nxm_ifs_%s, 37, __nxm_ifr_%s\n' "$name" "$name"
+        done < "$work/ifuncs"
+        printf '\t.section .rodata.nxm_irel, "a", @progbits\n\t.globl __rela_iplt_end\n__rela_iplt_end:\n'
+      } > "$work/ifuncs.s"
+      clang --target="$TARGET" -c -o "$work/ifuncs.o" "$work/ifuncs.s"
+      objects+=("$work/ifuncs.o")
+    fi
+    [ -z "${LIBC_LINK:-}" ] || objects+=("$work/last.o")
     if [ "${#objects[@]}" -gt 0 ]; then
       ld.lld -r -d -o "$work/native.o" "${objects[@]}"
+      # The assembler names the table of addresses in every object that
+      # uses one; no relocation here is against the name itself (objcopy
+      # refuses to drop it if one is).
+      llvm-objcopy --strip-symbol _GLOBAL_OFFSET_TABLE_ "$work/native.o"
       native=$work/native.o
     fi
-    llvm-nm -D --defined-only "$shared" | names > "$work/dynsym"
-    preemptible "$shared" > "$out/preempt"
+    while IFS= read -r one; do
+      llvm-nm -D --defined-only "$one" | names
+    done < <(tr ':' '\n' <<< "$shared") | sort -u > "$work/dynsym"
+    while IFS= read -r one; do
+      preemptible "$one"
+    done < <(tr ':' '\n' <<< "$shared") > "$out/preempt"
     ;;
   module)
     cp "$module" "$work/unit.bc"
@@ -311,6 +378,14 @@ if [ "${#dl[@]}" -gt 0 ]; then
     cat "$work/defines"
     [ -z "$native" ] || llvm-nm --defined-only --extern-only "$native" | names
   } | sort -u | comm -12 - "$work/dynsym" | grep -x '[A-Za-z_][A-Za-z0-9_.$]*' > "$work/dl-exports" || true
+fi
+
+# glibc's atexit is a few instructions linked into every file, and names
+# the file's __dso_handle from machine code. The module defines that name
+# where it is declared (ir-program prepare), so it is declared.
+if [ -n "$native" ] && llvm-nm --undefined-only "$native" | names | grep -x __dso_handle > /dev/null \
+  && ! grep -q '^@__dso_handle = ' "$work/unit.ll"; then
+  echo '@__dso_handle = external hidden global i8' >> "$work/unit.ll"
 fi
 
 # ir-program marks the C library's functions that pass a system call number

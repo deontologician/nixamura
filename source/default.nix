@@ -17,6 +17,10 @@
   nixpkgs,
   system ? "x86_64-linux",
   config ? { },
+  # The C library of the set: "musl", or "gnu" for glibc (nixpkgs' own
+  # glibc-and-clang cross set, in which glibc itself is built by GCC and so
+  # carries no bitcode).
+  libc ? "musl",
 }:
 let
   # The linker every link of the set goes through (ld.sh): `lld` with the
@@ -217,7 +221,7 @@ in
 import nixpkgs {
   localSystem = system;
   crossSystem = {
-    config = "x86_64-unknown-linux-musl";
+    config = "x86_64-unknown-linux-${libc}";
     useLLVM = true;
     linker = "lld";
   };
@@ -233,7 +237,6 @@ import nixpkgs {
       final: prev:
       if
         prev.stdenv.targetPlatform != prev.stdenv.hostPlatform
-        && prev.stdenv.targetPlatform.isMusl
         && (prev.stdenv.targetPlatform.useLLVM or false)
       then
         {

@@ -67,6 +67,24 @@
       '';
     };
 
+    sourceLibc = lib.mkOption {
+      type = lib.types.enum [
+        "musl"
+        "gnu"
+      ];
+      default = "musl";
+      description = ''
+        The C library of the source-form package set. "musl" is nixpkgs'
+        musl-and-clang set, in which the C library is compiled to bitcode
+        like everything else. "gnu" is nixpkgs' glibc-and-clang set, for
+        packages that do not build against musl: programs and libraries
+        carry bitcode as before, but glibc is built by GCC, as nixpkgs
+        builds it, and is linked into the image as machine code. Its system
+        calls stay `syscall` instructions, so they are not specialized by
+        call site and kernel code is not inlined into them.
+      '';
+    };
+
     compileScripts = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -227,7 +245,11 @@
 
     allocator = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
-      default = if config.nixamura.sourceForm then "${pkgs.mimalloc}/lib/libmimalloc.so" else null;
+      default =
+        if config.nixamura.sourceForm && config.nixamura.sourceLibc == "musl" then
+          "${pkgs.mimalloc}/lib/libmimalloc.so"
+        else
+          null;
       defaultText = lib.literalExpression ''"''${pkgs.mimalloc}/lib/libmimalloc.so" with sourceForm'';
       description = ''
         With `sourceForm`: a shared library, built by the same package set,
@@ -375,6 +397,7 @@
       import ../source {
         nixpkgs = modulesPath + "/../..";
         inherit (config.nixpkgs) config;
+        libc = config.nixamura.sourceLibc;
       }
     )
   );

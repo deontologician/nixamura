@@ -29,6 +29,7 @@ mod gen;
 mod ir_program;
 mod lto_keep;
 mod measure;
+mod native_ifunc;
 mod probe;
 mod elf_names;
 mod programs;
@@ -67,6 +68,8 @@ fn main() -> ExitCode {
         "source-syscalls" => source_syscalls::main(rest),
         "source-dlopen" => source_dlopen::main(rest),
         "source-bind" => source_bind::main(rest),
+        "native-ifunc" => native_ifunc::main(rest),
+        "native-undefine" => native_ifunc::undefine_main(rest),
         other => Err(format!("unknown command '{other}'")),
     };
     match result {

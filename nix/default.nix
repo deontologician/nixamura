@@ -81,7 +81,7 @@ rec {
       closure
     else
       pkgs.runCommand "nixamura-source-closure" { nativeBuildInputs = [ tools ]; } ''
-        nixamura source-closure --store-paths ${pkgs.closureInfo { rootPaths = [ factsPlain ]; }}/store-paths --out $out
+        nixamura source-closure --store-paths ${pkgs.closureInfo { rootPaths = [ factsPlain ]; }}/store-paths --out $out ${libcFlag}
       '';
 
   # What the image carries. A source-form closure also names store paths of
@@ -95,8 +95,24 @@ rec {
       closureInfo
     else
       pkgs.runCommand "nixamura-source-closure" { nativeBuildInputs = [ tools ]; } ''
-        nixamura source-closure --store-paths ${closureInfo}/store-paths --out $out
+        nixamura source-closure --store-paths ${closureInfo}/store-paths --out $out ${libcFlag}
       '';
+
+  # A source-form set on glibc (source/default.nix, libc = "gnu"): the C
+  # library is several files, built by GCC as nixpkgs builds it, so it is
+  # linked into the image as machine code. Its store paths (glibc and what
+  # it refers to, GCC's runtime library) are told apart from the copy of
+  # glibc on the machine that compiled the packages.
+  gnu = sourceForm && hostPkgs.stdenv.hostPlatform.isGnu;
+  hostLibc = hostPkgs.stdenv.cc.libc;
+  libcPaths = "${pkgs.closureInfo { rootPaths = [ (lib.getLib hostLibc) ]; }}/store-paths";
+  libcFlag = lib.optionalString gnu "--libc ${libcPaths}";
+  libcExports = lib.optionalString gnu ''
+    export LIBC_PATHS=${libcPaths}
+    export LIBC_LINK=${../source/libc-link.S}
+    export LIBC_ARCHIVES=$(echo ${hostLibc.static}/lib/libc.a ${hostLibc.static}/lib/libm-*.a ${hostLibc.static}/lib/libmvec.a ${hostLibc.static}/lib/libresolv.a ${hostLibc.static}/lib/libanl.a | tr ' ' ':')
+    export LIBC_SHARED=$(echo ${lib.getLib hostLibc}/lib/{libc.so.6,libm.so.6,libmvec.so.1,libresolv.so.2,libanl.so.1,ld-linux-x86-64.so.2} | tr ' ' ':')
+  '';
 
   # A closure from the source-form package set, projected onto the kernel's
   # link (../source/project.sh): each program and shared library once, the
@@ -172,6 +188,7 @@ rec {
         }
         ''
           set -o pipefail
+          ${libcExports}
           ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
           export JOBS=$NIX_BUILD_CORES
           ${lib.optionalString config.nixamura.separatePlugins "export SEPARATE=1"}
@@ -194,6 +211,8 @@ rec {
       throw "nixamura: compileCommands needs linkCompiledScripts"
     else if config.nixamura.callCommands && !config.nixamura.compileCommands then
       throw "nixamura: callCommands needs compileCommands"
+    else if gnu then
+      throw "nixamura: compileScripts is not there yet for a glibc source-form set (nixamura.sourceLibc)"
     else
       pkgs.runCommand "nixamura-scripts"
         {
@@ -239,7 +258,11 @@ rec {
             llvm.clang-unwrapped
           ];
           TARGET = hostPkgs.stdenv.hostPlatform.config;
-          MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
+          # glibc's mathematics picks its routines when a program starts
+          # and reports errors through the thread's errno; these routines
+          # must keep no state. For a glibc set they are musl's, as the
+          # machine that builds the image has it.
+          MUSL = if gnu then "${lib.getLib pkgs.musl}" else "${lib.getLib hostPkgs.stdenv.cc.libc}";
           BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
         }
         ''

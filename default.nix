@@ -113,6 +113,7 @@ let
   benchSource = (evalNixos [ ./tests/bench-source.nix ]).config.system.build.nixamura;
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
+  sourceShellGnu = (evalNixos [ ./tests/source-shell-gnu.nix ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
   # A linked-in program with store checks compiled in (nixamura.enforce).
   sourceEnforce = (evalNixos [ ./tests/source-enforce.nix ]).config.system.build.nixamura;
@@ -451,6 +452,8 @@ in
   bench-source-projected = benchSource.projected;
   procs-image = procsTest.image;
   source-shell-image = sourceShell.image;
+  source-shell-gnu-image = sourceShellGnu.image;
+  source-shell-gnu-projected = sourceShellGnu.projected;
   source-tls-image = sourceTls.image;
   source-enforce-image = sourceEnforce.image;
   stress-image = stress.image;
@@ -525,6 +528,7 @@ in
     source = qemuTest "source" ./tests/builtin-test.sh "${benchSource.image}";
     # Stock bash and coreutils, linked into the kernel, run a script.
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
+    source-shell-gnu = qemuTest "source-shell-gnu" ./tests/source-shell-test.sh "${sourceShellGnu.image}";
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
     # The appliance on two CPUs, in both forms.

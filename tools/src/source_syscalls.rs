@@ -267,8 +267,10 @@ pub fn from_ir(ir: &str) -> Reach {
 }
 
 /// `llvm-objdump -d --no-show-raw-insn` output, AT&T syntax. The number is
-/// followed backwards from each `syscall` in a straight line only: a label,
-/// a jump target or anything else that writes the accumulator ends it.
+/// followed in a straight line only, through constants loaded into a
+/// register and copies between registers (GCC loads a number once and
+/// copies it before each of several calls): a label, a jump target or an
+/// instruction that is not one of a few plain ones forgets everything.
 pub fn from_objdump(text: &str) -> Reach {
     fn address(word: &str) -> Option<u64> {
         u64::from_str_radix(word.trim().trim_end_matches(':'), 16).ok()
@@ -283,20 +285,54 @@ pub fn from_objdump(text: &str) -> Reach {
             }
         }
     }
-    let writes_accumulator = |mnemonic: &str, operands: &str| -> bool {
-        let destination = operands.rsplit(',').next().unwrap_or("").trim();
-        let implicit = ["call", "mul", "imul", "div", "idiv", "cpuid", "cmpxchg", "lods", "xchg", "cltq", "cwtl", "cbtw", "rdtsc", "rdmsr", "lahf", "xadd", "in", "rdrand", "rdseed", "xgetbv", "syscall", "sysenter", "int"];
-        ["%rax", "%eax", "%ax", "%al", "%ah"].contains(&destination)
-            || implicit.iter().any(|m| mnemonic.starts_with(m))
-            || (mnemonic.starts_with("pop") && operands.contains("%rax"))
+    // The general registers by number, whatever width an operand names.
+    fn register(word: &str) -> Option<(usize, bool)> {
+        const NAMES: [[&str; 5]; 16] = [
+            ["rax", "eax", "ax", "al", "ah"],
+            ["rcx", "ecx", "cx", "cl", "ch"],
+            ["rdx", "edx", "dx", "dl", "dh"],
+            ["rbx", "ebx", "bx", "bl", "bh"],
+            ["rsp", "esp", "sp", "spl", ""],
+            ["rbp", "ebp", "bp", "bpl", ""],
+            ["rsi", "esi", "si", "sil", ""],
+            ["rdi", "edi", "di", "dil", ""],
+            ["r8", "r8d", "r8w", "r8b", ""],
+            ["r9", "r9d", "r9w", "r9b", ""],
+            ["r10", "r10d", "r10w", "r10b", ""],
+            ["r11", "r11d", "r11w", "r11b", ""],
+            ["r12", "r12d", "r12w", "r12b", ""],
+            ["r13", "r13d", "r13w", "r13b", ""],
+            ["r14", "r14d", "r14w", "r14b", ""],
+            ["r15", "r15d", "r15w", "r15b", ""],
+        ];
+        let name = word.strip_prefix('%')?;
+        NAMES.iter().enumerate().find_map(|(n, family)| {
+            family.iter().position(|f| !f.is_empty() && *f == name).map(|width| (n, width < 2))
+        })
+    }
+    // Instructions that write no general register but the one their last
+    // operand names (or none). Anything else forgets every register: one
+    // that is not listed may write several, or ones it does not name.
+    let plain = |mnemonic: &str| -> bool {
+        let m = mnemonic.trim_end_matches(['b', 'w', 'l', 'q']);
+        ["mov", "movz", "movs", "movab", "lea", "add", "sub", "and", "or", "xor", "adc", "sbb", "inc", "dec", "neg", "not", "shl", "shr", "sar", "sal", "rol", "ror", "bswap", "endbr64", "nop", "bt", "cmp", "test", "push"]
+            .contains(&m)
+            || ["movzb", "movzw", "movsb", "movsw", "movsl", "cmov", "set", "nop"].iter().any(|p| mnemonic.starts_with(p))
+            || (mnemonic.starts_with('j') && mnemonic != "jmp" && mnemonic != "jmpq")
+    };
+    let reads_only = |mnemonic: &str| -> bool {
+        let m = mnemonic.trim_end_matches(['b', 'w', 'l', 'q']);
+        ["cmp", "test", "push", "bt", "nop", "endbr64"].contains(&m) || mnemonic.starts_with('j') || mnemonic.starts_with("nop")
     };
     let mut reach = Reach::default();
     let mut symbol = String::new();
-    let mut value: Option<u64> = None;
+    // What each register holds, where that is a constant on every way to
+    // this instruction that the straight line above it shows.
+    let mut value: [Option<u64>; 16] = [None; 16];
     for line in text.lines() {
         if let Some(name) = line.strip_suffix(">:").and_then(|l| l.split_once(" <")).map(|(_, n)| n) {
             symbol = name.to_string();
-            value = None;
+            value = [None; 16];
             continue;
         }
         let mut fields = line.trim().split('\t');
@@ -304,16 +340,20 @@ pub fn from_objdump(text: &str) -> Reach {
         let Some(at) = address(at) else { continue };
         let operands = fields.next().unwrap_or("").split('#').next().unwrap_or("").trim();
         if targets.contains(&at) {
-            value = None;
+            value = [None; 16];
         }
         if mnemonic == "syscall" {
-            match value {
+            match value[0] {
                 Some(number) => {
                     reach.numbers.insert(number);
                 }
                 None => reach.open.push(format!("{symbol}: a syscall instruction whose number is not a constant")),
             }
-            value = None;
+            // The kernel returns in the accumulator; the instruction itself
+            // uses %rcx and %r11.
+            value[0] = None;
+            value[1] = None;
+            value[11] = None;
             continue;
         }
         let parts: Vec<&str> = operands.split(',').map(str::trim).collect();
@@ -324,17 +364,33 @@ pub fn from_objdump(text: &str) -> Reach {
                 None => digits.parse().ok(),
             }
         };
-        if mnemonic.starts_with("mov") && parts.len() == 2 && ["%eax", "%rax"].contains(&parts[1]) {
-            value = immediate(parts[0]);
-        } else if mnemonic.starts_with("mov") && parts.len() == 2 && parts[1] == "%al" {
-            value = match (value, immediate(parts[0])) {
+        // String instructions share the names of moves; their operands
+        // name the segment.
+        if !plain(mnemonic) || operands.contains("%es:") || operands.contains("%ds:") {
+            value = [None; 16];
+            continue;
+        }
+        if reads_only(mnemonic) {
+            continue;
+        }
+        let Some(&last) = parts.last() else { continue };
+        let Some((to, whole)) = register(last) else { continue };
+        let is_mov = ["mov", "movl", "movq", "movabsq"].contains(&mnemonic);
+        if is_mov && parts.len() == 2 && whole {
+            value[to] = match register(parts[0]) {
+                Some((from, true)) => value[from],
+                Some(_) => None,
+                None => immediate(parts[0]),
+            };
+        } else if mnemonic.starts_with("mov") && parts.len() == 2 && last == "%al" {
+            value[0] = match (value[0], immediate(parts[0])) {
                 (Some(old), Some(low)) => Some((old & !0xff) | (low & 0xff)),
                 _ => None,
             };
-        } else if mnemonic.starts_with("xor") && parts.len() == 2 && parts[0] == parts[1] && ["%eax", "%rax"].contains(&parts[0]) {
-            value = Some(0);
-        } else if writes_accumulator(mnemonic, operands) || mnemonic.starts_with("ret") || mnemonic == "jmp" || mnemonic == "jmpq" {
-            value = None;
+        } else if mnemonic.starts_with("xor") && parts.len() == 2 && parts[0] == parts[1] && whole {
+            value[to] = Some(0);
+        } else {
+            value[to] = None;
         }
     }
     reach.open.sort();
@@ -483,5 +539,16 @@ mod tests {
         let reach = from_objdump(text);
         assert_eq!(reach.numbers.iter().copied().collect::<Vec<_>>(), vec![56, 60]);
         assert_eq!(reach.open.len(), 2);
+    }
+
+    #[test]
+    fn assembly_copies_the_number_from_another_register() {
+        // GCC: the number once in %esi, copied before each call; the call
+        // itself leaves %esi alone. Then a number that came through an
+        // instruction this reader does not know.
+        let text = "0000000000000000 <_dl_early_allocate>:\n       0:\tmovl\t$0xc, %esi\n       5:\txorl\t%edi, %edi\n       7:\tmovl\t%esi, %eax\n       9:\tsyscall\n       b:\tmovq\t%rax, %rdx\n       e:\tmovl\t%esi, %eax\n      10:\tsyscall\n      12:\tmovl\t$0x9, %esi\n      17:\tcpuid\n      19:\tmovl\t%esi, %eax\n      1b:\tsyscall\n";
+        let reach = from_objdump(text);
+        assert_eq!(reach.numbers.iter().copied().collect::<Vec<_>>(), vec![12]);
+        assert_eq!(reach.open.len(), 1);
     }
 }

@@ -98,15 +98,27 @@ pub fn stock(path: &Path) -> Option<bool> {
 /// names a file to list them in: those stay ordinary files in the image
 /// and run as machine code (nixamura.machineCodePrograms).
 pub fn list_main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-programs --store-paths <file> [--carried <file>]";
-    let (file, carried) = match args {
-        [flag, file] if flag == "--store-paths" => (file, None),
-        [flag, file, c, carried] if flag == "--store-paths" && c == "--carried" => (file, Some(carried)),
-        _ => return Err(usage.into()),
-    };
+    let usage = "usage: nixamura source-programs --store-paths <file> [--carried <file>] [--libc <file>]";
+    let (mut file, mut carried, mut libc) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--store-paths" => file = it.next(),
+            "--carried" => carried = it.next(),
+            "--libc" => libc = it.next(),
+            _ => return Err(usage.into()),
+        }
+    }
+    let Some(file) = file else { return Err(usage.into()) };
+    let libc = libc_paths(libc)?;
     let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let mut without = Vec::new();
     for sp in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // The C library's own programs (glibc's getconf, its loader) are
+        // not the closure's: the image has the library linked in.
+        if libc.iter().any(|l| l == sp) {
+            continue;
+        }
         walk(Path::new(sp), &mut |p| {
             let Ok(m) = std::fs::symlink_metadata(p) else { return };
             if !m.is_file() || m.permissions().mode() & 0o111 == 0 {
@@ -265,6 +277,52 @@ pub fn sites_header(sites: &BTreeSet<&str>) -> Result<String, String> {
     Ok(out)
 }
 
+/// The store paths of a glibc source-form set's C library, one per line in
+/// the file `--libc` names: glibc and what it refers to. None given means
+/// the set is the musl one.
+fn libc_paths(file: Option<&String>) -> Result<Vec<String>, String> {
+    let Some(file) = file else { return Ok(Vec::new()) };
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+}
+
+/// The same question as `other_libc` for a set whose C library is glibc,
+/// where the machine that compiled the packages has glibc too, a different
+/// copy: the file's interpreter is not this set's loader, or it looks for
+/// libc.so.6 in a directory that has one and is not this set's.
+pub fn other_glibc(path: &Path, libc: &[String]) -> Option<String> {
+    let mut head = [0u8; 20];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        f.read_exact(&mut head).ok()?;
+    }
+    if &head[..4] != b"\x7fELF" {
+        return None;
+    }
+    let elf = Elf::parse(std::fs::read(path).ok()?)?;
+    let ours = |p: &str| libc.iter().any(|l| p.starts_with(&format!("{l}/")));
+    for p in elf.phdrs.iter().filter(|p| p.kind == crate::elf::PT_INTERP) {
+        let interp = elf.cstr(p.offset as usize);
+        if !ours(interp) {
+            return Some(format!("program interpreter {interp}"));
+        }
+    }
+    let dynamic = elf.dynamic();
+    for (tag, value) in &dynamic {
+        if *tag != crate::elf::DT_RUNPATH && *tag != crate::elf::DT_RPATH {
+            continue;
+        }
+        let Some(list) = elf.dynstr(&dynamic, *value) else { continue };
+        for dir in list.split(':').filter(|d| d.starts_with('/')) {
+            if !ours(&format!("{dir}/")) && Path::new(dir).join("libc.so.6").exists() {
+                return Some(format!("looks for libc.so.6 in {dir}"));
+            }
+        }
+    }
+    None
+}
+
 /// Why a file ties its store path to a C library other than the source-form
 /// set's (musl): its program interpreter, a library it needs, or its own
 /// name as a library. None for anything else, a file that is not ELF included.
@@ -317,17 +375,20 @@ pub fn other_libc(path: &Path) -> Option<String> {
 pub fn closure_main(args: &[String]) -> Result<(), String> {
     let mut store_paths = None;
     let mut out = None;
+    let mut libc = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--store-paths" => store_paths = it.next(),
             "--out" => out = it.next(),
+            "--libc" => libc = it.next(),
             other => return Err(format!("unknown option {other}")),
         }
     }
     let (Some(file), Some(out)) = (store_paths, out) else {
         return Err("usage: nixamura source-closure --store-paths <file> --out <dir>".into());
     };
+    let libc = libc_paths(libc)?;
     let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let mut kept = String::new();
     let mut foreign = String::new();
@@ -341,10 +402,15 @@ pub fn closure_main(args: &[String]) -> Result<(), String> {
             if !m.is_file() {
                 return;
             }
-            if let Some(reason) = other_libc(p) {
+            let reason = if libc.is_empty() { other_libc(p) } else { other_glibc(p, &libc) };
+            if let Some(reason) = reason {
                 why = Some(format!("{}: {reason}", p.display()));
             }
         });
+        // The C library itself is never another's.
+        if libc.iter().any(|l| l == sp) {
+            why = None;
+        }
         match why {
             Some(w) => foreign.push_str(&format!("{sp}\t{w}\n")),
             None => kept.push_str(&format!("{sp}\n")),

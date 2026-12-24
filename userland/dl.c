@@ -107,7 +107,10 @@ static int nxm_dl_opened(const struct nxm_dl_lib *lib)
 	return *lib->units[lib->unit_count - 1]->state;
 }
 
-static void nxm_dl_exit(void)
+/* Both C libraries export it; glibc's atexit is not in the library. */
+int __cxa_atexit(void (*)(void *), void *, void *);
+
+static void nxm_dl_exit(void *unused)
 {
 	const struct nxm_dl_table *t = nxm_dl_table;
 	unsigned long i, j;
@@ -159,7 +162,7 @@ void *dlopen(const char *file, int mode)
 	}
 	if (!registered) {
 		registered = 1;
-		atexit(nxm_dl_exit);
+		__cxa_atexit(nxm_dl_exit, 0, 0);
 	}
 	for (i = 0; i < lib->unit_count; i++) {
 		const struct nxm_unit *unit = lib->units[i];

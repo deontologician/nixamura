@@ -3,7 +3,9 @@
 #   project.sh <store-paths file> <out directory>
 #
 # Environment: UNIT (source/unit.sh), MUSL (the C library's package, for
-# lib/libc.a and lib/libc.so), MUSL_INCLUDE (its headers), BUILTINS
+# lib/libc.a and lib/libc.so; for glibc LIBC_ARCHIVES and LIBC_SHARED list
+# its several, separated by colons, and LIBC_LINK is source/libc-link.S),
+# MUSL_INCLUDE (its headers), BUILTINS
 # (compiler-rt's builtins archive, built with bitcode), START
 # (userland/start.c), DL (userland/dl.c), TARGET, SYSCALLS (the kernel's
 # calls with their argument counts, from nixamura syscall-table), and
@@ -61,20 +63,28 @@ export work UNIT
 # bitcode, or statically linked) is listed in $out/carried and stays an
 # ordinary executable in the image; otherwise it stops the build.
 mkdir -p "$out"
+# For glibc, LIBC_PATHS lists the C library's store paths: its own programs
+# and shared libraries are not the closure's to project.
+libc_flag=()
+[ -z "${LIBC_PATHS:-}" ] || libc_flag=(--libc "$LIBC_PATHS")
 if [ -n "${CARRY:-}" ]; then
-  nixamura source-programs --store-paths "$paths" --carried "$out/carried" > "$work/programs"
+  nixamura source-programs --store-paths "$paths" --carried "$out/carried" "${libc_flag[@]}" > "$work/programs"
   sed 's/^/project: carried as machine code: /' "$out/carried" >&2
 else
-  nixamura source-programs --store-paths "$paths" > "$work/programs"
+  nixamura source-programs --store-paths "$paths" "${libc_flag[@]}" > "$work/programs"
   : > "$out/carried"
 fi
 musl=$(realpath "$MUSL")
+# The C library's archives and shared libraries: musl has one of each.
+libc_archives=${LIBC_ARCHIVES:-$MUSL/lib/libc.a}
+libc_shared=${LIBC_SHARED:-$MUSL/lib/libc.so}
 while IFS= read -r path; do
   find "$path" -type f -name '*.so*'
 done < "$paths" | while IFS= read -r file; do
   [ "$(head -c 4 "$file" | od -An -c | tr -d ' ')" = '177ELF' ] || continue
   real=$(realpath "$file")
   case "$real" in "$musl"/*) continue ;; esac
+  if [ -n "${LIBC_PATHS:-}" ] && grep -qxF "$(cut -d/ -f1-4 <<< "$real")" "$LIBC_PATHS"; then continue; fi
   printf '%s\n' "$real"
 done | sort -u > "$work/plugins"
 {
@@ -128,10 +138,10 @@ fi
   while IFS= read -r dir; do awk '{ print $2 }' "$dir/undef"; done < "$work/units"
   awk '{ print $2 }' "$work/dl/undef"
   # What every program's start code calls.
-  printf '%s\n' __libc_start_main atexit
+  printf '%s\n' __libc_start_main __cxa_atexit
 } | sort -u > "$work/libc.roots"
 if ! cmp -s "$work/libc.roots" "$work/libc/roots" 2> /dev/null; then
-  bash "$UNIT" archive libc "$MUSL/lib/libc.a" "$work/libc" "$MUSL/lib/libc.so" "$BUILTINS" "$work/libc.roots"
+  bash "$UNIT" archive libc "$libc_archives" "$work/libc" "$libc_shared" "$BUILTINS" "$work/libc.roots"
   cp "$work/libc.roots" "$work/libc/roots"
 fi
 
@@ -159,7 +169,18 @@ variant_one() {
     | llvm-as -o "$v/module.bc"
   if [ -e "$unit/native.o" ]; then
     grep -v ' 0$' "$v/map" > "$v/redefine" || true
-    llvm-objcopy --redefine-syms="$v/redefine" "$unit/native.o" "$v/native.o"
+    # A definition in machine code that another file's takes the place of
+    # (glibc's error_message_count, where a program brings its own error())
+    # becomes a reference, which the new name then binds.
+    awk '$1 == "native" { print $2 }' "$v/undefine" > "$v/undefine.native"
+    if [ -s "$v/undefine.native" ]; then
+      cp "$unit/native.o" "$v/native.own.o"
+      chmod u+w "$v/native.own.o"
+      nixamura native-undefine "$v/native.own.o" "$v/undefine.native"
+      llvm-objcopy --redefine-syms="$v/redefine" "$v/native.own.o" "$v/native.o"
+    else
+      llvm-objcopy --redefine-syms="$v/redefine" "$unit/native.o" "$v/native.o"
+    fi
   fi
 }
 start_one() {
@@ -346,12 +367,36 @@ fi
     [ -e "$v/native.o" ] || continue
     calls=$(llvm-objdump -D --no-show-raw-insn -j .nxm_ntext "$v/native.o" | nixamura source-syscalls native)
     if grep -q '^open ' <<< "$calls"; then
-      printf '%s\t%s\n' "$(cat "$(cat "$v/unit")/path")" "$(grep '^open ' <<< "$calls" | head -1)" >> "$out/native-open"
+      path=$(cat "$(cat "$v/unit")/path")
+      why=$(grep '^open ' <<< "$calls" | head -1)
+      if [ "$path" = libc ]; then
+        # The C library's machine code (glibc). The numbers that stand
+        # next to their syscall instruction are read here. Where one does
+        # not (the number comes through a register, or is syscall()'s
+        # argument), the function is the same one in the shared libraries,
+        # and the analysis of the closure's ELF files, which follows such
+        # numbers, answers for it there. So each such function has to be
+        # in one of them by name.
+        grep -v '^open ' <<< "$calls" || true
+        while IFS= read -r one; do
+          llvm-nm --defined-only "$one" 2> /dev/null | awk '{ print $NF }'
+        done < <(tr ':' '\n' <<< "$libc_shared") | sed -e 's/@.*//' -e 's/\.\(part\|isra\|constprop\|cold\)\.[0-9]*//g' \
+          | sort -u > "$work/libc.shared.names"
+        grep '^open ' <<< "$calls" | sed -e 's/^open \([^:]*\):.*/\1/' -e 's/^nxu[0-9]*_//' -e 's/\.\(part\|isra\|constprop\|cold\)\.[0-9]*//g' \
+          | sort -u > "$work/libc.open"
+        only=$(comm -23 "$work/libc.open" "$work/libc.shared.names" | tr '\n' ' ')
+        [ -z "$only" ] || die "the C library's machine code makes system calls whose numbers cannot be read, in functions its shared libraries do not have: $only"
+        while IFS= read -r one; do
+          printf '%s\t%s\n' "$(realpath "$one")" "$why" >> "$out/native-open"
+        done < <(tr ':' '\n' <<< "$libc_shared")
+      else
+        printf '%s\t%s\n' "$path" "$why" >> "$out/native-open"
+      fi
     else
       printf '%s\n' "$calls"
     fi
   done
-} | grep . | sort -u > "$out/syscalls"
+} | { grep . || true; } | sort -u > "$out/syscalls"
 sort -u -o "$out/native-open" "$out/native-open"
 sed 's/^/project: system calls taken from the ELF analysis: /' "$out/native-open" >&2
 cp "$work/bind/index.tsv" "$out/index.tsv"
