@@ -399,6 +399,8 @@ struct Ev {
     /// --exec-call: and before it is started there, it is entered as a
     /// call, by a function the build provides.
     exec_call: bool,
+    /// Hold SIGCHLD from a fork to the wait for that child (src/hold.c).
+    hold: bool,
     next_pipe: u64,
     /// What the command writing to a pipe wrote when it was run here.
     pipe_out: HashMap<u64, Vec<u8>>,
@@ -741,6 +743,7 @@ pub unsafe fn specialize(
         run_commands: std::env::var("MIX_RUN_COMMANDS").is_ok(),
         exec_dir: std::env::var("MIX_EXEC_DIR").ok(),
         exec_call: std::env::var("MIX_EXEC_CALL").is_ok(),
+        hold: std::env::var("MIX_HOLD_SIGCHLD").is_ok(),
         next_pipe: 0,
         pipe_out: HashMap::new(),
         sys_out: std::env::var("MIX_SYS_OUT")
@@ -2136,6 +2139,21 @@ impl Ev {
         r
     }
 
+    /// With --hold-sigchld: a call of mix.hold.begin or mix.hold.end, both
+    /// of which do nothing where there is nothing for them to do.
+    unsafe fn hold_call(&mut self, begin: bool) {
+        if !self.hold {
+            return;
+        }
+        let name = if begin { c"mix.hold.begin" } else { c"mix.hold.end" };
+        let fty = LLVMFunctionType(LLVMVoidTypeInContext(self.ctx), std::ptr::null_mut(), 0, 0);
+        let mut f = LLVMGetNamedFunction(self.m, name.as_ptr());
+        if f.is_null() {
+            f = LLVMAddFunction(self.m, name.as_ptr(), fty);
+        }
+        LLVMBuildCall2(self.b, fty, f, std::ptr::null_mut(), 0, c"".as_ptr());
+    }
+
     unsafe fn set_asynch(&mut self) {
         if !self.asynch && self.log_havoc > 0 {
             let at = LLVMGetLastInstruction(self.cur);
@@ -2635,6 +2653,10 @@ impl Ev {
                             let mut in_child = self.st.clone();
                             in_child.children.clear();
                             in_child.is_child = true;
+                            // One child outstanding: its end is noticed at
+                            // the wait for it. With more, as written.
+                            let alone = self.st.children.is_empty();
+                            self.hold_call(alone);
                             self.st.children.push_back(pid);
                             let outs = vec![
                                 Out { state: in_child, block: cb, ret: Some(V::C(zero)), child: true, touched: HashSet::new() },
@@ -4034,7 +4056,15 @@ impl Ev {
             None => None,
         };
         self.flush_all();
+        // A hold ends before the program starts another, or waits for a
+        // signal, and after it has waited for a child.
+        if matches!(number, Some(34 | 59 | 128 | 130 | 270 | 271 | 322)) {
+            self.hold_call(false);
+        }
         let c = self.emit(i, env, false)?;
+        if matches!(number, Some(61 | 247)) {
+            self.hold_call(false);
+        }
         let what = match number {
             Some(n) => format!("system call {n}"),
             None => "inline assembly".to_string(),
@@ -7091,6 +7121,7 @@ impl Ev {
         let asynch = self.asynch;
         let mut carried = value;
         let mut outer = inner;
+        self.hold_call(false);
         if self.announce && self.in_deopt == 0 {
             // For tests: say on standard error that the program goes on
             // as it was written, and where it left.
@@ -7199,7 +7230,24 @@ impl Ev {
                     let _ = self.escape(id);
                 }
             }
-            args.push(self.mat(v, LLVMTypeOf(sv)));
+            let a = self.mat(v, LLVMTypeOf(sv));
+            if std::env::var("MIX_REST_DEBUG").is_ok() && !LLVMIsAInstruction(a).is_null() {
+                let here = LLVMGetBasicBlockParent(LLVMGetInsertBlock(self.b));
+                let there = LLVMGetBasicBlockParent(LLVMGetInstructionParent(a));
+                if here != there {
+                    eprintln!(
+                        "mix: rest: in {} (emitting {}), source {} of {} came out as {} of {}; in env: {}",
+                        ir::name(f),
+                        ir::name(here),
+                        ir::text(sv).trim(),
+                        ir::name(LLVMGetBasicBlockParent(LLVMGetInstructionParent(sv))),
+                        ir::text(a).trim(),
+                        ir::name(there),
+                        env.contains_key(&sv)
+                    );
+                }
+            }
+            args.push(a);
         }
         if LLVMIsFunctionVarArg(LLVMGlobalGetValueType(f)) != 0 {
             // The rest may start its variable argument list: it is handed
@@ -7272,7 +7320,8 @@ impl Ev {
             for &x in self.insts_of(b).iter() {
                 for k in 0..LLVMGetNumOperands(x) as u32 {
                     let op = LLVMGetOperand(x, k);
-                    if outside(op) && !in_blocks.contains(&op) && seen.insert(op) {
+                    // (What the head defines reaches them as it is.)
+                    if outside(op) && !in_blocks.contains(&op) && !in_head.contains(&op) && seen.insert(op) {
                         sources.push(op);
                     }
                 }
@@ -7319,8 +7368,10 @@ impl Ev {
                         LLVMSetOperand(c, k, v);
                     } else if let Some(&v) = param.get(&op) {
                         LLVMSetOperand(c, k, v);
-                    } else if other {
-                        // Nothing else can be used across blocks.
+                    } else if let (true, Some(&v)) = (other, head_map.get(&op)) {
+                        // Defined in the head, which every block of the
+                        // rest comes after.
+                        LLVMSetOperand(c, k, v);
                     }
                 }
             }

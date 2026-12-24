@@ -15,6 +15,7 @@
 //! the real argument vector with the one given here.
 
 mod eval;
+mod hold;
 mod ir;
 
 use std::ffi::CString;
@@ -55,6 +56,11 @@ fn main() {
             // links the result defines: it enters the specialized program
             // in this process, or returns.
             "--exec-call" => std::env::set_var("MIX_EXEC_CALL", "1"),
+            // From a fork to the wait for that child, SIGCHLD is held, so
+            // that the child's end is noticed at the wait and not by a
+            // handler before it (src/hold.c). A handler set for SIGCHLD
+            // runs later than it otherwise would, never earlier.
+            "--hold-sigchld" => std::env::set_var("MIX_HOLD_SIGCHLD", "1"),
             "--exec-dir" => std::env::set_var("MIX_EXEC_DIR", args.next().unwrap_or_else(|| die("--exec-dir DIR"))),
             // The files that exist, each by its absolute path: one, or a
             // list of them, one to a line. Any other absolute path is
@@ -201,6 +207,9 @@ fn main() {
                 }
             }
             std::process::exit(3);
+        }
+        if std::env::var("MIX_HOLD_SIGCHLD").is_ok() {
+            hold::link(m);
         }
         ir::verify(m);
         let out = CString::new(output).unwrap();

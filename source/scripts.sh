@@ -362,6 +362,13 @@ for ((i = 0; i < n; i++)); do
   # The kernel's own limit on open files, where the unit sets none.
   [ -n "$nofile" ] || args+=(--rlimit 7=1024:4096)
 
+  # From a fork to the wait for that child, SIGCHLD is held: the
+  # interpreter then finds the child at the wait, as the specializer took
+  # it to, and not already collected by its handler (after $(...), where
+  # it reads the child's output first). A CHLD trap runs no earlier than
+  # the next wait for it.
+  args+=(--hold-sigchld)
+
   argv=("$interp")
   [ -z "${arg:-}" ] || argv+=("$arg")
   argv+=("$file")
