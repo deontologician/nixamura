@@ -1256,8 +1256,12 @@ and wherever the program goes on as written. A CHLD trap therefore runs
 no earlier than the next wait. openssh's image, rebuilt this way on
 2026-12-24 (`smoke-source-compiled-commands.openssh`), answers with its
 banner and its console shows no hand-over at all, where it showed one
-before. The other compiled-script variants have not been rebuilt with
-it.
+before. The other compiled-script variants were then rebuilt with it,
+one at a time, on 2026-12-24, and all boot and answer their probe:
+scripts compiled for dnsmasq, unbound and mosquitto; dnsmasq with its
+commands specialized, and with them entered as calls; and the compiled
+script linked into the kernel for dnsmasq, unbound, mosquitto and
+openssh.
 
 ## Results
 
