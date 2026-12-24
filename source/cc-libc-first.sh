@@ -9,16 +9,8 @@
 # without the real ones and adds them with -idirafter (vsftpd's dummyinc
 # has an empty sys/prctl.h) then gets its stand-ins on a system that has
 # the real ones.
+# (nixpkgs' wrapper adds its own after this script has run; a directory
+# named twice is searched where it is named first.)
 if [ $# -ge 1 ] && [ "${1:0:1}" != "@" ]; then
-  nxm_first=() nxm_rest=()
-  while [ $# -gt 0 ]; do
-    if [ "$1" = -idirafter ] && [ "${2:-}" = "$libc_include" ]; then
-      nxm_first=(-idirafter "$2")
-      shift 2
-      continue
-    fi
-    nxm_rest+=("$1")
-    shift
-  done
-  set -- "${nxm_first[@]}" "${nxm_rest[@]}"
+  set -- -idirafter "$libc_include" "$@"
 fi
