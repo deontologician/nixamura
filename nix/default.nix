@@ -139,6 +139,8 @@ rec {
       projectedPlain
     else if config.nixamura.separatePlugins || config.nixamura.machineCodePrograms || config.nixamura.linkedPrograms != null then
       throw "nixamura: enforce cannot be combined with separatePlugins, linkedPrograms or machineCodePrograms: their separately compiled and carried code would run unchecked"
+    else if gnu then
+      throw "nixamura: enforce cannot be combined with sourceLibc = \"gnu\": glibc is machine code there, and the checks cover bitcode only"
     else
       pkgs.runCommand "nixamura-projected-enforced"
         {

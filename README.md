@@ -1064,6 +1064,56 @@ libatomic (the compiler emits atomics inline), so a name the link cannot
 find is taken as that. Node.js, which ntfy-sh's build needs, links with
 it.
 
+### The same on glibc
+
+`nixamura.sourceLibc = "gnu"` takes nixpkgs' glibc-and-clang set in place
+of the musl one, for packages that do not build against musl. Programs and
+libraries are compiled by the same wrappers and carry bitcode as before.
+glibc itself is built by GCC, as nixpkgs builds it, and has none, so the
+projection treats it the way it treats any machine code: the members of
+its static archives that the image's files need are linked into the kernel
+as they are. What that took:
+
+- **Indirect functions.** glibc picks `memcpy` and some forty other
+  routines when a program starts; in a static link each is a slot the
+  start code fills by calling a resolver. The kernel's link has no such
+  slots. Each of these functions becomes a jump through a pointer in the
+  data every process has its own copy of, and the projection writes the
+  table glibc's start code walks to fill the pointers (`nixamura
+  native-ifunc`, `source/unit.sh`).
+- **What a linker provides.** The bounds of the constructor arrays, `_init`
+  and the like come from `source/libc-link.S`. glibc's own members'
+  constructors lie between two of those bounds, so glibc runs them itself.
+  Its code to relocate a static position-independent program is replaced
+  by a return.
+- **A program's own copy of a libc variable.** gnulib brings its own
+  `error_message_count` and obstack handler; under a dynamic loader those
+  take the place of glibc's. Here glibc's definition is made a reference
+  to the program's in that program's copy of the library (`nixamura
+  native-undefine`).
+- **System calls.** They stay `syscall` instructions, so none is
+  specialized by call site and no kernel handler is inlined into one: that
+  is the price of this set against the musl one. For the image's set of
+  calls, the numbers are read off the machine code, through the register
+  copies GCC makes. Where a number cannot be read that way (`syscall()`
+  itself, a number passed between functions), the analysis of the
+  closure's ELF files answers, as it does for a Go program; the build
+  checks that each such function is in glibc's shared libraries by name
+  and stops otherwise.
+- **The routines generated code calls** (`floor`, `__udivti3`) are musl's
+  in these images too: glibc's mathematics picks routines at start and
+  sets `errno`, and that archive must keep no state.
+
+Not there for this set: compiled unit scripts (`compileScripts` stops the
+build), the allocator option (glibc's own malloc is used), and anything
+glibc itself loads with `dlopen` (character-set converters, name-service
+modules other than files and DNS): the image has no loader, and such a
+call fails at run time where the musl set has no equivalent feature at
+all. `nixamura.enforce` refuses machine code, so it refuses this set.
+
+`checks.source-shell-gnu` runs the shell test's script with bash and
+coreutils built this way.
+
 ### Programs from other compilers
 
 The projection takes a program by the bitcode of its link, and a Go
