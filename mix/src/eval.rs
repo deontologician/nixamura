@@ -112,6 +112,11 @@ struct State {
     children: im_rc::Vector<LLVMValueRef>,
     /// The action the program last set for a signal (None: not known).
     sig_set: im_rc::HashMap<u64, Option<V>>,
+    /// In a child: the fork that made it (the call as emitted).
+    forked_at: Option<LLVMValueRef>,
+    /// In a parent: the fork of the one child outstanding, while nothing
+    /// the child could notice has been done since (see `vfork_mark`).
+    quiet: Option<LLVMValueRef>,
 }
 
 type Env = HashMap<LLVMValueRef, V>;
@@ -681,7 +686,7 @@ pub unsafe fn specialize(
         gval: HashMap::new(),
         next_id: 1,
         indirect: Vec::new(),
-        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, is_child: false, pipes: im_rc::HashMap::new(), pipe_pos: im_rc::HashMap::new(), fd_fl: im_rc::HashMap::new(), fd_shared: im_rc::HashMap::new(), fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
+        st: State { objs: im_rc::HashMap::new(), dirty: im_rc::OrdSet::new(), escaped: im_rc::OrdSet::new(), all_escaped: false, is_child: false, pipes: im_rc::HashMap::new(), pipe_pos: im_rc::HashMap::new(), fd_fl: im_rc::HashMap::new(), fd_shared: im_rc::HashMap::new(), fdt: Some(im_rc::OrdSet::from(vec![0u64, 1, 2])), sig_set: im_rc::HashMap::new(), forked_at: None, quiet: None, children: im_rc::Vector::new(), fds: im_rc::HashMap::new() },
         touched: Vec::new(),
         conts: HashMap::new(),
         visits: HashMap::new(),
@@ -2141,6 +2146,34 @@ impl Ev {
 
     /// With --hold-sigchld: a call of mix.hold.begin or mix.hold.end, both
     /// of which do nothing where there is nothing for them to do.
+    /// Note on a fork (the call as emitted) what evaluation found of its
+    /// two sides, for src/vfork.rs: "mix.vfork.exec", the child came to
+    /// start a program holding no pipe of this program; "mix.vfork.wait",
+    /// the parent did nothing the child could notice before it waited for
+    /// it; "mix.vfork.bad", one of the two did otherwise on some way.
+    unsafe fn vfork_mark(&mut self, at: LLVMValueRef, kind: &str) {
+        let id = LLVMGetMDKindIDInContext(self.ctx, kind.as_ptr() as *const _, kind.len() as u32);
+        let node = LLVMMDNodeInContext2(self.ctx, std::ptr::null_mut(), 0);
+        LLVMSetMetadata(at, id, LLVMMetadataAsValue(self.ctx, node));
+        if std::env::var("MIX_VFORK_WHY").is_ok() {
+            eprintln!("mix: vfork: {kind} on {:?}", at);
+        }
+    }
+
+    /// The parent did something its child could notice.
+    unsafe fn loud(&mut self, what: &str) {
+        // (The allocator changes this process's memory and no more.)
+        if ["malloc", "calloc", "realloc", "free"].iter().any(|a| what.strip_prefix("a call left in place: ") == Some(*a)) {
+            return;
+        }
+        if let Some(at) = self.st.quiet.take() {
+            if std::env::var("MIX_VFORK_WHY").is_ok() {
+                eprintln!("mix: vfork: the parent is not quiet: {what}");
+            }
+            self.vfork_mark(at, "mix.vfork.bad");
+        }
+    }
+
     unsafe fn hold_call(&mut self, begin: bool) {
         if !self.hold {
             return;
@@ -2653,10 +2686,16 @@ impl Ev {
                             let mut in_child = self.st.clone();
                             in_child.children.clear();
                             in_child.is_child = true;
+                            in_child.forked_at = Some(c);
+                            in_child.quiet = None;
                             // One child outstanding: its end is noticed at
                             // the wait for it. With more, as written.
                             let alone = self.st.children.is_empty();
                             self.hold_call(alone);
+                            self.loud("another fork");
+                            if alone {
+                                self.st.quiet = Some(c);
+                            }
                             self.st.children.push_back(pid);
                             let outs = vec![
                                 Out { state: in_child, block: cb, ret: Some(V::C(zero)), child: true, touched: HashSet::new() },
@@ -3717,6 +3756,7 @@ impl Ev {
                     self.wipe(*id, None);
                 }
             }
+            self.loud(&format!("a call left in place: {}", name));
             *self.residual.entry(name.to_string()).or_default() += 1;
             let v = self.assume(c, 0);
             // What the buffer now holds is read back and kept as its mark:
@@ -3941,6 +3981,14 @@ impl Ev {
             }
         }
         let number = if text == b"syscall" && !args.is_empty() { const_int(args[0]) } else { None };
+        // What a parent may do between a fork and the wait for that
+        // child without the child being able to tell: its own signal
+        // actions and mask, its own ids, a futex of its own memory (the
+        // C library lets waiters on its locks go after a fork), and the
+        // wait.
+        if text == b"syscall" && !matches!(number, Some(13 | 14 | 39 | 61 | 110 | 186 | 202 | 247)) && number != Some(57) {
+            self.loud(&format!("system call {number:?}"));
+        }
         // System calls that write nothing into the program's memory, and
         // those that write through pointers found in what they are given.
         const QUIET: &[u64] = &[
@@ -4308,6 +4356,9 @@ impl Ev {
                     None => false,
                 };
                 if any && LLVMTypeOf(c) == LLVMTypeOf(pid) {
+                    if let Some(at) = self.st.quiet.take() {
+                        self.vfork_mark(at, "mix.vfork.wait");
+                    }
                     self.settle();
                     let differs = LLVMBuildICmp(self.b, llvm_sys::LLVMIntPredicate::LLVMIntNE, c, pid, c"".as_ptr());
                     self.unless(differs, Some(V::R(c)));
@@ -4459,6 +4510,16 @@ impl Ev {
                             show(&envp),
                             self.active.len()
                         );
+                    }
+                    if let Some(at) = self.st.forked_at {
+                        // What a child that shares its parent's memory
+                        // needs of it: the parent holds no end of a pipe
+                        // to it.
+                        if self.st.is_child && self.st.fdt.is_some() && self.st.pipes.is_empty() {
+                            self.vfork_mark(at, "mix.vfork.exec");
+                        } else {
+                            self.vfork_mark(at, "mix.vfork.bad");
+                        }
                     }
                     // A child whose output goes to a pipe of this program:
                     // run now, what it writes is what is expected there.
@@ -4977,6 +5038,7 @@ impl Ev {
             }
             self.havoc_from(roots);
         }
+        self.loud(&format!("a call left in place: {}", name));
         *self.residual.entry(name.to_string()).or_default() += 1;
         let callee = LLVMGetCalledValue(i);
         let noreturn = !LLVMIsAFunction(callee).is_null() && ir::has_fn_attr(callee, self.k_noreturn)
@@ -5425,6 +5487,7 @@ impl Ev {
         }
         self.flush_all();
         let c = self.emit(i, env, false)?;
+        self.loud(&format!("a call left in place: {}", name));
         *self.residual.entry(name.to_string()).or_default() += 1;
         Ok(Some(V::R(c)))
     }
@@ -5450,6 +5513,7 @@ impl Ev {
         match (name, args.len()) {
             ("malloc", 1) | ("calloc", 2) => {
                 let c = self.emit(i, env, false)?;
+                self.loud(&format!("a call left in place: {}", name));
                 *self.residual.entry(name.to_string()).or_default() += 1;
                 let size = if name == "malloc" {
                     const_int(args[0])
@@ -5491,6 +5555,7 @@ impl Ev {
                     self.flush(id);
                 }
                 let c = self.emit(i, env, false)?;
+                self.loud(&format!("a call left in place: {}", name));
                 *self.residual.entry(name.to_string()).or_default() += 1;
                 let Some(size) = const_int(args[1]).filter(|&s| s <= LIMIT) else {
                     let mut escaped = false;
@@ -6622,6 +6687,7 @@ impl Ev {
                 self.flush_all();
                 LLVMBuildCall2(self.b, LLVMGlobalGetValueType(f), f, std::ptr::null_mut(), 0, c"".as_ptr());
                 self.havoc();
+                self.loud(&format!("a call left in place: {}", &ir::name(f)));
                 *self.residual.entry(ir::name(f)).or_default() += 1;
             }
         }
@@ -6928,6 +6994,17 @@ impl Ev {
         }
         if !ends.iter().all(|e| e.state.children == st.children) {
             st.children.clear();
+        }
+        if !ends.iter().all(|e| e.state.quiet == st.quiet) {
+            for e in ends.iter() {
+                if let Some(at) = e.state.quiet {
+                    self.vfork_mark(at, "mix.vfork.bad");
+                }
+            }
+            st.quiet = None;
+        }
+        if !ends.iter().all(|e| e.state.forked_at == st.forked_at) {
+            st.forked_at = None;
         }
         let mut sigs: Vec<u64> = ends.iter().flat_map(|e| e.state.sig_set.keys().copied()).collect();
         sigs.sort_unstable();

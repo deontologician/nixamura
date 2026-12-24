@@ -10,7 +10,9 @@
  *   - signals that are caught go back to their default action (ignored
  *     ones stay ignored, the mask and what is pending stay);
  *   - an alternate signal stack is given up;
- *   - the stack holds argc, argv, envp and the auxiliary vector.
+ *   - the stack holds argc, argv, envp and the auxiliary vector, and
+ *     the argument and environment strings themselves, copied: a
+ *     program may write into them, and the caller's are not its own.
  *
  * What stays different from a real execve: the memory of the program
  * that called is still mapped (the specialized program has its own
@@ -89,6 +91,21 @@ void mix_exec_enter(void (*entry)(long *), char **argv, char **envp)
 		argc++;
 	while (envp[envc])
 		envc++;
+	long bytes = 0;
+	for (long j = 0; j < argc; j++) {
+		const char *t = argv[j];
+		while (*t++)
+			bytes++;
+		bytes++;
+	}
+	for (long j = 0; j < envc; j++) {
+		const char *t = envp[j];
+		while (*t++)
+			bytes++;
+		bytes++;
+	}
+	char text[bytes + 1];
+	char *to = text;
 	long words = 1 + argc + 1 + envc + 1 + auxc;
 	long stack[words + 1];
 	long *p = stack;
@@ -97,11 +114,19 @@ void mix_exec_enter(void (*entry)(long *), char **argv, char **envp)
 		p++;
 	long k = 0;
 	p[k++] = argc;
-	for (long j = 0; j < argc; j++)
-		p[k++] = (long)argv[j];
+	for (long j = 0; j < argc; j++) {
+		const char *t = argv[j];
+		p[k++] = (long)to;
+		while ((*to++ = *t++))
+			;
+	}
 	p[k++] = 0;
-	for (long j = 0; j < envc; j++)
-		p[k++] = (long)envp[j];
+	for (long j = 0; j < envc; j++) {
+		const char *t = envp[j];
+		p[k++] = (long)to;
+		while ((*to++ = *t++))
+			;
+	}
 	p[k++] = 0;
 	for (long j = 0; j < auxc; j++)
 		p[k++] = auxv[j];

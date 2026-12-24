@@ -16,6 +16,7 @@
 
 mod eval;
 mod hold;
+mod vfork;
 mod ir;
 
 use std::ffi::CString;
@@ -61,6 +62,7 @@ fn main() {
             // handler before it (src/hold.c). A handler set for SIGCHLD
             // runs later than it otherwise would, never earlier.
             "--hold-sigchld" => std::env::set_var("MIX_HOLD_SIGCHLD", "1"),
+            "--vfork" => std::env::set_var("MIX_VFORK", "1"),
             "--exec-dir" => std::env::set_var("MIX_EXEC_DIR", args.next().unwrap_or_else(|| die("--exec-dir DIR"))),
             // The files that exist, each by its absolute path: one, or a
             // list of them, one to a line. Any other absolute path is
@@ -210,6 +212,9 @@ fn main() {
         }
         if std::env::var("MIX_HOLD_SIGCHLD").is_ok() {
             hold::link(m);
+            if std::env::var("MIX_VFORK").is_ok() {
+                vfork::link(m);
+            }
         }
         ir::verify(m);
         let out = CString::new(output).unwrap();

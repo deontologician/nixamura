@@ -223,6 +223,7 @@ rec {
           outputs = [ "out" ] ++ lib.optional config.nixamura.compileCommands "commands";
           nativeBuildInputs = [
             mix
+            tools
             pkgs.jq
             llvm.llvm
             llvm.lld
@@ -243,6 +244,7 @@ rec {
           ${lib.optionalString config.nixamura.linkCompiledScripts "export LINK_CC=${hostPkgs.stdenv.cc}/bin/${hostPkgs.stdenv.cc.targetPrefix}cc"}
           ${lib.optionalString config.nixamura.compileCommands "export COMMANDS_DIR=$commands"}
           ${lib.optionalString config.nixamura.callCommands "export CALL_COMMANDS=1 EXEC_CALL_C=${../source/exec-call.c}"}
+          ${lib.optionalString (!config.nixamura.shareForks) "export COPY_FORKS=1"}
           mix-units ${factsPlain} > commands.json
           bash ${../source/scripts.sh} commands.json ${plainClosure}/store-paths ${generate "nixamura-etc" factsPlain "${plainClosure}/store-paths" null null}/etc $out
         '';

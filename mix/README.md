@@ -52,7 +52,7 @@ kernel gives the lowest free one), and `fork` is followed down both sides.
 The comparison is always the same: build the output, link it, run it and
 the original with the same arguments, and compare what they print.
 
-- Fourteen small C programs against musl (`tests/`): option parsing, `setjmp`,
+- Fifteen small C programs against musl (`tests/`): option parsing, `setjmp`,
   signals, locale, reading a file, `fork` and `wait`. All behave the same,
   including when a fact is made false on purpose. `t5.c` and `t6.c` have
   never been run.
@@ -242,6 +242,41 @@ the fourth leaves at an unrelated check on a file. The hold is one of
 the orders the program could have run in, with one visible difference: a
 handler for SIGCHLD runs later than it usually would, never earlier.
 With more than one child outstanding there is no hold.
+
+`--vfork` (with `--hold-sigchld`; src/vfork.rs, src/hold.c) makes a fork
+with vfork where evaluation saw both of these: the child came to start
+a program, holding no pipe of this program, and the parent did nothing
+the child could notice before it waited for that child. The child is
+then a process of its own (its own id, descriptors, signal actions,
+directory) that runs in its parent's memory while the parent stays in
+the call, so no address space is copied. What makes that the same
+program:
+
+- Every store on the child's side is preceded by a call that notes the
+  bytes it is about to replace, and the parent puts them back when it
+  goes on. `malloc` and `calloc` there give the child pages of its own,
+  which the parent unmaps, and `free` is not called.
+- The child's side may make only system calls that touch what is its
+  own and can be made a second time (signal actions and mask,
+  descriptor numbers and flags, its ids, `execve`, ending). Before
+  anything else on that side (another system call, a call that was left
+  in place, a return) the child ends; the parent puts its memory back,
+  collects it, and makes the child again with `fork`, as written. That
+  fork is not tried with vfork again.
+- A handler of the parent's run in the child would write unnoted. The
+  child has every signal blocked until it starts its program, at which
+  point caught signals go back to their defaults (as starting a program
+  does) and the mask the program asked for is set.
+
+A fork inside a function that was left as written is made as before: a
+child made by vfork may not return from the function that made it. What
+differs from the program as written: a signal sent to the child between
+its creation and its program's start acts on the program, as one sent a
+moment later would; a child that ended early to be made again was a
+process for that moment (a process id used, and counted in its parent's
+child times). `tests/t19.c` has three such forks: two start `echo` from
+a child made by vfork, and the one whose child writes first is made
+again by fork; output and exit code are those of the original.
 
 sshd's key-generation script (two `if` blocks, four `$(dirname ...)`)
 specializes with the flag: sixteen commands with constant arguments,

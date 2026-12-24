@@ -127,11 +127,12 @@ linked_program() {
     # parts of it. mix.exec.<name>, which the module calls before it
     # starts the file of that name, enters the part (exec-call.c) or,
     # where the program was not specialized, returns.
-    local h shared k
+    local h shared k again
     {
       grep -m1 '^target datalayout' "$w/program.ll"
       grep -m1 '^target triple' "$w/program.ll"
       echo 'declare void @mix_exec_enter(ptr, ptr, ptr)'
+      echo 'declare void @mix.v.commit(ptr)'
     } > "$w/thunks.ll"
     while IFS= read -r h; do
       if [ -e "$work/calls/$h.bc" ]; then
@@ -155,11 +156,28 @@ linked_program() {
           llvm-objcopy --redefine-syms="$w/$h.redefine" "$object" "$w/$h.$k.o" || return 1
           objects+=("$w/$h.$k.o")
         done < "$work/calls/$h.natives"
-        mix-part "$work/calls/$h.bc" -o "$w/$h.part.bc" --entry "mix.cmd.$h" --prefix "c${h}_" --names "$w/$h.shared" || return 1
+        # A child that shares its parent's memory (mix --vfork) may enter
+        # the part where the parent can put back all it changes: its
+        # variables (mix-part --share makes the function that does, and
+        # leaves it out where the part asks for what cannot be put back)
+        # and what it maps. Objects without bitcode are outside that:
+        # they may have no variables (tables that are only relocated are none),
+        # and may make no system call that
+        # holds for a whole address space or whose number cannot be read.
+        mix-part "$work/calls/$h.bc" -o "$w/$h.part.bc" --entry "mix.cmd.$h" --prefix "c${h}_" --names "$w/$h.shared" \
+          --share "mix.reset.$h" 2> "$w/$h.share" || { cat "$w/$h.share" >&2; return 1; }
+        cat "$w/$h.share" >&2
         parts+=("$w/$h.part.bc")
+        again=null
+        if grep -q 'put back by' "$w/$h.share" && natives_share "$work/calls/$h.natives"; then
+          again="@\"mix.reset.$h\""
+          echo "declare void @\"mix.reset.$h\"()" >> "$w/thunks.ll"
+        fi
+        echo "scripts: command $h in shared memory: $([ "$again" = null ] && echo no || echo yes)" >&2
         {
           echo "declare void @\"mix.cmd.$h\"(ptr)"
           echo "define void @\"mix.exec.$h\"(i64 %argv, i64 %envp) {"
+          echo "  call void @mix.v.commit(ptr $again)"
           echo '  %a = inttoptr i64 %argv to ptr'
           echo '  %e = inttoptr i64 %envp to ptr'
           echo "  call void @mix_exec_enter(ptr @\"mix.cmd.$h\", ptr %a, ptr %e)"
@@ -189,6 +207,27 @@ linked_program() {
   local sections
   sections=$(llvm-readelf -S "$out")
   case "$sections" in *nxm_bitcode*) return 0 ;; *) return 1 ;; esac
+}
+
+# natives_share <file listing objects without bitcode>: whether a part
+# that links them may be entered in shared memory.
+natives_share() {
+  local object number
+  while IFS= read -r object; do
+    [ -n "$object" ] || continue
+    if llvm-readelf -S --wide "$object" | sed 's/^ *\[ *[0-9]*\]//' \
+        | awk '($2 == "PROGBITS" || $2 == "NOBITS") && $1 !~ /^\.data\.rel\.ro/ { if ($7 ~ /W/ && $7 ~ /A/ && $5 !~ /^0+$/) bad = 1 } END { exit !bad }'; then
+      echo "scripts: $object has variables of its own" >&2
+      return 1
+    fi
+    while IFS= read -r number; do
+      case "$number" in
+        open*) echo "scripts: $object: $number" >&2; return 1 ;;
+        30 | 151 | 152 | 154 | 206 | 323 | 324) echo "scripts: $object makes system call $number" >&2; return 1 ;;
+      esac
+    done < <(llvm-objdump -d --no-show-raw-insn "$object" | nixamura source-syscalls native)
+  done < "$1"
+  return 0
 }
 
 # command_module <program>: the whole program a command is, for the
@@ -336,6 +375,9 @@ for ((i = 0; i < n; i++)); do
   # The programs it starts are started in their specialized form.
   if [ -n "${COMMANDS_DIR:-}" ]; then args+=(--exec-dir "$COMMANDS_DIR"); fi
   if [ -n "${CALL_COMMANDS:-}" ]; then args+=(--exec-call); fi
+  # A fork whose child only starts a program, and whose parent only
+  # waits for it, is made with vfork (../mix/src/hold.c).
+  if [ -z "${COPY_FORKS:-}" ]; then args+=(--vfork); fi
   mapfile -t env < <(cmd '.env[]')
   if [ "${#env[@]}" -eq 0 ]; then args+=(--no-env); fi
   for e in "${env[@]}"; do args+=(--env "$e"); done

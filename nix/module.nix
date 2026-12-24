@@ -148,6 +148,23 @@
       '';
     };
 
+    shareForks = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        With compileScripts: where a compiled script forks a child that
+        only starts a program, and itself only waits for that child, the
+        fork is made with vfork. The child is a process of its own in
+        the script's memory, so no address space is copied; what the
+        child's side of the script changes there before the program
+        starts is put back when the script goes on. With callCommands
+        a specialized command is entered in that shared memory too,
+        where the script can put back all the command changes in it.
+        A fork that does not fit is made as before. False: every fork
+        copies.
+      '';
+    };
+
     compileScriptsAnnounce = lib.mkOption {
       type = lib.types.bool;
       default = false;
