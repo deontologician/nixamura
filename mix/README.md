@@ -232,6 +232,17 @@ specializer does not model, so the wait answers "no such child" where a
 child was expected. The result is right and the rest of the script runs
 as bash wrote it.
 
+`--hold-sigchld` removes that hand-over (src/hold.c): SIGCHLD stays
+blocked from a fork to the wait for that one child, every
+rt_sigprocmask of the module goes through a helper that keeps it blocked
+and shows the program the mask it asked for, and the hold ends at the
+wait, at an exec, at a wait for a signal, and wherever the program goes
+on as written. With it three of the four scripts run with no hand-over;
+the fourth leaves at an unrelated check on a file. The hold is one of
+the orders the program could have run in, with one visible difference: a
+handler for SIGCHLD runs later than it usually would, never earlier.
+With more than one child outstanding there is no hold.
+
 sshd's key-generation script (two `if` blocks, four `$(dirname ...)`)
 specializes with the flag: sixteen commands with constant arguments,
 `ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""` among

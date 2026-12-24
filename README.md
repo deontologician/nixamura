@@ -1183,8 +1183,8 @@ cannot be followed to its end or starts a command it cannot name.
 
 Four stock modules boot with their scripts compiled and answer their
 probe: dnsmasq, unbound and mosquitto run the whole script on the
-compiled path; openssh's key generation leaves it at its first `$(...)`
-and finishes as bash wrote it. Either option is off by default and changes no image that does not set
+compiled path; openssh's key generation left it at its first `$(...)`
+and finished as bash wrote it, until the SIGCHLD hold described below. Either option is off by default and changes no image that does not set
 it.
 
 A compiled script can be in the image in two forms. By default it is a
@@ -1214,8 +1214,9 @@ says which. dnsmasq's image boots this way with `mkdir`, `touch` and
 (`nix-build -A smoke-source-compiled-commands.dnsmasq`). openssh's image
 boots this way too and answers with its banner: all eight commands of
 its key script are specialized, both `ssh-keygen` runs among them, and
-the script still leaves the compiled path once, at its first `$(...)`.
-Both results are from the tree before socket units were added.
+since the SIGCHLD hold described below the whole script stays on the
+compiled path. The dnsmasq result is from the tree before socket units
+were added.
 
 With `nixamura.callCommands = true` on top of that, a specialized
 command is also made a part of the compiled script, and the script
@@ -1241,16 +1242,22 @@ command, that what is left of it after specialization changes nothing
 of the process that lasts, and its `exit` turned into a return. That is
 not done.
 
-One place where a compiled script still goes back to bash as written is
-by design and stays: after `$(...)`, bash's SIGCHLD handler has usually
-collected the child before the shell waits for it, and the handler
-writes bash's process table, which the specializer (which takes a
-handler to write only `volatile` objects) would then know wrongly. The
-check on the wait's result catches exactly that case and hands over to
-the program as written, which is the right answer. Staying on the
-compiled path there would mean holding the signal back across that
-stretch and accounting for every mask the program sets meanwhile; that
-is not done either.
+After `$(...)` a compiled script used to go back to bash as written:
+bash reads the child's output and only then waits for it, its SIGCHLD
+handler has usually collected the child by then, and the wait the
+specializer had taken to find the child found none. Compiled scripts are
+now built with `mix --hold-sigchld`: from a fork to the wait for that one
+child SIGCHLD stays blocked, so the child's end is noticed at the wait,
+which is one of the orders the original program could have run in. Every
+change the program makes to its signal mask goes through a helper that
+keeps the signal blocked meanwhile and shows the program the mask it
+asked for; the hold ends at the wait, at an exec, at a wait for a signal,
+and wherever the program goes on as written. A CHLD trap therefore runs
+no earlier than the next wait. openssh's image, rebuilt this way on
+2026-12-24 (`smoke-source-compiled-commands.openssh`), answers with its
+banner and its console shows no hand-over at all, where it showed one
+before. The other compiled-script variants have not been rebuilt with
+it.
 
 ## Results
 
