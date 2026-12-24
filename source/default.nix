@@ -46,7 +46,7 @@ let
   # The compiler every compile of the set goes through (cc.sh): clang, with
   # debug information kept out of the bitcode an object carries.
   sourceCc =
-    native: arch: cc:
+    native: arch: cc: libcInclude:
     native.runCommand "nixamura-source-cc" { } (
       ''
         mkdir -p $out/bin
@@ -59,6 +59,15 @@ let
         llvm=${native.llvmPackages.llvm}/bin
         coreutils=${native.coreutils}/bin
         NXM_EOF
+      ''
+      # (Only in the glibc set, and so only its compiler's text changes.)
+      + native.lib.optionalString (libcInclude != null) ''
+        cat >> $out/bin/${name} <<'NXM_EOF'
+        libc_include=${libcInclude}
+        NXM_EOF
+        cat ${./cc-libc-first.sh} >> $out/bin/${name}
+      ''
+      + ''
         cat ${./cc.sh} >> $out/bin/${name}
         chmod +x $out/bin/${name}
       '') [ "clang" "clang++" ]
@@ -101,7 +110,11 @@ let
             extraBuildCommands = (old.extraBuildCommands or "") + ''
               for w in $out/bin/*; do
                 if [ -f "$w" ] && [ ! -L "$w" ]; then
-                  sed -i 's|${old.cc}/bin/clang|${sourceCc native baseStdenv.hostPlatform.parsed.cpu.name old.cc}/bin/clang|g' "$w"
+                  sed -i 's|${old.cc}/bin/clang|${
+                    sourceCc native baseStdenv.hostPlatform.parsed.cpu.name old.cc (
+                      if libc == "gnu" && (old.libc or null) != null then "${lib.getDev old.libc}/include" else null
+                    )
+                  }/bin/clang|g' "$w"
                 fi
               done
             '';
