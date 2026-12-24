@@ -1284,13 +1284,77 @@ system-call record on (`nixamura.snapshot=`), the script's process tree
 made four `fork` calls and one `execve`: `mkdir`, `touch` and `chown`
 ran without one, and the one is `dnsmasq --test`, which was not
 specialized. The result is from the tree before socket units were
-added. The fork is still there, and that is bash's meaning for an external
-command, not an oversight: the command may change its directory, its
-umask (`mkdir -m` does) or its descriptors, and may call `exit`, and none
-of that may reach the shell. Dropping the fork would need a proof, per
-command, that what is left of it after specialization changes nothing
-of the process that lasts, and its `exit` turned into a return. That is
-not done.
+added.
+
+### A child in its parent's memory
+
+What a fork costs is the copy of the address space, and for these
+scripts that copy is made only to be thrown away at the next
+instruction. `nixamura.shareForks` (on by default with
+`compileScripts`) makes such a fork with vfork: the child is still a
+process of its own, with its own id, descriptors, signal actions,
+directory and umask, and its `exit` ends only itself, but it runs in the
+script's memory while the script waits in the call. Nothing is copied.
+
+Dropping the process altogether was looked at first and cannot be made
+exact. A specialized `mkdir` still reaches almost every function of the
+program through its give-up paths, so no check over the system calls
+left in it passes anything; and a command that asks for its process id
+would be given the shell's. A vfork child keeps every per-process answer
+true and removes the copy. How much time that saves has not been
+measured.
+
+The specializer marks a fork for this where it saw the child come to
+start a program while holding no pipe of the script, and the script do
+nothing the child could notice before it waits for that child
+(`mix --vfork`, `mix/src/vfork.rs`, `mix/src/hold.c`). Three things make
+the shared memory safe:
+
+- Every store on the child's side is preceded by a call that notes the
+  bytes it replaces, and the script puts them back when it goes on.
+  Memory the child allocates comes from pages of its own, which the
+  script unmaps.
+- The child's side may make only system calls that touch what is its
+  own and can be made twice. Before anything else there, the child
+  ends, the script puts its memory back and makes the child again with
+  an ordinary fork. That site is not tried again.
+- The child has every signal blocked until its program starts, so no
+  handler of the shell's runs in it.
+
+With `callCommands` the specialized command itself runs in that memory.
+It has its own variables, which the script puts back from a constant
+copy afterwards, and each of its system calls goes through a tracker so
+that what it maps is unmapped and its `brk` is moved back
+(`mix-part --share`). A command keeps the copying fork where that
+cannot be done: where objects without bitcode in it have variables,
+where a system-call number in them cannot be read, or where it asks
+for something that holds for a whole address space and cannot be put
+back (`mlockall`, `shmat`, `userfaultfd` and a few more). A command
+that comes to such a call anyway through a number not known when the
+image was built is stopped with a line on the console.
+
+dnsmasq's image, rebuilt this way on 2026-12-24
+(`nix-build -A smoke-source-called-commands.dnsmasq`), boots and answers
+its probe with nothing on the console about leaving the compiled path.
+Booted once more with the system-call record on, the script's process
+tree made four `vfork` calls, one `execve` and no `fork`: `mkdir`,
+`touch` and `chown` each ran in a child that shared the script's
+memory, and the fourth child is `dnsmasq --test`, which is started as a
+file. The same script run outside an image under `strace` shows the
+same. That is the only image booted with it so far; the other
+compiled-script variants have not been rebuilt since.
+
+What is different from the script as bash runs it:
+
+- The command runs in the shell's address space, so a memory-safety bug
+  in the command can damage the shell, where before it could not.
+- A signal sent to the child between its creation and its program's
+  start acts on the program, as one sent a moment later would.
+- The kernel shows the shell's arguments for the command's process
+  (`/proc/<pid>/cmdline`); its name is the command's.
+- A child that ended early to be made again was a process for that
+  moment: a process id is used up, and its time is counted in the
+  script's child times.
 
 After `$(...)` a compiled script used to go back to bash as written:
 bash reads the child's output and only then waits for it, its SIGCHLD
