@@ -1360,8 +1360,13 @@ It passes. A per-connection unit has not been built in source form.
 
 After the generator and the kernel helper changed for socket units, all
 29 of `checks` were rebuilt on that tree, one at a time, on 2026-12-23,
-and all pass, as does `checks.socket-source`. The stock-module corpora
-(ELF form and source form) have not been rebuilt since that change.
+and all pass, as does `checks.socket-source`. The 21 source-form stock
+modules were then rebuilt on it the same way, on 2026-12-23 and 24, each
+in the variant it was verified in before (plain, `separatePlugins`, the
+fixes overlay, carried Go programs with or without `separatePlugins`, or
+`linkedPrograms` for mariadb), and all 21 boot and answer their probe.
+The ELF-form corpus and the variants with checks compiled in have not
+been rebuilt since that change.
 
 ### Seventy more, evaluated only
 
