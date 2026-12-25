@@ -160,7 +160,15 @@ let
         pkg: args:
         pkg.override (
           {
-            stdenv = asLLVM (buildPackages.overrideCC pkg.stdenv (withBitcode [ ] pkg.stdenv.cc (_: { })));
+            stdenv = asLLVM (
+              buildPackages.overrideCC pkg.stdenv (
+                withBitcode [ ] pkg.stdenv.cc (
+                  # (Natively without GCC's libraries, as below: libc++
+                  # links libatomic where it finds one.)
+                  _: lib.optionalAttrs nativeSet { gccForLibs = null; }
+                )
+              )
+            );
           }
           // args
         );
