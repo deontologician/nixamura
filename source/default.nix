@@ -160,10 +160,21 @@ let
         pkg: args:
         pkg.override (
           {
-            stdenv = buildPackages.overrideCC pkg.stdenv (withBitcode [ ] pkg.stdenv.cc (_: { }));
+            stdenv = asLLVM (buildPackages.overrideCC pkg.stdenv (withBitcode [ ] pkg.stdenv.cc (_: { })));
           }
           // args
         );
+      # nixpkgs builds libc++ on LLVM's unwinder and compiler-rt where the
+      # platform says useLLVM, and on GCC's runtime library otherwise. The
+      # native set's platform does not say it, and its libc++ would bring
+      # GCC's libraries (and a second unwinder) into every C++ program's
+      # closure. Those two definitions are shown a platform that does.
+      asLLVM =
+        s:
+        if nativeSet then
+          s // { hostPlatform = s.hostPlatform // { useLLVM = true; }; }
+        else
+          s;
       isUnwind = p: (p.pname or "") == "libunwind";
       cc = withBitcode
         [
