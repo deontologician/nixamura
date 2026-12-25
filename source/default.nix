@@ -404,6 +404,15 @@ let
           fetchPypi
           fetchCrate
           ;
+        # Two tools that run while other packages are built and leave
+        # nothing of themselves in what is built: the BPF skeleton
+        # generator (systemd) and the probe-header generator (glib). Both
+        # are written for GCC alone (one calls `gcc` by name, the other
+        # is -Werror on warnings only clang gives), in nixpkgs' own clang
+        # package set as much as in this one. In a cross set they come
+        # from the stock set as every build tool does; here they are
+        # named.
+        inherit (stock) bpftools systemtap-sdt;
         llvmPackages = stock.llvmPackages // {
           clang = final.stdenv.cc;
         };
