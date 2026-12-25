@@ -130,6 +130,11 @@ let
       # such tool.
       + lib.optionalString nativeSet ''
         rm -f $out/bin/windres $out/bin/llvm-windres $out/bin/rc $out/bin/llvm-rc
+        # And an assembler, which LLVM has only inside clang: the stock
+        # GNU one, as a native set has. (What it assembles was written as
+        # assembly and has no bitcode whoever assembles it.) kexec-tools'
+        # configure script stops without `as`.
+        ln -s ${native.binutils-unwrapped}/bin/as $out/bin/as
       '');
       bintools = stockBintools.override { bintools = unwrapped; };
       # A compiler wrapper with this set's linker and bitcode in every object.
