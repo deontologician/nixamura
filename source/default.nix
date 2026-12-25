@@ -160,10 +160,24 @@ let
             # system where clang is the C compiler: systemd's build runs
             # `gcc -print-multiarch`, the kernel's tools compile their
             # helpers with `gcc`. (Not in a cross set, where the plain name
-            # would be taken for the build machine's compiler.)
+            # would be taken for the build machine's compiler.) A build
+            # that brings a GCC of its own gets that one: glibc's locale
+            # tools are built by GCC and ask for it by this name.
             + lib.optionalString nativeSet ''
-              [ -e $out/bin/gcc ] || ln -s cc $out/bin/gcc
-              [ -e $out/bin/g++ ] || ln -s c++ $out/bin/g++
+              for pair in gcc:cc g++:c++; do
+                name=''${pair%%:*}
+                [ -e $out/bin/$name ] && continue
+                {
+                  echo "#!${native.runtimeShell}"
+                  echo "IFS=: read -ra dirs <<< \"\$PATH\""
+                  echo "for d in \"\''${dirs[@]}\"; do"
+                  echo "  [ \"\$d\" = $out/bin ] && continue"
+                  echo "  [ -x \"\$d/$name\" ] && exec \"\$d/$name\" \"\$@\""
+                  echo "done"
+                  echo "exec $out/bin/''${pair##*:} \"\$@\""
+                } > $out/bin/$name
+                chmod +x $out/bin/$name
+              done
             '';
             nixSupport = (old.nixSupport or { }) // {
               cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
