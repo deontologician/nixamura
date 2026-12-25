@@ -113,7 +113,7 @@ let
       ld = sourceLd native "${stock}/bin/${stockCc.targetPrefix}ld.lld";
       # Under the stock name and attributes: packages decide things by them
       # (the version of lld, whether the tools are LLVM's).
-      unwrapped = native.runCommand stock.name { passthru = stock.passthru or { }; } ''
+      unwrapped = native.runCommand stock.name { passthru = stock.passthru or { }; } (''
         mkdir -p $out/bin
         for tool in ${stock}/bin/*; do
           ln -s "$tool" $out/bin/
@@ -122,7 +122,15 @@ let
           rm -f $out/bin/${stockCc.targetPrefix}$name
           ln -s ${ld} $out/bin/${stockCc.targetPrefix}$name
         done
-      '';
+      ''
+      # LLVM's tools include a Windows resource compiler. In a cross set
+      # it has the platform's prefix and nothing finds it; natively it is
+      # `windres`, and a build that takes that name to mean it is building
+      # for Windows (boost's b2) then fails. GNU binutils for Linux has no
+      # such tool.
+      + lib.optionalString nativeSet ''
+        rm -f $out/bin/windres $out/bin/llvm-windres $out/bin/rc $out/bin/llvm-rc
+      '');
       bintools = stockBintools.override { bintools = unwrapped; };
       # A compiler wrapper with this set's linker and bitcode in every object.
       withBitcode =
