@@ -21,7 +21,19 @@
   # glibc-and-clang cross set, in which glibc itself is built by GCC and so
   # carries no bitcode).
   libc ? "musl",
+  # Whether the set is a native one (glibc only): nixpkgs' ordinary package
+  # set with its standard environment replaced, where the cross sets above
+  # are nixpkgs' LLVM cross sets. In a native set compilers have their
+  # plain names (`cc`, `ar`), build and host platform are the same, and
+  # package definitions take the paths nixpkgs itself builds and tests;
+  # the price is that the tools packages are built with (perl, cmake,
+  # python) are built by this set's compiler too.
+  native ? false,
 }:
+assert native -> libc == "gnu";
+let
+  nativeSet = native;
+in
 let
   # The linker every link of the set goes through (ld.sh): `lld` with the
   # bitcode of the link kept beside its result.
@@ -77,7 +89,14 @@ let
       '') [ "clang" "clang++" ]
     );
   replaceCrossStdenv =
-    { buildPackages, baseStdenv }:
+    {
+      buildPackages,
+      baseStdenv,
+      # The compiler to wrap, where it is not the one found below.
+      givenCc ? null,
+      # And the linker's wrapper, where it is not that compiler's.
+      givenBintools ? null,
+    }:
     let
       inherit (buildPackages) lib;
       # Native tools, whatever they target: the ones in the binary cache.
@@ -87,8 +106,10 @@ let
       # of this file points at this set's compiler.
       # (Where that overlay does not apply, a variant of the set such as
       # the static one, `baseStdenv.cc` is the stock compiler.)
-      stockCc = buildPackages.llvmPackages.nixamuraStockClang or baseStdenv.cc;
-      stock = stockCc.bintools.bintools;
+      stockCc =
+        if givenCc != null then givenCc else buildPackages.llvmPackages.nixamuraStockClang or baseStdenv.cc;
+      stockBintools = if givenBintools != null then givenBintools else stockCc.bintools;
+      stock = stockBintools.bintools;
       ld = sourceLd native "${stock}/bin/${stockCc.targetPrefix}ld.lld";
       # Under the stock name and attributes: packages decide things by them
       # (the version of lld, whether the tools are LLVM's).
@@ -102,7 +123,7 @@ let
           ln -s ${ld} $out/bin/${stockCc.targetPrefix}$name
         done
       '';
-      bintools = stockCc.bintools.override { bintools = unwrapped; };
+      bintools = stockBintools.override { bintools = unwrapped; };
       # A compiler wrapper with this set's linker and bitcode in every object.
       withBitcode =
         extraFlags: wrapper: more:
@@ -181,7 +202,14 @@ let
       unchecked = buildPackages.stdenvAdapters.addAttrsToDerivation {
         doCheck = false;
         doInstallCheck = false;
-      } (baseStdenv.override { inherit cc; });
+      } (
+        baseStdenv.override (
+          { inherit cc; }
+          # The native standard environment lists what it may refer to,
+          # and that list names the stock compiler.
+          // lib.optionalAttrs nativeSet { allowedRequisites = null; }
+        )
+      );
       # The libraries the compiler links into everything it builds (libc++,
       # compiler-rt, libunwind). A package that lists what its output may
       # refer to (python3Minimal does) lists the C library and GCC's runtime
@@ -197,10 +225,10 @@ let
         self: args:
         (old.mkDerivationFromStdenv self args).overrideAttrs (
           attrs:
-          lib.optionalAttrs (attrs ? allowedReferences) {
+          lib.optionalAttrs ((attrs.allowedReferences or null) != null) {
             allowedReferences = attrs.allowedReferences ++ runtime;
           }
-          // lib.optionalAttrs (attrs ? allowedRequisites) {
+          // lib.optionalAttrs ((attrs.allowedRequisites or null) != null) {
             allowedRequisites = attrs.allowedRequisites ++ runtime;
           }
         );
@@ -234,7 +262,49 @@ let
       });
     })
   ];
+  # The native set. `pkgs` is nixpkgs' own package set, from the binary
+  # cache: the compiler and linker wrapped here are its LLVM ones, in the
+  # arrangement nixpkgs calls useLLVM (libc++, compiler-rt, libunwind,
+  # lld), which is what the cross sets have.
+  replaceStdenv =
+    { pkgs }:
+    (replaceCrossStdenv {
+      buildPackages = pkgs;
+      baseStdenv = pkgs.stdenv;
+      givenCc = pkgs.llvmPackages.clangUseLLVM;
+      # (Natively that compiler comes with GNU ld.)
+      givenBintools = pkgs.llvmPackages.bintools;
+    })
+    // {
+      nixamuraStock = pkgs;
+    };
+  nativeOverlay =
+    final: prev:
+    let
+      stock = prev.stdenv.nixamuraStock or null;
+    in
+    if stock == null then
+      { }
+    else
+      {
+        nixamuraSourceForm = true;
+        # Compilers are not built again by this set: they are the stock
+        # ones, and no program of an image is made of them.
+        inherit (stock) go rustc cargo gcc;
+        llvmPackages = stock.llvmPackages // {
+          clang = final.stdenv.cc;
+        };
+      };
 in
+if nativeSet then
+  import nixpkgs {
+    localSystem = system;
+    overlays = [ nativeOverlay ];
+    config = config // {
+      inherit replaceStdenv;
+    };
+  }
+else
 import nixpkgs {
   localSystem = system;
   crossSystem = {
