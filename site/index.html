@@ -290,20 +290,19 @@ footer { border-top: 1px solid var(--rule); padding: 1.5rem 0 3rem; font: 400 0.
 <section>
   <div class="wrap">
     <span class="addr">0x06 &nbsp;TRYING IT</span>
-    <h2>Add one module to a NixOS configuration</h2>
-<pre><code>{
-  imports = [ /path/to/nixamura/nix/module.nix ];
+    <h2>Two commands to a first image</h2>
+<pre><code># A complete example to start from: the stock lighttpd module and one page.
+nix-build build.nix --arg configuration ./examples/lighttpd.nix -A image
+$(nix-build build.nix --arg configuration ./examples/lighttpd.nix -A run)/bin/nixamura-run
+curl http://127.0.0.1:8080/        # hello from one file
 
-  services.postgresql.enable = true;
-  nixamura.services = [ "postgresql" ];
-
-  # The first build lists what it needs you to acknowledge.
-  nixamura.assume = [ ];
-}
-# build: config.system.build.nixamura.image</code></pre>
+# In your own module:
+#   services.lighttpd.enable = true;
+#   nixamura.services = [ "lighttpd" ];
+#   nixamura.assume = [ ];   # the first build lists what to acknowledge</code></pre>
     <div class="prose" style="display:flex;flex-direction:column;gap:1rem">
       <p>Set <code>nixamura.platform = "firecracker-x86_64"</code> for Firecracker's devices, and declare a disk with an ordinary <code>fileSystems</code> entry on <code>/dev/vda</code>. The launcher takes the guest's address when it starts the machine, and can turn a directory of secrets into a read-only disk the services read at boot.</p>
-      <p>For the example appliance in the repository, <code>nix-build -A image</code> builds the image and <code>nix-build -A run</code> gives a script that boots it in QEMU. Flakes are optional; the same module is exported as <code>nixosModules.default</code>.</p>
+      <p>That example is a 20 MB image and builds in minutes once the kernel tree is built. Inside an existing NixOS setup, import <code>nix/module.nix</code> and build <code>config.system.build.nixamura.image</code>. Flakes are optional; the same module is exported as <code>nixosModules.default</code>.</p>
       <p>The README in the repository has the full list of supported settings, the specialization levels, and every known gap.</p>
     </div>
   </div>
