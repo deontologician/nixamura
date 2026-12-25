@@ -1143,6 +1143,42 @@ to accept (`--argstr libc gnu -A projected` there). It was begun on
   set is made, not of glibc: a set built as a native one would have the
   plain names. That has not been tried.
 
+### A native set on glibc
+
+`nixamura.sourceNative = true` (with `sourceLibc = "gnu"`) builds the
+set as a native one: nixpkgs' ordinary package set, taken whole from
+the binary cache, with one more stage on top whose standard environment
+has this project's compiler and linker (`config.replaceStdenv`; in
+`source/default.nix`, `native = true`). Compilers there have their plain
+names, build and host platform are the same, and package definitions
+take the paths nixpkgs itself builds and tests, where a cross set takes
+their cross-compilation paths. The cost is build time: what packages are
+built with (perl, python, cmake) is compiled by this set too, so
+dnsmasq's closure is about 340 builds here against about 50 in the
+cross set. LLVM, GCC, Go and Rust are not built again, and sources are
+fetched by the stock set.
+
+The toolchain is arranged as in the cross sets (libc++, compiler-rt,
+LLVM's unwinder, lld), which took four corrections to what nixpkgs gives
+a native clang, each found by the first closure projected:
+
+- nixpkgs' standard environment hands the package set the bash,
+  coreutils, grep and so on that it was itself made from, which are
+  GCC's and carry no bitcode. They are built again here.
+- A native C program is linked against the unwinder only if it uses it,
+  and the C library linked into the image with it does. Every program is
+  linked against it, as in the cross sets.
+- libc++ is built on GCC's runtime library unless the platform says
+  useLLVM; its definition is shown a platform that does.
+- The stock wrapper puts GCC's library directories on every link, where
+  a link naming `libatomic` then finds GCC's. They are taken off.
+
+`checks.source-shell-native` passes (2026-12-25): bash and coreutils
+from this set linked into the kernel, booted, the test script run.
+endlessh, which does not compile in the cross set for want of a plain
+`cc`, compiles here as shipped. No service module has been booted from
+this set yet.
+
 None of these nine has been linked into an image or booted. mariadb's
 build stopped at jemalloc, whose configure script links a test program
 with `-lstdc++` and runs it: the linker of the set took that name as

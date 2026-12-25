@@ -212,6 +212,23 @@ let
     nixamura.sourceLibc = "gnu";
     nixamura.separatePlugins = true;
   };
+  onNative = {
+    nixamura.sourceLibc = "gnu";
+    nixamura.sourceNative = true;
+    nixamura.separatePlugins = true;
+  };
+  redisSourceNative =
+    (evalNixos [
+      ./tests/redis.nix
+      inSourceForm
+      onNative
+    ]).config.system.build.nixamura;
+  postgresqlSourceNative =
+    (evalNixos [
+      ./tests/postgresql.nix
+      inSourceForm
+      onNative
+    ]).config.system.build.nixamura;
   redisSourceGnu =
     (evalNixos [
       ./tests/redis.nix
@@ -502,10 +519,6 @@ in
   source-shell-gnu-projected = sourceShellGnu.projected;
   source-shell-native-image = sourceShellNative.image;
   source-shell-native-projected = sourceShellNative.projected;
-  # Not among the checks until it passes.
-  source-shell-native-test =
-    qemuTest "source-shell-native" ./tests/source-shell-test.sh
-      "${sourceShellNative.image}";
   source-tls-image = sourceTls.image;
   source-enforce-image = sourceEnforce.image;
   stress-image = stress.image;
@@ -567,6 +580,20 @@ in
       ];
     } "bash ${./tests/postgresql-test.sh} ${postgresqlSource.image}/bzImage | tee $out";
   };
+  source-tests-native = {
+    redis = pkgs.runCommand "nixamura-redis-source-native-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.redis
+      ];
+    } "bash ${./tests/redis-test.sh} ${redisSourceNative.image}/bzImage | tee $out";
+    postgresql = pkgs.runCommand "nixamura-postgresql-source-native-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.postgresql
+      ];
+    } "bash ${./tests/postgresql-test.sh} ${postgresqlSourceNative.image}/bzImage | tee $out";
+  };
   source-tests-gnu = {
     redis = pkgs.runCommand "nixamura-redis-source-gnu-test" {
       nativeBuildInputs = [
@@ -597,6 +624,9 @@ in
     # Stock bash and coreutils, linked into the kernel, run a script.
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
     source-shell-gnu = qemuTest "source-shell-gnu" ./tests/source-shell-test.sh "${sourceShellGnu.image}";
+    source-shell-native =
+      qemuTest "source-shell-native" ./tests/source-shell-test.sh
+        "${sourceShellNative.image}";
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
     # The appliance on two CPUs, in both forms.

@@ -11,7 +11,7 @@
 #
 #   nix-build $(nix-instantiate --eval --read-write-mode --raw tests/accept/accept.nix \
 #     --argstr name squid --argstr libc gnu -A projected) --no-out-link
-{ name, form ? "source", libc ? "musl" }:
+{ name, form ? "source", libc ? "musl", native ? false }:
 let
   repo = ../..;
   lock = (builtins.fromJSON (builtins.readFile (repo + "/flake.lock"))).nodes.nixpkgs.locked;
@@ -45,6 +45,7 @@ let
     nixamura.ring0 = true;
     nixamura.level = 0;
     nixamura.sourceLibc = libc;
+    nixamura.sourceNative = native;
   };
   modules = [ base module { nixamura.services = roots; } ] ++ extra;
   needed = (evalNixos modules).config.system.build.nixamura.assumptionIds;
