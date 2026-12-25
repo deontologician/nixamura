@@ -320,7 +320,10 @@ let
     (replaceCrossStdenv {
       buildPackages = pkgs;
       baseStdenv = pkgs.stdenv;
-      givenCc = pkgs.llvmPackages.clangUseLLVM;
+      # Without GCC's library directories: with them a link that names
+      # libatomic or libstdc++ finds GCC's, which carry no bitcode, where
+      # ld.sh would have given it LLVM's.
+      givenCc = pkgs.llvmPackages.clangUseLLVM.override { gccForLibs = null; };
       # (Natively that compiler comes with GNU ld.)
       givenBintools = pkgs.llvmPackages.bintools;
     })
