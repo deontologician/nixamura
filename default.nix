@@ -201,6 +201,23 @@ let
       inSourceForm
       withFixes
     ]).config.system.build.nixamura;
+  # The same two in the glibc set, with the packages as nixpkgs has them.
+  onGlibc = {
+    nixamura.sourceLibc = "gnu";
+    nixamura.separatePlugins = true;
+  };
+  redisSourceGnu =
+    (evalNixos [
+      ./tests/redis.nix
+      inSourceForm
+      onGlibc
+    ]).config.system.build.nixamura;
+  postgresqlSourceGnu =
+    (evalNixos [
+      ./tests/postgresql.nix
+      inSourceForm
+      onGlibc
+    ]).config.system.build.nixamura;
 
   # Stock modules for the smoke corpus. Each is evaluated twice: once to
   # learn which assumptions it needs, then with all of them acknowledged.
@@ -525,6 +542,20 @@ in
         pkgs.postgresql
       ];
     } "bash ${./tests/postgresql-test.sh} ${postgresqlSource.image}/bzImage | tee $out";
+  };
+  source-tests-gnu = {
+    redis = pkgs.runCommand "nixamura-redis-source-gnu-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.redis
+      ];
+    } "bash ${./tests/redis-test.sh} ${redisSourceGnu.image}/bzImage | tee $out";
+    postgresql = pkgs.runCommand "nixamura-postgresql-source-gnu-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.postgresql
+      ];
+    } "bash ${./tests/postgresql-test.sh} ${postgresqlSourceGnu.image}/bzImage | tee $out";
   };
 
   checks = {
