@@ -175,7 +175,14 @@ rec {
           # bitcode exists, so the projection has its own copy with it.
           BUILTINS =
             let
-              rt = hostPkgs.llvmPackages.compiler-rt.overrideAttrs (old: {
+              # (In a native set compiler-rt is the stock one, built by
+              # GCC; built here by the set's compiler.)
+              stockRt =
+                if hostPkgs ? nixamuraStock then
+                  hostPkgs.llvmPackages.compiler-rt.override { stdenv = hostPkgs.stdenv; }
+                else
+                  hostPkgs.llvmPackages.compiler-rt;
+              rt = stockRt.overrideAttrs (old: {
                 env = (old.env or { }) // {
                   NIX_CFLAGS_COMPILE = toString (old.env.NIX_CFLAGS_COMPILE or "") + " -flto -ffat-lto-objects";
                 };
