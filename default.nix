@@ -357,6 +357,17 @@ let
       nixamura.level = 0;
     }
   ];
+  # And in the native glibc set (nixamura.sourceNative).
+  smoke-source-native = smokeWith [
+    {
+      nixamura.sourceForm = true;
+      nixamura.sourceLibc = "gnu";
+      nixamura.sourceNative = true;
+      nixamura.separatePlugins = true;
+      nixamura.ring0 = true;
+      nixamura.level = 0;
+    }
+  ];
   # And with the corrections to nixpkgs, for the modules whose packages do
   # not build in the source-form set without them (vsftpd, mariadb).
   smoke-source-fixed = smokeWith [
@@ -520,6 +531,7 @@ in
     smoke-source-separate
     smoke-source-fixed
     smoke-source-gnu
+    smoke-source-native
     smoke-source-linked
     smoke-source-carried
     smoke-source-carried-separate

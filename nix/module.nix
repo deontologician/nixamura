@@ -260,6 +260,21 @@
       '';
     };
 
+    sourceNative = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        With `sourceLibc = "gnu"`: build the source-form package set as a
+        native one, nixpkgs' ordinary package set with its compiler and
+        linker replaced, where the default is nixpkgs' LLVM cross set. A
+        cross set has no plain `cc`, `gcc` or `ar`, and package definitions
+        take their cross-compilation paths in it, which nixpkgs builds
+        less often than the native ones; packages that stop on either
+        build here. The price is that the tools packages are built with
+        (perl, python, cmake) are compiled by this set as well.
+      '';
+    };
+
     allocator = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default =
@@ -415,6 +430,7 @@
         nixpkgs = modulesPath + "/../..";
         inherit (config.nixpkgs) config;
         libc = config.nixamura.sourceLibc;
+        native = config.nixamura.sourceNative;
       }
     )
   );
@@ -428,7 +444,9 @@
   # set behind it.
   config.system.build.nixamura = import ./default.nix {
     inherit lib config options;
-    pkgs = pkgs.pkgsBuildBuild;
+    # (A native source-form set is its own build set; nixpkgs' stock one
+    # is kept beside it.)
+    pkgs = pkgs.nixamuraStock or pkgs.pkgsBuildBuild;
     hostPkgs = pkgs;
   };
 }

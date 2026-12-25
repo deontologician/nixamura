@@ -288,6 +288,8 @@ let
     else
       {
         nixamuraSourceForm = true;
+        # nixpkgs' own set, for what builds an image and is not in it.
+        nixamuraStock = stock;
         # Compilers are not built again by this set: they are the stock
         # ones, and no program of an image is made of them.
         inherit (stock) go rustc cargo gcc;
