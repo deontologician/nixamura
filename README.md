@@ -1,14 +1,103 @@
 # nixamura
 
-Futamura projections for the Linux kernel: specialize the kernel to one fixed
-NixOS closure, then build the compiler that does the same for any closure. The
-project spec is the document "Futamura projections for the Linux kernel:
-project spec".
+A compiler from a NixOS configuration to one bootable file. You name the
+services an appliance runs; the build produces a `bzImage` holding a Linux
+kernel cut down to what those services can call, a generated init in place of
+systemd, and the services themselves. The image boots as a virtual machine
+and is meant to be shipped the way a container image is.
 
-This repository holds a compiler from NixOS modules to single bootable images,
-and tests that boot those images in QEMU. It started as one hand-picked
-appliance; the same pipeline now takes stock NixOS service modules as they
-ship in nixpkgs.
+The idea comes from the document "Futamura projections for the Linux kernel:
+project spec": treat the kernel as an interpreter, the fixed closure of
+programs as its input, and specialize the one to the other.
+
+## Start here
+
+```sh
+nix-build -A image                      # nginx in front of a Python server: result/bzImage
+$(nix-build -A run)/bin/nixamura-run    # boot it in QEMU; then: curl http://127.0.0.1:8080/
+```
+
+That build takes about five minutes on four cores once the kernel tree is
+built, and needs Nix with the default binary cache. For your own
+configuration, import `nix/module.nix`, set `nixamura.services`, and build
+`config.system.build.nixamura.image` ([Using it](#using-it)).
+
+### What you get
+
+- **One file to boot.** The example appliance is a 58 MB `bzImage` against
+  591 store paths (1.2 GiB) for the same configuration as stock NixOS.
+- **A smaller kernel.** 7.2 MB of kernel text against 17.1 MB plus modules,
+  and 220 system calls in the table against 383
+  ([Results](#results)).
+- **Reproducible.** The same configuration built twice on one machine gives
+  the same bytes.
+- **Strict.** A setting the compiler does not implement is a build error
+  that names it. Nothing falls back and nothing is dropped silently.
+
+### Two forms
+
+- **ELF form** (the default) carries the services as ordinary executables,
+  with their system calls rewritten to specialized kernel entries. It takes
+  packages from nixpkgs as built, and builds in minutes.
+- **Source form** (`nixamura.sourceForm = true`) links the programs' LLVM
+  bitcode into the kernel, so one LTO link sees the kernel and every program
+  together. It needs each package compiled by clang, a build takes hours and
+  up to about 12 GB of memory, and it runs the programs in ring 0
+  ([Programs in source form](#programs-in-source-form)).
+
+### What it covers
+
+Stock NixOS service modules that have booted and answered a probe: 21 in ELF
+form and 21 in source form (openssh, dnsmasq, unbound, lighttpd, haproxy,
+mosquitto, tor, chrony, knot, memcached and several Go services among them).
+In source form, redis, vsftpd, mariadb and PostgreSQL build only with an
+opt-in overlay of package fixes ([Stock modules](#stock-modules)).
+
+"Any module" has a boundary, and it is this:
+
+- **Unit settings.** A fixed list of systemd settings is compiled. Others
+  fail the build, or are accepted as a named departure in `nixamura.assume`.
+  Sandboxing settings, cgroup limits and journald are departures, not
+  features.
+- **Packages, in source form.** A package must build in one of nixpkgs' LLVM
+  package sets: musl (the default), glibc cross-compiled, or glibc natively
+  (in progress). Go programs go through Go's own linker. A package that
+  builds only with GCC is outside.
+- **Platform.** x86-64, QEMU's `pc` machine or its `microvm` machine, which
+  stands in for Firecracker. Firecracker itself has not started one of these
+  images: every test here runs under software emulation, without KVM.
+
+### What it gives up
+
+Read this before running one anywhere that matters.
+
+- **Ring 0.** With `nixamura.ring0`, which source form requires, services
+  run in the kernel's privilege level. Users, capabilities and file
+  permissions then hold only against a service that behaves; a memory-safety
+  bug in a service is a kernel bug. CPU vulnerability mitigations are off in
+  such an image. The isolation boundary is the virtual machine.
+- **No systemd sandboxing.** `ProtectSystem`, `PrivateTmp`, seccomp filters
+  and the like are recorded and not enforced.
+- **No shell, no logs off the box.** Service output goes to the serial
+  console. There is no debug shell and no update path other than building a
+  new image.
+- **One kernel, six patches.** Linux 6.18.37 with patches this repository
+  carries. Nobody rebases them but this project.
+- **Shared-memory children.** With compiled unit scripts, a script's commands
+  run in children that share its memory until they exec
+  ([A child in its parent's memory](#a-child-in-its-parents-memory)).
+
+### Not done
+
+- Firecracker on real hardware, and measurements under KVM.
+- Anything that connects an image to Kubernetes.
+- A binary cache, so a first source-form build takes hours.
+- A full verification of the tree as it stands: the last complete pass of
+  every check and module predates the glibc sets and the shared-memory
+  children, and only part has been rerun since.
+
+The rest of this file is the detailed record: how each stage works, what was
+measured, and what each check covers.
 
 Three rules shape it:
 
