@@ -1114,9 +1114,11 @@ all. `nixamura.enforce` refuses machine code, so it refuses this set.
 `checks.source-shell-gnu` runs the shell test's script with bash and
 coreutils built this way.
 
-The first stock module booted in this set is vsftpd
-(`nix-build -A smoke-source-gnu.vsftpd`, 2026-12-25): its image answers
-`220 (vsFTPd 3.0.5)`. In the musl set vsftpd builds only with the
+Three stock modules have booted in this set, each as nixpkgs ships it
+(`nix-build -A smoke-source-gnu.<name>`, 2026-12-25): vsftpd answers
+`220 (vsFTPd 3.0.5)`, dnsmasq answers a DNS query (its start script run
+by this set's bash and coreutils, and D-Bus's library in its closure),
+and lighttpd answers over HTTP. In the musl set vsftpd builds only with the
 project's corrections to nixpkgs; here it builds as nixpkgs ships it,
 after one change to the set's compiler and none to the package. vsftpd
 carries stand-in headers for systems that lack the real ones and names
