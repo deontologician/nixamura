@@ -5,7 +5,13 @@
 #
 # The services named are the units the module adds that some unit or
 # target wants.
-{ name, form ? "source" }:
+# With `libc = "gnu"` the configuration asks for the glibc set, and
+# `projected` is the derivation whose build compiles every package of the
+# closure there and projects it (no kernel is linked):
+#
+#   nix-build $(nix-instantiate --eval --raw tests/accept/accept.nix \
+#     --argstr name squid --argstr libc gnu -A projected) --no-out-link
+{ name, form ? "source", libc ? "musl" }:
 let
   repo = ../..;
   lock = (builtins.fromJSON (builtins.readFile (repo + "/flake.lock"))).nodes.nixpkgs.locked;
@@ -38,6 +44,7 @@ let
     nixamura.machineCodePrograms = true;
     nixamura.ring0 = true;
     nixamura.level = 0;
+    nixamura.sourceLibc = libc;
   };
   modules = [ base module { nixamura.services = roots; } ] ++ extra;
   needed = (evalNixos modules).config.system.build.nixamura.assumptionIds;
@@ -46,4 +53,6 @@ in
 {
   inherit roots needed;
   facts = built.facts.drvPath;
+  projected = built.projected.drvPath;
+  image = built.image.drvPath;
 }
