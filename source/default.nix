@@ -41,6 +41,10 @@ let
         }
         lld=${lld}
       ''
+      # Not in the musl set only so that the set is not rebuilt for it:
+      # there, the one package met that needs it (redis) has the
+      # directory from nix/nixpkgs-fixes.nix.
+      + native.lib.optionalString (libc == "gnu") (builtins.readFile ./ld-libcxx-rpath.sh)
       + builtins.readFile ./ld.sh;
     };
   # The compiler every compile of the set goes through (cc.sh): clang, with
