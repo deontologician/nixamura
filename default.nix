@@ -114,6 +114,12 @@ let
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   sourceShellGnu = (evalNixos [ ./tests/source-shell-gnu.nix ]).config.system.build.nixamura;
+  # The same in the native glibc set (nixamura.sourceNative).
+  sourceShellNative =
+    (evalNixos [
+      ./tests/source-shell-gnu.nix
+      { nixamura.sourceNative = true; }
+    ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
   # A linked-in program with store checks compiled in (nixamura.enforce).
   sourceEnforce = (evalNixos [ ./tests/source-enforce.nix ]).config.system.build.nixamura;
@@ -494,6 +500,12 @@ in
   source-shell-image = sourceShell.image;
   source-shell-gnu-image = sourceShellGnu.image;
   source-shell-gnu-projected = sourceShellGnu.projected;
+  source-shell-native-image = sourceShellNative.image;
+  source-shell-native-projected = sourceShellNative.projected;
+  # Not among the checks until it passes.
+  source-shell-native-test =
+    qemuTest "source-shell-native" ./tests/source-shell-test.sh
+      "${sourceShellNative.image}";
   source-tls-image = sourceTls.image;
   source-enforce-image = sourceEnforce.image;
   stress-image = stress.image;

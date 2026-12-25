@@ -193,9 +193,17 @@ let
                 "-ffat-lto-objects"
                 "-Wno-error=sign-compare"
               ];
-              cc-ldflags = map (builtins.replaceStrings [ "${stockUnwind}" ] [ "${libunwind}" ]) (
-                old.nixSupport.cc-ldflags or [ ]
-              );
+              cc-ldflags =
+                map (builtins.replaceStrings [ "${stockUnwind}" ] [ "${libunwind}" ]) (
+                  old.nixSupport.cc-ldflags or [ ]
+                )
+                # In the cross sets every program is linked against the
+                # unwinder. Natively the compiler asks for it only "as
+                # needed", and a C program needs none, while the C library
+                # that is linked into the image with it does (thread
+                # cancellation, backtrace), where glibc as a shared library
+                # would load GCC's at run time.
+                ++ lib.optional nativeSet "-lunwind";
             };
           }
         );
