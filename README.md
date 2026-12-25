@@ -18,8 +18,22 @@ $(nix-build -A run)/bin/nixamura-run    # boot it in QEMU; then: curl http://127
 ```
 
 That build takes about five minutes on four cores once the kernel tree is
-built, and needs Nix with the default binary cache. For your own
-configuration, import `nix/module.nix`, set `nixamura.services`, and build
+built, and needs Nix with the default binary cache.
+
+For your own configuration, start from `examples/lighttpd.nix`, a complete
+module of about forty lines (the stock lighttpd module, a page, the network
+address, and the list of accepted departures):
+
+```sh
+nix-build build.nix --arg configuration ./examples/lighttpd.nix -A image
+$(nix-build build.nix --arg configuration ./examples/lighttpd.nix -A run)/bin/nixamura-run
+curl http://127.0.0.1:8080/              # hello from one file
+```
+
+That one is a 20 MB `bzImage` and answers about twenty seconds after QEMU
+starts under software emulation. Leave `nixamura.assume` empty and the
+build stops with the list of ids to choose from and what each means. Inside
+an existing NixOS setup, import `nix/module.nix` and build
 `config.system.build.nixamura.image` ([Using it](#using-it)).
 
 ### What you get
