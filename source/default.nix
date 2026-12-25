@@ -155,6 +155,15 @@ let
                   }/bin/clang|g' "$w"
                 fi
               done
+            ''
+            # A native compiler has GCC's names too, as it has on any
+            # system where clang is the C compiler: systemd's build runs
+            # `gcc -print-multiarch`, the kernel's tools compile their
+            # helpers with `gcc`. (Not in a cross set, where the plain name
+            # would be taken for the build machine's compiler.)
+            + lib.optionalString nativeSet ''
+              [ -e $out/bin/gcc ] || ln -s cc $out/bin/gcc
+              [ -e $out/bin/g++ ] || ln -s c++ $out/bin/g++
             '';
             nixSupport = (old.nixSupport or { }) // {
               cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
