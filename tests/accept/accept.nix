@@ -9,7 +9,7 @@
 # `projected` is the derivation whose build compiles every package of the
 # closure there and projects it (no kernel is linked):
 #
-#   nix-build $(nix-instantiate --eval --raw tests/accept/accept.nix \
+#   nix-build $(nix-instantiate --eval --read-write-mode --raw tests/accept/accept.nix \
 #     --argstr name squid --argstr libc gnu -A projected) --no-out-link
 { name, form ? "source", libc ? "musl" }:
 let
