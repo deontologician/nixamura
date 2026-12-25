@@ -235,7 +235,23 @@ let
                 # that is linked into the image with it does (thread
                 # cancellation, backtrace), where glibc as a shared library
                 # would load GCC's at run time.
-                ++ lib.optional nativeSet "-lunwind";
+                ++ lib.optionals nativeSet [
+                  "-lunwind"
+                  # GCC's names for what compiler-rt and the unwinder
+                  # provide, for a build that names -lgcc or -lgcc_s itself
+                  # (graphite2). nixpkgs patches such a package where the
+                  # platform says useLLVM; this one does not say it.
+                  "-L${
+                    buildPackages.runCommand "gcc-names-for-llvm-runtime" { } ''
+                      mkdir -p $out
+                      ln -s ${buildPackages.llvmPackages.compiler-rt}/lib/linux/libclang_rt.builtins-x86_64.a $out/libgcc.a
+                      ln -s ${libunwind}/lib/libunwind.so $out/libgcc_s.so
+                      if [ -e ${libunwind}/lib/libunwind.a ]; then
+                        ln -s ${libunwind}/lib/libunwind.a $out/libgcc_eh.a
+                      fi
+                    ''
+                  }"
+                ];
             };
           }
         );
