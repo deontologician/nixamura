@@ -1114,6 +1114,19 @@ all. `nixamura.enforce` refuses machine code, so it refuses this set.
 `checks.source-shell-gnu` runs the shell test's script with bash and
 coreutils built this way.
 
+The first stock module booted in this set is vsftpd
+(`nix-build -A smoke-source-gnu.vsftpd`, 2026-12-25): its image answers
+`220 (vsFTPd 3.0.5)`. In the musl set vsftpd builds only with the
+project's corrections to nixpkgs; here it builds as nixpkgs ships it,
+after one change to the set's compiler and none to the package. vsftpd
+carries stand-in headers for systems that lack the real ones and names
+their directory with `-idirafter`. GCC has the C library's include
+directory built in ahead of every `-idirafter`; nixpkgs' clang wrapper
+names it with `-idirafter` itself, after the package's flags, so the
+stand-ins won and `prctl` was undeclared. The set's compiler now names
+the C library's directory first (`source/cc-libc-first.sh`), which is
+the order GCC gives.
+
 ### Programs from other compilers
 
 The projection takes a program by the bitcode of its link, and a Go
