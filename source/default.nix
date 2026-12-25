@@ -207,7 +207,37 @@ let
           { inherit cc; }
           # The native standard environment lists what it may refer to,
           # and that list names the stock compiler.
-          // lib.optionalAttrs nativeSet { allowedRequisites = null; }
+          // lib.optionalAttrs nativeSet {
+            allowedRequisites = null;
+            # nixpkgs' final standard environment gives the package set
+            # the tools it was itself made from (its coreutils is the
+            # set's coreutils), so that they are not built twice. Here
+            # they have to be built again, by this compiler: an image has
+            # bash and coreutils in it. The C library, GCC and the GNU
+            # binutils stay the stock ones.
+            overrides =
+              self: super:
+              removeAttrs (baseStdenv.overrides self super) [
+                "gzip"
+                "bzip2"
+                "xz"
+                "bashNonInteractive"
+                "coreutils"
+                "diffutils"
+                "findutils"
+                "gawk"
+                "gnused"
+                "gnutar"
+                "gnugrep"
+                "gnupatch"
+                "attr"
+                "acl"
+                "zlib"
+                "libunistring"
+                "libidn2"
+                "pcre2"
+              ];
+          }
         )
       );
       # The libraries the compiler links into everything it builds (libc++,
@@ -293,6 +323,28 @@ let
         # Compilers are not built again by this set: they are the stock
         # ones, and no program of an image is made of them.
         inherit (stock) go rustc cargo gcc;
+        # What fetches sources is stock too. A source is the same file
+        # whoever fetches it, and the set's own curl could not be built
+        # before the sources of what it is made of were fetched.
+        inherit (stock)
+          fetchurl
+          fetchzip
+          fetchgit
+          fetchpatch
+          fetchpatch2
+          fetchsvn
+          fetchhg
+          fetchFromGitHub
+          fetchFromGitLab
+          fetchFromGitea
+          fetchFromSourcehut
+          fetchFromBitbucket
+          fetchFromSavannah
+          fetchFromRepoOrCz
+          fetchFromGitiles
+          fetchPypi
+          fetchCrate
+          ;
         llvmPackages = stock.llvmPackages // {
           clang = final.stdenv.cc;
         };
