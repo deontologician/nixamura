@@ -1129,6 +1129,29 @@ stand-ins won and `prctl` was undeclared. The set's compiler now names
 the C library's directory first (`source/cc-libc-first.sh`), which is
 the order GCC gives.
 
+A wider pass compiles and projects, without linking a kernel, the
+closure of each further module that `tests/accept/` found the front end
+to accept (`--argstr libc gnu -A projected` there). It was begun on
+2026-12-25 and stopped by this machine's disk after nine modules:
+
+- **Compile and project as shipped (8):** tinyproxy, iperf, atd, cron,
+  radvd, ngircd, privoxy, sslh.
+- **Does not compile (1):** endlessh. Its Makefile runs `cc`, and this
+  set, like every LLVM set in nixpkgs, is a cross set, where compilers
+  have the platform's prefix and there is no plain `cc`. redis fails the
+  same way on `gcc`. It is one class, and it is a property of how the
+  set is made, not of glibc: a set built as a native one would have the
+  plain names. That has not been tried.
+
+None of these nine has been linked into an image or booted. mariadb's
+build stopped at jemalloc, whose configure script links a test program
+with `-lstdc++` and runs it: the linker of the set took that name as
+libc++ but left libc++'s directory off the run path, the program did not
+start, and configure took that for a pointer size of 0. The directory is
+now added where the name is changed (`source/ld-libcxx-rpath.sh`);
+mariadb has not been rebuilt since, and the three modules above booted
+on the linker as it was before.
+
 ### Programs from other compilers
 
 The projection takes a program by the bitcode of its link, and a Go
