@@ -451,18 +451,26 @@ let
           let
             toolsOnly =
               p:
-              stock.runCommand "${p.name}-tools" { passthru = { inherit (p) version; }; } ''
-                mkdir -p $out
-                ln -s ${stock.lib.getBin p}/bin $out/bin
-              ''
-              # (The Rust compiler's definition asks this attribute for a
-              # variant of LLVM, and gets the stock one's. A package that
-              # names LLVM's library or headers outright, as PostgreSQL
-              # does to keep them out of what it installs, gets the stock
-              # ones too.)
-              // {
-                inherit (p) override overrideAttrs lib dev;
-              };
+              let
+                tools =
+                  stock.runCommand "${p.name}-tools" { passthru = { inherit (p) version; }; } ''
+                    mkdir -p $out
+                    ln -s ${stock.lib.getBin p}/bin $out/bin
+                  ''
+                  # (The Rust compiler's definition asks this attribute for
+                  # a variant of LLVM, and gets the stock one's. A package
+                  # that names LLVM's library or headers outright, as
+                  # PostgreSQL does to keep them out of what it installs,
+                  # gets this same directory of tools: the stock `dev`
+                  # here would be what a build takes its inputs from, and
+                  # bring the stock zlib back.)
+                  // {
+                    inherit (p) override overrideAttrs;
+                    lib = tools;
+                    dev = tools;
+                  };
+              in
+              tools;
           in
           stock.llvmPackages
           // {
