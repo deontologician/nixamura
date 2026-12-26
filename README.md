@@ -1263,7 +1263,7 @@ fetched by the stock set.
 
 The toolchain is arranged as in the cross sets (libc++, compiler-rt,
 LLVM's unwinder, lld). That took eight corrections to what nixpkgs gives
-a native clang. Each was found by a build or a projection that failed,
+a native clang at first. Each was found by a build or a projection that failed,
 and each is made once for the whole set:
 
 - **Base tools.** nixpkgs' standard environment hands the package set the
@@ -1287,24 +1287,55 @@ and each is made once for the whole set:
   to this compiler, unless the build brings a GCC of its own (glibc's
   locale tools do), which then gets them.
 
+Three more corrections came from the first closure with systemd's
+programs in it (redis is linked against systemd's library):
+
+- **Two steps.** A script a package installs takes its `#!` line from
+  the shell builds run with, which was the stock bash, without bitcode
+  (jemalloc's `jemalloc.sh`). The set is made in two steps, as nixpkgs
+  makes its own: the first builds the shell and the basic tools, and
+  the second runs every build with those.
+- **LLVM as tools only.** The stock LLVM hands whoever takes it its own
+  zlib, and natively a tool's libraries are on the link line: systemd,
+  which takes `llvm-strip`, was linked against the stock zlib. The set
+  gets LLVM's programs and nothing else of it.
+- **`__nss_disable_nscd`.** systemd's programs call this function, which
+  glibc has only as a shared library. The static library an image links
+  never asks the cache daemon, so the function is there and does nothing
+  (`source/libc-link.S`).
+
+And two that are not about the package set, found by the same closure
+and fixed for every image:
+
+- **16-byte stacks on glibc.** The kernel's link compiles everything for
+  a stack aligned to 8 bytes, while glibc is GCC's machine code and
+  assumes 16. redis faulted in `__pthread_attr_copy` on an aligned store.
+  On a glibc set every function of a program now aligns its own frame
+  (`stack16` in the tools). The cross-compiled glibc images that passed
+  before this had the same fault waiting in them.
+- **objtool.** util-linux's `lscpu` probes for Xen with data inside
+  inline assembly, and objtool stopped the kernel link on a jump it
+  could not follow there. That is now a warning (`kernel/patches/0007`).
+
 Two packages come from the stock set by name, as the compilers do:
 `bpftools` and `systemtap-sdt`. Both only run while systemd and glib are
 built, leave nothing in what is built, and are written for GCC alone.
 That is a list of two package names in the set's definition, and the one
 place it has one.
 
-Results on this set (2026-12-25 and 26, each built as nixpkgs ships it,
-every program linked into the kernel, booted, probed):
+Results on this set, each built as nixpkgs ships it, every program linked
+into the kernel, booted, probed:
 
-| | Result |
-| --- | --- |
-| `checks.source-shell-native` (bash, coreutils, a test script) | passes |
-| dnsmasq | answers a DNS query after 7 s |
-| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay |
-| lighttpd | answers over HTTP |
+| | Result | On |
+| --- | --- | --- |
+| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-26, this tree |
+| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-26, before the last four corrections |
+| dnsmasq | answers a DNS query after 7 s | same |
+| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | same |
+| lighttpd | answers over HTTP | same |
 
-About 600 packages were built by the set for these four closures, systemd
-among them, with none failing on the last pass. endlessh, which does not
+About 630 packages are built by the set for these closures, systemd among
+them, with none failing on the last pass. endlessh, which does not
 compile in the cross set for want of a plain `cc`, compiles here.
 
 None of these nine has been linked into an image or booted. mariadb's
