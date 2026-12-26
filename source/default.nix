@@ -409,6 +409,9 @@ let
         # have this set compile a Rust compiler first, from a bootstrap
         # binary that does not run against this set's libraries.)
         inherit (stock) rust rust_1_91 rustPackages rustPackages_1_91 rustPlatform rustc-unwrapped makeRustPlatform;
+        # And Haskell: a package whose manual is made with pandoc
+        # (pgbouncer) would have this set build GHC.
+        inherit (stock) haskell haskellPackages ghc pandoc;
         # What fetches sources is stock too. A source is the same file
         # whoever fetches it, and the set's own curl could not be built
         # before the sources of what it is made of were fetched.
