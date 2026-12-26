@@ -1420,6 +1420,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
 /// also defines is such a definition).
 pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec<u8>, String> {
     let own = format!("{with}own.");
+    let ir = named_comdats(ir);
     rename_by(ir.as_bytes(), &|sigil, name| {
         if sigil == b'$' {
             (!name.is_empty() && !name.starts_with(own.as_bytes())).then(|| [with.as_bytes(), name].concat())
@@ -1427,6 +1428,51 @@ pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec
             map.get(name).cloned()
         }
     })
+}
+
+/// `comdat` without a name on a definition means the comdat named as the
+/// definition is. The rename gives comdats the copy's prefix and symbols
+/// what the map says, which for a name the file keeps to itself is nothing:
+/// the two then no longer agree (boost's singletons in i2pd, internal and
+/// in a comdat). So the name is written out first.
+fn named_comdats(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len() + 1024);
+    for line in ir.split_inclusive('\n') {
+        let name_at = if line.starts_with('@') {
+            Some(1)
+        } else if line.starts_with("define ") {
+            line.find(" @").map(|at| at + 2)
+        } else {
+            None
+        };
+        let Some(name_at) = name_at else {
+            out.push_str(line);
+            continue;
+        };
+        let rest = &line[name_at..];
+        let len = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.find('"').map(|end| end + 2),
+            None => Some(rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len())),
+        };
+        // The last ` comdat` of the line that is a word of its own and has
+        // no name: what follows a definition's type and initializer.
+        let at = line.rfind(" comdat").filter(|at| {
+            let after = line.as_bytes().get(at + 7).copied();
+            // Not inside a string (a quote in one is written \22).
+            matches!(after, Some(b',' | b' ' | b'{' | b'\n') | None) && line[..*at].bytes().filter(|b| *b == b'"').count() % 2 == 0
+        });
+        match (len, at) {
+            (Some(len), Some(at)) if at > name_at + len => {
+                out.push_str(&line[..at + 7]);
+                out.push_str("($");
+                out.push_str(&rest[..len]);
+                out.push(')');
+                out.push_str(&line[at + 7..]);
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
 }
 
 /// A file's own definition of a name gives way when a file ahead of it in
@@ -1542,6 +1588,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_comdat_of_a_name_the_file_keeps_follows_its_prefix() {
+        let ir = "$_ZN1AE = comdat any\n$f = comdat any\n@_ZN1AE = internal global i8 0, comdat, align 1 #0\ndefine internal void @f() comdat {\n  ret void\n}\n@s = constant [8 x i8] c\" comdat,\"\n";
+        let out = String::from_utf8(bind(ir, &HashMap::new(), "nxu3_").unwrap()).unwrap();
+        assert!(out.contains("$nxu3__ZN1AE = comdat any"), "{out}");
+        assert!(out.contains("@_ZN1AE = internal global i8 0, comdat($nxu3__ZN1AE), align 1 #0"), "{out}");
+        assert!(out.contains("define internal void @f() comdat($nxu3_f) {"), "{out}");
+        assert!(out.contains("c\" comdat,\""), "{out}");
+    }
+
+    #[test]
     fn a_replaced_definition_keeps_the_comdat_of_its_own_name() {
         let ir = "$_ZTI1A = comdat any\n$f = comdat any\n@_ZTI1A = weak_odr constant { ptr } { ptr @_ZTS1A }, comdat, align 8\ndefine void @f() comdat {\n  ret void\n}\n";
         let names: HashSet<String> = ["_ZTI1A"].iter().map(|s| s.to_string()).collect();
@@ -1552,7 +1608,7 @@ mod tests {
         assert!(out.contains("$\"nxu3_own._ZTI1A\" = comdat any"), "{out}");
         assert!(out.contains("@\"nxu3_own._ZTI1A\" = weak_odr constant"), "{out}");
         assert!(out.contains("$nxu3_f = comdat any"), "{out}");
-        assert!(out.contains("define void @nxu3_f() comdat {"), "{out}");
+        assert!(out.contains("define void @nxu3_f() comdat($nxu3_f) {"), "{out}");
     }
 
     #[test]
