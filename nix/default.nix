@@ -638,6 +638,7 @@ rec {
       ../kernel/patches/0004-x86-run-the-closure-s-programs-in-ring-0.patch
       ../kernel/patches/0005-nixamura-programs-linked-into-the-image.patch
       ../kernel/patches/0006-x86-an-image-of-up-to-1-GiB.patch
+      ../kernel/patches/0007-objtool-a-jump-it-cannot-follow-is-a-warning.patch
     ];
     hardeningDisable = [ "all" ];
     enableParallelBuilding = true;

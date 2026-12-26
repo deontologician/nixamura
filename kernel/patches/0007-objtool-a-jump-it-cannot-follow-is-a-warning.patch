@@ -1,0 +1,33 @@
+From: nixamura
+Subject: [PATCH 7/7] objtool: a jump it cannot follow is a warning
+
+The programs linked into an image are in vmlinux.o with the kernel, and
+objtool reads their code as it reads the kernel's. A program function
+with data inside inline assembly (util-linux, lscpu's Xen probe: "ud2a;
+.ascii \"xen\"; cpuid") has a jump whose destination objtool decoded as
+the middle of another instruction, which it treats as fatal. Warn and
+go on: the kernel's own code has no such jump.
+---
+--- a/tools/objtool/check.c	2026-12-26 05:46:42.789909319 +0000
++++ b/tools/objtool/check.c	2026-12-26 05:46:42.921347180 +0000
+@@ -1559,9 +1559,17 @@
+ 			    dest_off == func->offset + func->len)
+ 				continue;
+ 
+-			ERROR_INSN(insn, "can't find jump dest instruction at %s+0x%lx",
+-				   dest_sec->name, dest_off);
+-			return -1;
++			/*
++			 * nixamura: the image's programs are in this object
++			 * too, and their code is not written to objtool's
++			 * rules. One that puts data in the middle of inline
++			 * assembly (util-linux probes for Xen with "ud2a;
++			 * .ascii \"xen\"; cpuid") has a jump over bytes
++			 * that do not decode as it runs. Say so and go on.
++			 */
++			WARN_INSN(insn, "can't find jump dest instruction at %s+0x%lx",
++				  dest_sec->name, dest_off);
++			continue;
+ 		}
+ 
+ 		/*

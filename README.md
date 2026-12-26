@@ -95,7 +95,7 @@ Read this before running one anywhere that matters.
 - **No shell, no logs off the box.** Service output goes to the serial
   console. There is no debug shell and no update path other than building a
   new image.
-- **One kernel, six patches.** Linux 6.18.37 with patches this repository
+- **One kernel, seven patches.** Linux 6.18.37 with patches this repository
   carries. Nobody rebases them but this project.
 - **Shared-memory children.** With compiled unit scripts, a script's commands
   run in children that share its memory until they exec
@@ -153,7 +153,7 @@ special.c, rewritten ELFs
    │  nixamura gen             closure.c, kernel.config, initramfs.list, manifest.json
    ▼
 residual source
-   │  nix/default.nix          Linux 6.18 + three patches, clang, full LTO
+   │  nix/default.nix          Linux 6.18 + seven patches, clang, full LTO
    ▼
 bzImage                        one file: kernel + residual init + the closure
 ```
