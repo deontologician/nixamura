@@ -405,6 +405,10 @@ let
         # Compilers are not built again by this set: they are the stock
         # ones, and no program of an image is made of them.
         inherit (stock) go rustc cargo gcc;
+        # (All of Rust: a package built with rustPlatform would otherwise
+        # have this set compile a Rust compiler first, from a bootstrap
+        # binary that does not run against this set's libraries.)
+        inherit (stock) rust rust_1_91 rustPackages rustPackages_1_91 rustPlatform rustc-unwrapped makeRustPlatform;
         # What fetches sources is stock too. A source is the same file
         # whoever fetches it, and the set's own curl could not be built
         # before the sources of what it is made of were fetched.
