@@ -1334,8 +1334,8 @@ into the kernel, booted, probed:
 | | Result | On |
 | --- | --- | --- |
 | openssh (251 programs with systemd's) | answers with its banner | 2026-12-26, this tree |
-| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-26, before the whole-image stack rule |
-| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-26, before the whole-image stack rule |
+| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-26, this tree |
+| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-26, this tree |
 | dnsmasq | answers a DNS query after 7 s | same |
 | vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | same |
 | lighttpd | answers over HTTP | same |
