@@ -1309,10 +1309,15 @@ and fixed for every image:
 
 - **16-byte stacks on glibc.** The kernel's link compiles everything for
   a stack aligned to 8 bytes, while glibc is GCC's machine code and
-  assumes 16. redis faulted in `__pthread_attr_copy` on an aligned store.
-  On a glibc set every function of a program now aligns its own frame
-  (`stack16` in the tools). The cross-compiled glibc images that passed
-  before this had the same fault waiting in them.
+  assumes 16. redis faulted in `__pthread_attr_copy` on an aligned store,
+  and sshd in `vsprintf`, reached from `getnameinfo`: with an odd number
+  of arguments on the stack, a call laid out by the 8-byte rule starts
+  its callee 8 bytes off, whatever the caller did with its own frame. On
+  a glibc set the projected module now carries a flag that overrides the
+  kernel's, so the whole image is linked for 16 bytes, and every function
+  of a program aligns its own frame as well (`stack16` in the tools). The
+  cross-compiled glibc images that passed before this had the same fault
+  waiting in them.
 - **objtool.** util-linux's `lscpu` probes for Xen with data inside
   inline assembly, and objtool stopped the kernel link on a jump it
   could not follow there. That is now a warning (`kernel/patches/0007`).
@@ -1328,8 +1333,9 @@ into the kernel, booted, probed:
 
 | | Result | On |
 | --- | --- | --- |
-| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-26, this tree |
-| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-26, before the last four corrections |
+| openssh (251 programs with systemd's) | answers with its banner | 2026-12-26, this tree |
+| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-26, before the whole-image stack rule |
+| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-26, before the whole-image stack rule |
 | dnsmasq | answers a DNS query after 7 s | same |
 | vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | same |
 | lighttpd | answers over HTTP | same |
