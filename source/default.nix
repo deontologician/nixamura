@@ -436,9 +436,28 @@ let
         # from the stock set as every build tool does; here they are
         # named.
         inherit (stock) bpftools systemtap-sdt;
-        llvmPackages = stock.llvmPackages // {
-          clang = final.stdenv.cc;
-        };
+        # LLVM itself is the stock one, and here it is its tools and no
+        # more. As nixpkgs packages it, it hands whoever takes it its own
+        # zlib, and in a native build a tool's libraries are on the link
+        # line: systemd, which takes llvm-strip for its BPF programs, was
+        # linked against the stock zlib in place of this set's. (A program
+        # that links LLVM as a library is outside the set either way: that
+        # library has no bitcode.)
+        llvmPackages =
+          let
+            toolsOnly =
+              p:
+              stock.runCommand "${p.name}-tools" { passthru = { inherit (p) version; }; } ''
+                mkdir -p $out
+                ln -s ${stock.lib.getBin p}/bin $out/bin
+              '';
+          in
+          stock.llvmPackages
+          // {
+            clang = final.stdenv.cc;
+            llvm = toolsOnly stock.llvmPackages.llvm;
+            libllvm = toolsOnly stock.llvmPackages.libllvm;
+          };
       };
   # The native set is made in two steps, as nixpkgs makes its own. The
   # standard environment above still runs builds with the stock shell and
