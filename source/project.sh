@@ -300,7 +300,9 @@ if [ -n "${SEPARATE:-}" ]; then
     : > "$1/cold.bc"; : > "$1/cold.raw.o"
   }
   export -f cold_one
-  printf '%s\n' '!llvm.module.flags = !{!0}' '!0 = !{i32 1, !"override-stack-alignment", i32 8}' | llvm-as -o "$work/stack8.bc"
+  # (On glibc it is 16 bytes for the whole image: see the end of this file.)
+  stack=8; [ -z "${LIBC_LINK:-}" ] || stack=16
+  printf '%s\n' '!llvm.module.flags = !{!0}' "!0 = !{i32 1, !\"override-stack-alignment\", i32 $stack}" | llvm-as -o "$work/stack8.bc"
   ls -d "$work"/bind/v/* | sed 's|.*/||' | sort > "$work/all"
   sort "$work/bind/started" | comm -13 - "$work/all" > "$work/cold"
   sed "s|^|$work/bind/v/|" "$work/cold" | xargs -r -P "$jobs" -n 1 bash -c 'set -euo pipefail; cold_one "$0"' \
@@ -405,6 +407,20 @@ if [ -n "${SEPARATE:-}" ]; then
   cp "$work/module.started.bc" "$out/module.bc"
 else
   cp "$work/module.bc" "$out/module.bc"
+fi
+# The kernel is compiled for a stack aligned to 8 bytes, and in its link
+# that holds for the programs too. Where the C library is machine code
+# (glibc, LIBC_LINK), that code was compiled for the usual 16 and faults on
+# less. A function can align its own frame (stack16 in the tools), but the
+# arguments of a call are laid out by the rule of the whole link: with an
+# odd number of them on the stack the callee starts 8 bytes off (sshd's
+# getnameinfo, seven arguments). So there the image is linked for 16 bytes
+# throughout, by a flag in this module that overrides the kernel's. The
+# kernel's code is correct either way; it uses a little more stack.
+if [ -n "${LIBC_LINK:-}" ]; then
+  printf '%s\n' '!llvm.module.flags = !{!0}' '!0 = !{i32 4, !"override-stack-alignment", i32 16}' | llvm-as -o "$work/stack16.bc"
+  llvm-link --suppress-warnings "$out/module.bc" "$work/stack16.bc" -o "$work/module.16.bc"
+  mv "$work/module.16.bc" "$out/module.bc"
 fi
 # Names the kernel's symbol table cannot hold (a Go program's) are replaced.
 nixamura elf-names "$work/native.o" "$out/native.o"
