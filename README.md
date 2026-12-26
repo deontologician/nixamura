@@ -1339,7 +1339,9 @@ into the kernel, booted, probed:
 | dnsmasq | answers a DNS query after 7 s | 2026-12-26, this tree |
 | vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | 2026-12-26, this tree |
 | lighttpd | answers over HTTP | 2026-12-26, this tree |
-| unbound, mosquitto, tor, haproxy, chrony | each answers its probe | 2026-12-26, this tree |
+| unbound, mosquitto, tor, haproxy, chrony, knot | each answers its probe | 2026-12-26, this tree |
+| mariadb | builds as shipped (on musl it needs the fixes overlay), but is not projected: its install strips the bitcode from 35 client programs, and two PAM plugins keep debug information that names the compiler | 2026-12-26 |
+| PostgreSQL | does not build: natively nixpkgs builds its JIT plugin, which needs LLVM as a library, and this set has LLVM's tools only | 2026-12-26 |
 | memcached | does not build: cyrus-sasl calls undeclared functions, which nixpkgs lets through for GCC only | 2026-12-26 |
 
 About 630 packages are built by the set for these closures, systemd among
