@@ -110,7 +110,31 @@ let
         if givenCc != null then givenCc else buildPackages.llvmPackages.nixamuraStockClang or baseStdenv.cc;
       stockBintools = if givenBintools != null then givenBintools else stockCc.bintools;
       stock = stockBintools.bintools;
-      ld = sourceLd native "${stock}/bin/${stockCc.targetPrefix}ld.lld";
+      realLld = "${stock}/bin/${stockCc.targetPrefix}ld.lld";
+      # Natively, ld.lld with the check GNU ld makes of a shared
+      # library's undefined names (lld-shlib-undefined.sh says why).
+      ld = sourceLd native (
+        if nativeSet then
+          native.writeTextFile {
+            name = "nixamura-lld-shlib-undefined";
+            executable = true;
+            text = ''
+              #!${native.runtimeShell}
+              PATH=${
+                native.lib.makeBinPath [
+                  native.llvmPackages.llvm
+                  native.coreutils
+                  native.gnugrep
+                  native.gnused
+                ]
+              }
+              lld=${realLld}
+            ''
+            + builtins.readFile ./lld-shlib-undefined.sh;
+          }
+        else
+          realLld
+      );
       # Under the stock name and attributes: packages decide things by them
       # (the version of lld, whether the tools are LLVM's).
       unwrapped = native.runCommand stock.name { passthru = stock.passthru or { }; } (''
@@ -135,6 +159,18 @@ let
         # assembly and has no bitcode whoever assembles it.) kexec-tools'
         # configure script stops without `as`.
         ln -s ${native.binutils-unwrapped}/bin/as $out/bin/as
+        # A plain `strip` takes out everything the loader does not read,
+        # the bitcode with it: mariadb's install strips its client
+        # programs that way, and they were then machine code only. (The
+        # standard environment's own strip step takes debug information
+        # alone.) Every strip of this set keeps the two sections.
+        for name in strip llvm-strip; do
+          real=$(readlink -f $out/bin/$name)
+          rm $out/bin/$name
+          printf '%s\n' '#!${native.runtimeShell}' \
+            "exec -a $name $real --keep-section=.nxm_bitcode --keep-section=.nxm_native \"\$@\"" > $out/bin/$name
+          chmod +x $out/bin/$name
+        done
       '');
       bintools = stockBintools.override { bintools = unwrapped; };
       # A compiler wrapper with this set's linker and bitcode in every object.
@@ -247,6 +283,17 @@ let
                 "-flto"
                 "-ffat-lto-objects"
                 "-Wno-error=sign-compare"
+              ]
+              # nixpkgs builds this set's packages as it builds them for
+              # GCC and libstdc++, and where it allows GCC something it
+              # does not think to allow clang: a call of an undeclared
+              # function, which nixpkgs makes a warning again for GCC
+              # package by package (cyrus-sasl), and the parts of the C++
+              # library that C++17 removed and libstdc++ still has
+              # (clucene's std::binary_function).
+              ++ lib.optionals nativeSet [
+                "-Wno-error=implicit-function-declaration"
+                "-D_LIBCPP_ENABLE_CXX17_REMOVED_FEATURES"
               ];
               cc-ldflags =
                 map (builtins.replaceStrings [ "${stockUnwind}" ] [ "${libunwind}" ]) (
@@ -260,6 +307,13 @@ let
                 # would load GCC's at run time.
                 ++ lib.optionals nativeSet [
                   "-lunwind"
+                  # No debug information in what is linked. It names the
+                  # compiler's and the C library's header directories, and
+                  # a file that the standard environment's strip step does
+                  # not reach (openntpd's programs, mariadb's PAM plugins
+                  # under share/) then keeps the whole toolchain in its
+                  # closure, none of which has bitcode.
+                  "-Wl,--strip-debug"
                   # GCC's names for what compiler-rt and the unwinder
                   # provide, for a build that names -lgcc or -lgcc_s itself
                   # (graphite2). nixpkgs patches such a package where the
