@@ -26,6 +26,18 @@ _dl_relocate_static_pie:
 	.size	_fini, . - _fini
 	.size	_dl_relocate_static_pie, . - _dl_relocate_static_pie
 
+	/*
+	 * glibc as a shared library exports this for a program that must not
+	 * ask the name service cache daemon (systemd's own name lookups call
+	 * it). The static library, which is what an image links, never asks
+	 * that daemon and has no such function: there is nothing to disable.
+	 */
+	.globl	__nss_disable_nscd
+	.type	__nss_disable_nscd, @function
+__nss_disable_nscd:
+	ret
+	.size	__nss_disable_nscd, . - __nss_disable_nscd
+
 	.section .rodata.nxm_init, "a", @progbits
 	.balign	8
 	.globl	__init_array_start
