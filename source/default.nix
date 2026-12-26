@@ -313,7 +313,7 @@ let
                   # not reach (openntpd's programs, mariadb's PAM plugins
                   # under share/) then keeps the whole toolchain in its
                   # closure, none of which has bitcode.
-                  "-Wl,--strip-debug"
+                  "--strip-debug"
                   # GCC's names for what compiler-rt and the unwinder
                   # provide, for a build that names -lgcc or -lgcc_s itself
                   # (graphite2). nixpkgs patches such a package where the
