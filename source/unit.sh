@@ -352,6 +352,16 @@ case "$kind" in
     ;;
 esac
 
+# A function a file picks an implementation of when it is loaded (an ifunc:
+# rsync's checksums, one per instruction set) is the loader's to resolve,
+# and an image has no loader. LLVM has the pass for a target without them:
+# a constructor calls each resolver once and stores what it returns, and
+# the calls go through that. Its constructor has no name; it is given one.
+if llvm-dis -o - "$work/unit.bc" | grep -E -c '^@[^ ]+ = ([a-z_]+ )*ifunc ' > /dev/null; then
+  opt -passes=lower-ifunc,name-anon-globals "$work/unit.bc" -o "$work/unit.ifunc.bc"
+  mv "$work/unit.ifunc.bc" "$work/unit.bc"
+fi
+
 # A file's names that are not in its dynamic symbol table are its own: its
 # link bound every use of them inside the file, and the loader never lets
 # another file's definition stand in. So the module is reduced to what the
