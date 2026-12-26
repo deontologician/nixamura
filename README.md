@@ -1336,9 +1336,11 @@ into the kernel, booted, probed:
 | openssh (251 programs with systemd's) | answers with its banner | 2026-12-26, this tree |
 | redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-26, this tree |
 | `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-26, this tree |
-| dnsmasq | answers a DNS query after 7 s | same |
-| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | same |
-| lighttpd | answers over HTTP | same |
+| dnsmasq | answers a DNS query after 7 s | 2026-12-26, this tree |
+| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | 2026-12-26, this tree |
+| lighttpd | answers over HTTP | 2026-12-26, this tree |
+| unbound, mosquitto, tor, haproxy, chrony | each answers its probe | 2026-12-26, this tree |
+| memcached | does not build: cyrus-sasl calls undeclared functions, which nixpkgs lets through for GCC only | 2026-12-26 |
 
 About 630 packages are built by the set for these closures, systemd among
 them, with none failing on the last pass. endlessh, which does not
