@@ -456,9 +456,12 @@ let
                 ln -s ${stock.lib.getBin p}/bin $out/bin
               ''
               # (The Rust compiler's definition asks this attribute for a
-              # variant of LLVM, and gets the stock one's.)
+              # variant of LLVM, and gets the stock one's. A package that
+              # names LLVM's library or headers outright, as PostgreSQL
+              # does to keep them out of what it installs, gets the stock
+              # ones too.)
               // {
-                inherit (p) override overrideAttrs;
+                inherit (p) override overrideAttrs lib dev;
               };
           in
           stock.llvmPackages
