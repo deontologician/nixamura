@@ -1262,25 +1262,50 @@ cross set. LLVM, GCC, Go and Rust are not built again, and sources are
 fetched by the stock set.
 
 The toolchain is arranged as in the cross sets (libc++, compiler-rt,
-LLVM's unwinder, lld), which took four corrections to what nixpkgs gives
-a native clang, each found by the first closure projected:
+LLVM's unwinder, lld). That took eight corrections to what nixpkgs gives
+a native clang. Each was found by a build or a projection that failed,
+and each is made once for the whole set:
 
-- nixpkgs' standard environment hands the package set the bash,
-  coreutils, grep and so on that it was itself made from, which are
+- **Base tools.** nixpkgs' standard environment hands the package set the
+  bash, coreutils, grep and so on that it was itself made from, which are
   GCC's and carry no bitcode. They are built again here.
-- A native C program is linked against the unwinder only if it uses it,
-  and the C library linked into the image with it does. Every program is
-  linked against it, as in the cross sets.
-- libc++ is built on GCC's runtime library unless the platform says
+- **The unwinder.** A native C program is linked against it only if it
+  uses it, and the C library linked into the image with it does. Every
+  program is linked against it, as in the cross sets.
+- **libc++** is built on GCC's runtime library unless the platform says
   useLLVM; its definition is shown a platform that does.
-- The stock wrapper puts GCC's library directories on every link, where
-  a link naming `libatomic` then finds GCC's. They are taken off.
+- **GCC's library directories** are on every link the stock wrapper makes,
+  where a link naming `libatomic` then finds GCC's. They are taken off.
+- **`windres`.** LLVM's tools include a Windows resource compiler under
+  that plain name, and boost's build tool takes its presence to mean a
+  Windows target. It is left out.
+- **`as`.** LLVM has an assembler only inside clang, and kexec-tools'
+  configure script stops without the command. The stock GNU one is there.
+- **`-lgcc`.** graphite2 names GCC's runtime libraries itself. Those names
+  lead to compiler-rt and LLVM's unwinder.
+- **`gcc` and `g++`.** systemd's build runs `gcc` by name. The names lead
+  to this compiler, unless the build brings a GCC of its own (glibc's
+  locale tools do), which then gets them.
 
-`checks.source-shell-native` passes (2026-12-25): bash and coreutils
-from this set linked into the kernel, booted, the test script run.
-endlessh, which does not compile in the cross set for want of a plain
-`cc`, compiles here as shipped. No service module has been booted from
-this set yet.
+Two packages come from the stock set by name, as the compilers do:
+`bpftools` and `systemtap-sdt`. Both only run while systemd and glib are
+built, leave nothing in what is built, and are written for GCC alone.
+That is a list of two package names in the set's definition, and the one
+place it has one.
+
+Results on this set (2026-12-25 and 26, each built as nixpkgs ships it,
+every program linked into the kernel, booted, probed):
+
+| | Result |
+| --- | --- |
+| `checks.source-shell-native` (bash, coreutils, a test script) | passes |
+| dnsmasq | answers a DNS query after 7 s |
+| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay |
+| lighttpd | answers over HTTP |
+
+About 600 packages were built by the set for these four closures, systemd
+among them, with none failing on the last pass. endlessh, which does not
+compile in the cross set for want of a plain `cc`, compiles here.
 
 None of these nine has been linked into an image or booted. mariadb's
 build stopped at jemalloc, whose configure script links a test program
