@@ -13,7 +13,7 @@ work=$(mktemp -d)
 console=$work/console.log
 
 "$qemu" \
-  -machine pc,accel=kvm:tcg -cpu max -m 1024 \
+  -machine pc,accel=kvm:tcg -cpu max -m "${MEM:-1024}" \
   -nodefaults -no-reboot -display none \
   -serial "file:$console" \
   -kernel "$image" \

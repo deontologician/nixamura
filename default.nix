@@ -586,7 +586,11 @@ in
         pkgs.qemu_kvm
         pkgs.redis
       ];
-    } "bash ${./tests/redis-test.sh} ${redisSourceNative.image}/bzImage | tee $out";
+    }
+      # (Natively redis is linked against systemd's library, and all of
+      # systemd's programs come into the closure with it: a 210 MB image,
+      # more than a 1 GB machine can unpack.)
+      "MEM=4096 bash ${./tests/redis-test.sh} ${redisSourceNative.image}/bzImage | tee $out";
     postgresql = pkgs.runCommand "nixamura-postgresql-source-native-test" {
       nativeBuildInputs = [
         pkgs.qemu_kvm

@@ -1243,6 +1243,28 @@ pub fn no_wide_strlen(ir: &str) -> String {
     out
 }
 
+/// The kernel keeps its stack aligned to 8 bytes, and in its link that is
+/// how every function is compiled, a program's included. That is sound
+/// where everything a program calls is compiled the same way. On glibc it
+/// is not: the C library is machine code that GCC compiled for the usual
+/// 16 bytes, and it stores to its stack with instructions that fault on
+/// anything less (redis ended in `__pthread_attr_copy`). So there every
+/// function of a program aligns its own frame to 16 bytes, which also
+/// aligns the calls it makes. The attribute is added to every attribute
+/// group; a function with no group at all is not covered.
+pub fn stack16(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        match line.strip_prefix("attributes #").and_then(|rest| rest.split_once(" = { ")) {
+            Some((n, rest)) if !rest.contains("alignstack") => {
+                out.push_str(&format!("attributes #{n} = {{ alignstack=16 {rest}"));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// A module compiled as position-independent code says so in its flags, and
 /// in the kernel's relocatable link the flags decide how everything in the
 /// link is compiled. The program is at a fixed address like the rest.
@@ -1320,6 +1342,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let ir = code_in_the_text(&ir);
             let ir = no_retpolines(&ir);
             let ir = no_wide_strlen(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)));
+            // LIBC_LINK is set where the C library is machine code (glibc).
+            let ir = if std::env::var_os("LIBC_LINK").is_some() { stack16(&ir) } else { ir };
             let ir = libcalls(&ir, &defined_names(&ir))?;
             let ir = dso_handle(&ir);
             if let Some(file) = opt.get("--kinds") {
@@ -1716,6 +1740,15 @@ mod tests {
         let out = no_retpolines(ir);
         assert!(out.contains("attributes #0 = { \"target-features\"=\"+cx8,+sse2\" }\n"));
         assert!(out.contains("attributes #1 = { \"target-features\"=\"\" }\n"));
+    }
+
+    #[test]
+    fn stack16_adds_to_every_group_once() {
+        let ir = "define void @f() #0 {\n}\nattributes #0 = { nounwind }\nattributes #1 = { alignstack=32 cold }\n";
+        let out = stack16(ir);
+        assert!(out.contains("attributes #0 = { alignstack=16 nounwind }"));
+        assert!(out.contains("attributes #1 = { alignstack=32 cold }"));
+        assert_eq!(stack16(&out), out);
     }
 
     #[test]
