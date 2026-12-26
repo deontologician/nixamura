@@ -440,13 +440,75 @@ let
           clang = final.stdenv.cc;
         };
       };
+  # The native set is made in two steps, as nixpkgs makes its own. The
+  # standard environment above still runs builds with the stock shell and
+  # tools, and a script a package installs gets its `#!` line from them
+  # (jemalloc's jemalloc.sh), which would bring the stock bash, without
+  # bitcode, into a closure. The first step builds the shell and the
+  # basic tools; the second step's standard environment runs builds with
+  # those, and they are the set's own.
+  firstStep = import nixpkgs {
+    localSystem = system;
+    overlays = [ nativeOverlay ];
+    config = config // {
+      inherit replaceStdenv;
+    };
+  };
+  ownTools = (import "${nixpkgs}/lib").genAttrs [
+    "bash"
+    "bashNonInteractive"
+    "coreutils"
+    "findutils"
+    "diffutils"
+    "gnused"
+    "gnugrep"
+    "gawk"
+    "gnutar"
+    "gzip"
+    "bzip2"
+    "gnumake"
+    "gnupatch"
+    "xz"
+    "file"
+    "attr"
+    "acl"
+    "zlib"
+    "libunistring"
+    "libidn2"
+    "pcre2"
+  ] (name: firstStep.${name});
+  replaceStdenvAgain =
+    { pkgs }:
+    (firstStep.stdenv.override (old: {
+      shell = "${ownTools.bashNonInteractive}/bin/bash";
+      initialPath = with ownTools; [
+        coreutils
+        findutils
+        diffutils
+        gnused
+        gnugrep
+        gawk
+        gnutar
+        gzip
+        bzip2
+        gnumake
+        bashNonInteractive
+        gnupatch
+        xz
+        file
+      ];
+      overrides = self: super: (old.overrides self super) // ownTools;
+    }))
+    // {
+      nixamuraStock = pkgs;
+    };
 in
 if nativeSet then
   import nixpkgs {
     localSystem = system;
     overlays = [ nativeOverlay ];
     config = config // {
-      inherit replaceStdenv;
+      replaceStdenv = replaceStdenvAgain;
     };
   }
 else
