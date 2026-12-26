@@ -1344,8 +1344,37 @@ into the kernel, booted, probed:
 | PostgreSQL | does not build: natively nixpkgs builds its JIT plugin, which needs LLVM as a library, and this set has LLVM's tools only | 2026-12-26 |
 | memcached | does not build: cyrus-sasl calls undeclared functions, which nixpkgs lets through for GCC only | 2026-12-26 |
 
+A wider pass (`tests/accept/accept.nix` with `libc = "gnu"` and `native =
+true`: compile the closure and project it, without the kernel link) went
+over 26 more stock modules before the disk ran short. Fourteen compiled
+and projected as shipped: endlessh, tinyproxy, iperf, cron, radvd, ngircd,
+privoxy, sslh, stubby, atftpd, monit, bird, icecast, nginx. The other
+twelve named seven causes, and the table's three failures share them:
+
+| Cause | Modules | What was done |
+| --- | --- | --- |
+| a call of an undeclared function is an error for clang; nixpkgs relaxes it for GCC | memcached, postfix, dovecot, squid, httpd (all through cyrus-sasl) | a warning in this set, as for GCC |
+| what links keeps debug information that names the compiler's directories, so the toolchain is in the closure | openntpd, ntpd, bind, mariadb | nothing this set links carries debug information |
+| a plain `strip` at install removes the bitcode | mariadb | the set's `strip` keeps the two sections |
+| ld.lld accepts a shared library whose undefined names nothing on the line defines, where GNU ld refuses; configure then picks a library that cannot load | atd (libfl without `yylex`) | the set's linker makes GNU ld's check (`source/lld-shlib-undefined.sh`) |
+| C++17 took `std::binary_function` out and libstdc++ keeps it | dovecot (clucene) | libc++ is asked to keep what C++17 removed |
+| an ifunc, which a loader resolves | rsyncd | lowered to a constructor and indirect calls when a unit is prepared (every set) |
+| glibc loads its unwinder by name; a program linked `--as-needed` has none | opensmtpd | the binder gives such a program the closure's unwinder; opensmtpd's closure projects with it |
+| a comdat named only by its definition lost its name in the bind rename | i2pd | the name is written out first (every set) |
+| the manual needs pandoc, and the set would build GHC | pgbouncer | Haskell comes from the stock set, as the other compilers |
+
+kea and frr are not fixed. kea does not compile against boost 1.87 with
+clang 21 (an enum value outside its range in a constant expression, which
+clang makes an error and GCC does not). frr asks for the libunwind of
+nongnu.org and finds LLVM's of the same name on the link line. murmur,
+transmission, zabbix-agent, rspamd and samba were not reached.
+
+The five corrections to the set itself rebuild every package in it. That
+rebuild is running as this is written, and the table above is from the
+set before it: nothing in it has been rerun yet.
+
 About 630 packages are built by the set for these closures, systemd among
-them, with none failing on the last pass. endlessh, which does not
+them, with none failing on the last pass before those corrections. endlessh, which does not
 compile in the cross set for want of a plain `cc`, compiles here.
 
 None of these nine has been linked into an image or booted. mariadb's
