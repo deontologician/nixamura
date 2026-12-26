@@ -150,6 +150,9 @@ struct Binder {
     libc: usize,
     dl: usize,
     allocator: Option<usize>,
+    /// The unwinder a program gets that was not linked against one, where
+    /// the C library itself needs one (glibc).
+    unwinder: Option<usize>,
     sigs: Vec<Sig>,
     sig_ids: HashMap<Sig, usize>,
     scopes: HashMap<Vec<usize>, std::rc::Rc<Scope>>,
@@ -371,6 +374,18 @@ impl Binder {
             order.push(self.dl);
             first.push(self.dl);
         }
+        // glibc unwinds (thread cancellation, backtrace) with a library it
+        // loads by name when it first needs it. In an image, which loads
+        // nothing, a program whose own link left the unwinder out (a build
+        // that passes --as-needed drops what it does not call) is given
+        // the set's, after everything it does have.
+        if let Some(unwinder) = self.unwinder {
+            let has = |binder: &Binder, name: &str| binder.names.ids.get(name).map_or(false, |id| order.iter().any(|u| binder.units[*u].exports.contains(id)));
+            if !order.contains(&unwinder) && !has(self, "_Unwind_Backtrace") {
+                order.push(unwinder);
+                first.push(unwinder);
+            }
+        }
         order.push(self.libc);
         let global: HashSet<usize> = order.iter().copied().collect();
         let mut start = first;
@@ -510,7 +525,7 @@ impl Binder {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] [--linked <file>] --plugins <file> --out <dir>";
+    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] [--unwinder <file>] [--linked <file>] --plugins <file> --out <dir>";
     let mut opt: HashMap<&str, &str> = HashMap::new();
     for pair in args.chunks(2) {
         match pair {
@@ -540,6 +555,27 @@ pub fn main(args: &[String]) -> Result<(), String> {
         Some(path) => Some(*by_path.get(*path).ok_or_else(|| format!("the allocator {path} was not projected"))?),
         None => None,
     };
+    let unwinder = match opt.get("--unwinder") {
+        Some(path) => Some(*by_path.get(*path).ok_or_else(|| format!("the unwinder {path} was not projected"))?),
+        None => None,
+    };
+    if let Some(unwinder) = unwinder {
+        if units[unwinder].opaque {
+            return Err(format!("the unwinder {} carries no bitcode", units[unwinder].path));
+        }
+    }
+    // Not named: where the C library needs one, the closure's own (the
+    // library with bitcode that exports the unwinder's interface; the
+    // first by path, should there be two).
+    let unwinder = unwinder.or_else(|| {
+        let id = *names.ids.get("_Unwind_Backtrace")?;
+        if !units[libc].undef.iter().any(|(name, _)| *name == id) {
+            return None;
+        }
+        (0..units.len())
+            .filter(|unit| *unit != libc && !units[*unit].opaque && units[*unit].exports.contains(&id))
+            .min_by(|a, b| units[*a].path.cmp(&units[*b].path))
+    });
     if let Some(allocator) = allocator {
         if units[allocator].opaque {
             return Err(format!("the allocator {} carries no bitcode", units[allocator].path));
@@ -560,6 +596,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         libc,
         dl,
         allocator,
+        unwinder,
         sigs: Vec::new(),
         sig_ids: HashMap::new(),
         scopes: HashMap::new(),
