@@ -1369,9 +1369,26 @@ clang makes an error and GCC does not). frr asks for the libunwind of
 nongnu.org and finds LLVM's of the same name on the link line. murmur,
 transmission, zabbix-agent, rspamd and samba were not reached.
 
-The four corrections to the set itself rebuild every package in it. That
-rebuild is running as this is written, and the table above is from the
-set before it: nothing in it has been rerun yet.
+The four corrections to the set itself rebuild every package in it. On
+the set rebuilt with them (2026-12-27), no package failed, and:
+
+- atd, openntpd, rsyncd, pgbouncer, opensmtpd, bind and i2pd, which had
+  failed, compile and project as shipped.
+- The shell check, dnsmasq, openssh, vsftpd, lighttpd and redis were
+  linked into the kernel, booted and probed again, and pass.
+- mariadb's client programs kept their bitcode and its PAM plugins no
+  longer name the compiler. It was then refused for the stock coreutils,
+  and ntpd for compiler-rt's sanitizer runtimes, both through perl, which
+  records what its build saw: where `pwd`, `ln` and `uname` were found,
+  and the compiler's include path. The compiler wrapper put the coreutils
+  it was made with ahead of the set's on every build's PATH, and listed
+  compiler-rt among its packages for the sake of its headers.
+
+Two more corrections followed, both to the wrapper and so two more
+rebuilds: the second step's wrapper is made with the set's own coreutils,
+and natively it is given compiler-rt's headers alone. The second of those
+rebuilds is running as this is written; the results above are from before
+it, and the table further up from before all six.
 
 About 630 packages are built by the set for these closures, systemd among
 them, with none failing on the last pass before those corrections. endlessh, which does not
