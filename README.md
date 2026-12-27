@@ -1333,16 +1333,23 @@ into the kernel, booted, probed:
 
 | | Result | On |
 | --- | --- | --- |
-| openssh (251 programs with systemd's) | answers with its banner | 2026-12-26, this tree |
-| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-26, this tree |
-| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-26, this tree |
-| dnsmasq | answers a DNS query after 7 s | 2026-12-26, this tree |
-| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | 2026-12-26, this tree |
-| lighttpd | answers over HTTP | 2026-12-26, this tree |
-| unbound, mosquitto, tor, haproxy, chrony, knot | each answers its probe | 2026-12-26, this tree |
-| mariadb | builds as shipped (on musl it needs the fixes overlay), but is not projected: its install strips the bitcode from 35 client programs, and two PAM plugins keep debug information that names the compiler | 2026-12-26 |
-| PostgreSQL | does not build: natively nixpkgs builds its JIT plugin, which needs LLVM as a library, and this set has LLVM's tools only | 2026-12-26 |
-| memcached | does not build: cyrus-sasl calls undeclared functions, which nixpkgs lets through for GCC only | 2026-12-26 |
+| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-27, this tree |
+| dnsmasq | answers a DNS query after 7 s | 2026-12-27, this tree |
+| openssh (251 programs with systemd's) | answers with its banner | 2026-12-27, this tree |
+| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | 2026-12-27, this tree |
+| lighttpd | answers over HTTP after 7 s | 2026-12-27, this tree |
+| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-27, this tree |
+| unbound | answers a DNS query after 31 s | 2026-12-27, this tree |
+| mosquitto | answers an MQTT connect after 12 s | 2026-12-27, this tree |
+| tor | answers after 19 s | 2026-12-27, this tree |
+| haproxy | answers over HTTP after 7 s | 2026-12-27, this tree |
+| chrony | answers an NTP query after 6 s | 2026-12-27, this tree |
+| knot | passed on the set before the corrections below; its rerun was still building when this was written | 2026-12-26 |
+| mariadb | builds as shipped (on musl it needs the fixes overlay) and its 315 programs pass every check of the projection; merging their bitcode was then killed for lack of memory on this 15 GB machine, as on musl. Not tried on a larger one | 2026-12-27, this tree |
+| PostgreSQL | does not build: natively nixpkgs builds its JIT plugin, which needs LLVM as a library, and this set has LLVM's tools only. Not rerun on this tree | 2026-12-26 |
+| memcached | does not build without the fixes overlay: cyrus-sasl calls undeclared functions, which nixpkgs lets through for GCC only | 2026-12-27, this tree |
+
+"This tree" is the set with the six corrections described below.
 
 A wider pass (`tests/accept/accept.nix` with `libc = "gnu"` and `native =
 true`: compile the closure and project it, without the kernel link) went
@@ -1393,10 +1400,9 @@ pass was run again over 22 modules: ntpd, atd, openntpd, rsyncd,
 pgbouncer, opensmtpd, bind and i2pd, which had failed, and endlessh,
 tinyproxy, iperf, cron, radvd, ngircd, privoxy, sslh, stubby, atftpd,
 monit, bird, icecast and nginx. All 22 compile and project as nixpkgs
-ships them. That pass stops before the kernel link: none of the 22 has
-been booted. The boots of the modules in the table further up, mariadb
-among them, are running on this set as this is written, and the table is
-still from before the six corrections.
+ships them. That pass stops before the kernel link: of the 22 only
+those in the table further up have been booted. The table is from this
+set.
 
 About 630 packages are built by the set for these closures, systemd among
 them, with none failing on the last pass before those corrections. endlessh, which does not
