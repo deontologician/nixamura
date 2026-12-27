@@ -277,7 +277,24 @@ let
           in
           lib.optionalAttrs (stockUnwind != null && (old.libcxx or null) != null) {
             inherit libcxx;
-            extraPackages = map (p: if isUnwind p then libunwind else p) old.extraPackages;
+            # compiler-rt is among these for its headers (sanitizer/*.h),
+            # and a build that records the compiler's include path (perl's
+            # Config) then names its dev output, which leads to the
+            # sanitizer runtimes: shared libraries without bitcode in
+            # every closure with perl in it. Natively the headers are
+            # given alone.
+            extraPackages = map (
+              p:
+              if isUnwind p then
+                libunwind
+              else if nativeSet && lib.hasPrefix "compiler-rt" (lib.getName p) then
+                buildPackages.runCommand "compiler-rt-headers-${lib.getVersion p}" { } ''
+                  mkdir -p $out
+                  cp -rL ${lib.getDev p}/include $out/include
+                ''
+              else
+                p
+            ) old.extraPackages;
             nixSupport = (old.nixSupport or { }) // {
               cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
                 "-flto"
