@@ -580,6 +580,13 @@ let
     { pkgs }:
     (firstStep.stdenv.override (old: {
       shell = "${ownTools.bashNonInteractive}/bin/bash";
+      # The compiler wrapper puts the coreutils it was made with on every
+      # build's PATH, ahead of the tools above, and a build that records
+      # where it found `pwd` or `ln` (perl's does, in Cwd.pm and its
+      # Config) then names the stock coreutils, which has no bitcode.
+      cc = old.cc.override {
+        inherit (ownTools) coreutils gnugrep;
+      };
       initialPath = with ownTools; [
         coreutils
         findutils
