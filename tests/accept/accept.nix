@@ -11,7 +11,7 @@
 #
 #   nix-build $(nix-instantiate --eval --read-write-mode --raw tests/accept/accept.nix \
 #     --argstr name squid --argstr libc gnu -A projected) --no-out-link
-{ name, form ? "source", libc ? "musl", native ? false }:
+{ name, form ? "source", libc ? "musl", native ? false, fixes ? false }:
 let
   repo = ../..;
   lock = (builtins.fromJSON (builtins.readFile (repo + "/flake.lock"))).nodes.nixpkgs.locked;
@@ -46,6 +46,8 @@ let
     nixamura.level = 0;
     nixamura.sourceLibc = libc;
     nixamura.sourceNative = native;
+    # The opt-in corrections to nixpkgs (nix/nixpkgs-fixes.nix).
+    nixpkgs.overlays = lib.optional fixes (import ../../nix/nixpkgs-fixes.nix);
   };
   modules = [ base module { nixamura.services = roots; } ] ++ extra;
   needed = (evalNixos modules).config.system.build.nixamura.assumptionIds;
