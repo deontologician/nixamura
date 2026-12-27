@@ -1386,9 +1386,17 @@ the set rebuilt with them (2026-12-27), no package failed, and:
 
 Two more corrections followed, both to the wrapper and so two more
 rebuilds: the second step's wrapper is made with the set's own coreutils,
-and natively it is given compiler-rt's headers alone. The second of those
-rebuilds is running as this is written; the results above are from before
-it, and the table further up from before all six.
+and natively it is given compiler-rt's headers alone.
+
+On the set with all six (2026-12-27), no package failed, and the wider
+pass was run again over 22 modules: ntpd, atd, openntpd, rsyncd,
+pgbouncer, opensmtpd, bind and i2pd, which had failed, and endlessh,
+tinyproxy, iperf, cron, radvd, ngircd, privoxy, sslh, stubby, atftpd,
+monit, bird, icecast and nginx. All 22 compile and project as nixpkgs
+ships them. That pass stops before the kernel link: none of the 22 has
+been booted. The boots of the modules in the table further up, mariadb
+among them, are running on this set as this is written, and the table is
+still from before the six corrections.
 
 About 630 packages are built by the set for these closures, systemd among
 them, with none failing on the last pass before those corrections. endlessh, which does not
