@@ -1353,7 +1353,7 @@ fourteen gave the causes below, which the table's three failures share:
 
 | Cause | Modules | What was done |
 | --- | --- | --- |
-| a call of an undeclared function is an error for clang; nixpkgs relaxes it for GCC | memcached, postfix, dovecot, squid, httpd (all through cyrus-sasl) | a warning in this set, as for GCC |
+| a call of an undeclared function is an error for clang; nixpkgs relaxes it for GCC | memcached, postfix, dovecot, squid, httpd (all through cyrus-sasl) | nothing: made a warning for the whole set, it turned configure tests for a declaration into a yes (unbound then called a function glibc lacks), so it was taken out again |
 | what links keeps debug information that names the compiler's directories, so the toolchain is in the closure | openntpd, bind, mariadb, and probably ntpd (a stock library in its closure; not traced to the file) | nothing this set links carries debug information |
 | a plain `strip` at install removes the bitcode | mariadb | the set's `strip` keeps the two sections |
 | ld.lld accepts a shared library whose undefined names nothing on the line defines, where GNU ld refuses; configure then picks a library that cannot load | atd (libfl without `yylex`) | the set's linker makes GNU ld's check (`source/lld-shlib-undefined.sh`) |
@@ -1369,7 +1369,7 @@ clang makes an error and GCC does not). frr asks for the libunwind of
 nongnu.org and finds LLVM's of the same name on the link line. murmur,
 transmission, zabbix-agent, rspamd and samba were not reached.
 
-The five corrections to the set itself rebuild every package in it. That
+The four corrections to the set itself rebuild every package in it. That
 rebuild is running as this is written, and the table above is from the
 set before it: nothing in it has been rerun yet.
 

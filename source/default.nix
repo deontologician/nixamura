@@ -285,14 +285,17 @@ let
                 "-Wno-error=sign-compare"
               ]
               # nixpkgs builds this set's packages as it builds them for
-              # GCC and libstdc++, and where it allows GCC something it
-              # does not think to allow clang: a call of an undeclared
-              # function, which nixpkgs makes a warning again for GCC
-              # package by package (cyrus-sasl), and the parts of the C++
-              # library that C++17 removed and libstdc++ still has
-              # (clucene's std::binary_function).
+              # GCC and libstdc++, which still has the parts of the C++
+              # library that C++17 removed (clucene's
+              # std::binary_function). libc++ keeps them when asked.
+              #
+              # Not relaxed here: a call of an undeclared function, an
+              # error for clang, which nixpkgs makes a warning for GCC in
+              # the packages that need it (cyrus-sasl). Set-wide it turns
+              # every configure test for a function's declaration into a
+              # yes: unbound then called pthread_set_name_np, which glibc
+              # does not have.
               ++ lib.optionals nativeSet [
-                "-Wno-error=implicit-function-declaration"
                 "-D_LIBCPP_ENABLE_CXX17_REMOVED_FEATURES"
               ];
               cc-ldflags =
