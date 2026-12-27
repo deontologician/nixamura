@@ -19,6 +19,17 @@ let
     });
 in
 {
+  # Calls time() and clock() without their headers. nixpkgs makes that a
+  # warning again where the compiler is GCC and not where it is clang, so
+  # this is for the source-form sets on glibc, where it fails. (Not done
+  # for a whole set: there it also answers yes to every configure test
+  # for a declaration.)
+  cyrus_sasl =
+    if (final.nixamuraSourceForm or false) && final.stdenv.cc.isClang && final.stdenv.hostPlatform.isGnu then
+      addCflags "-Wno-error=implicit-function-declaration" prev.cyrus_sasl
+    else
+      prev.cyrus_sasl;
+
   # The Makefile adds a directory of stand-in headers with -idirafter. The
   # compiler wrapper names the C library's headers the same way and later,
   # so the empty stand-ins for sys/sendfile.h and sys/prctl.h were found
