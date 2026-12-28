@@ -1344,7 +1344,7 @@ into the kernel, booted, probed:
 | tor | answers after 19 s | 2026-12-27, this tree |
 | haproxy | answers over HTTP after 7 s | 2026-12-27, this tree |
 | chrony | answers an NTP query after 6 s | 2026-12-27, this tree |
-| knot | passed on the set before the corrections below; its rerun was still building when this was written | 2026-12-26 |
+| knot | answers a DNS query after 12 s | 2026-12-28, this tree |
 | mariadb | builds as shipped (on musl it needs the fixes overlay) and its 315 programs pass every check of the projection; merging their bitcode was then killed for lack of memory on this 15 GB machine, as on musl. Not tried on a larger one | 2026-12-27, this tree |
 | PostgreSQL | does not build: natively nixpkgs builds its JIT plugin, which needs LLVM as a library, and this set has LLVM's tools only. Not rerun on this tree | 2026-12-26 |
 | memcached | does not build without the fixes overlay: cyrus-sasl calls undeclared functions, which nixpkgs lets through for GCC only | 2026-12-27, this tree |
