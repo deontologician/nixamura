@@ -1415,8 +1415,14 @@ times in it are from the day before). Compile and project only:
   merging the bitcode is killed for memory on 15 GB. samba's closure is
   381 programs in 7,429 bound copies of 1,013 files, frr's 136 programs
   in 5,218 copies of 513 files; openssh's 251 programs take 1,021 copies.
-  Why these two closures share so few copies between programs has not
-  been looked into.
+  The binder now says where copies go (`source-bind: N copies of ...`).
+  In frr's closure the C library is bound 26 ways: programs carry their
+  own definitions of names it also exports and reaches through the
+  loader (gnulib's `obstack_alloc_failed_handler` is the first it
+  names), so the library gives way differently from program to program,
+  as it would in a process, and every file that calls it is copied once
+  per way. One copy of the code with the overridden variable reached per
+  process would end that; it is not built.
 - rspamd: vectorscan builds, doctest does not.
 
 The others are a package's own flags or sources against clang 21
