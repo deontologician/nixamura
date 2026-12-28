@@ -108,6 +108,91 @@ fn asm_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')
 }
 
+/// The words of a line's assembly text, with where each starts in the line.
+fn asm_words(line: &str) -> Vec<(usize, &str)> {
+    let Some((start, end)) = asm_text(line) else { return Vec::new() };
+    let bytes = line.as_bytes();
+    let mut words = Vec::new();
+    let mut i = start;
+    while i < end {
+        // An escape (\0A, \09, \22) is two hex digits, never a name.
+        if bytes[i] == b'\\' {
+            i = (i + 3).min(end);
+        } else if asm_word_byte(bytes[i]) {
+            let len = bytes[i..end].iter().take_while(|&&b| asm_word_byte(b)).count();
+            words.push((i, &line[i..i + len]));
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    words
+}
+
+/// Names assembly mentions that the module defines for itself alone
+/// (`internal`). In an object file the two are one symbol; in a link of
+/// many modules' bitcode the compiler may rename the definition and the
+/// assembly's text would not follow (FRR's note about its `xref_array`
+/// section names the section's two bounds, which `section_bounds` defines).
+/// Here the definition becomes a hidden one under the copy's prefix, and
+/// every mention of it, in code and in assembly, is of that name. With an
+/// empty prefix nothing is changed and the names are only listed.
+pub fn asm_own(ir: &str, with: &str) -> (String, Vec<String>) {
+    let mut mentioned: BTreeSet<&str> = BTreeSet::new();
+    for line in ir.lines() {
+        mentioned.extend(asm_words(line).into_iter().map(|(_, word)| word));
+    }
+    if mentioned.is_empty() {
+        return (ir.to_string(), Vec::new());
+    }
+    let own: BTreeSet<&str> = ir
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.strip_prefix('@')?.split_once(" = ")?;
+            (value.starts_with("internal ") && mentioned.contains(name)).then_some(name)
+        })
+        .collect();
+    let names: Vec<String> = own.iter().map(|name| name.to_string()).collect();
+    if own.is_empty() || with.is_empty() {
+        return (ir.to_string(), names);
+    }
+    let mut out = String::with_capacity(ir.len() + 64 * own.len());
+    for line in ir.split_inclusive('\n') {
+        let words = asm_words(line);
+        // The definition itself: no longer the module's alone.
+        let defined = line
+            .strip_prefix('@')
+            .and_then(|rest| rest.split_once(" = "))
+            .is_some_and(|(name, value)| own.contains(name) && value.starts_with("internal "));
+        let line: std::borrow::Cow<str> =
+            if defined { line.replacen(" = internal ", " = hidden ", 1).into() } else { line.into() };
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut next = words.iter().filter(|(_, word)| own.contains(word)).map(|(at, _)| *at).peekable();
+        while i < bytes.len() {
+            if !defined && next.peek() == Some(&i) {
+                next.next();
+                out.push_str(with);
+            }
+            if bytes[i] == b'@' {
+                let len = bytes[i + 1..].iter().take_while(|&&b| ident_byte(b)).count();
+                let name = &line[i + 1..i + 1 + len];
+                out.push('@');
+                if own.contains(name) {
+                    out.push_str(with);
+                }
+                out.push_str(name);
+                i += 1 + len;
+            } else {
+                let len = line[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&line[i..i + len]);
+                i += len;
+            }
+        }
+    }
+    (out, names)
+}
+
 /// Names a module refers to that only its assembly defines, as a label
 /// (libpsx's signal restorer is one). The compiler does not know such a
 /// name is defined, so nothing lists it as the module's own and nothing
@@ -1354,7 +1439,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 lines.sort();
                 std::fs::write(file, lines.concat()).map_err(|e| format!("{file}: {e}"))?;
             }
-            let (_, labels) = asm_labels(&ir, "");
+            let (_, mut labels) = asm_labels(&ir, "");
+            labels.extend(asm_own(&ir, "").1);
             match opt.get("--labels") {
                 Some(file) => {
                     let text: String = labels.iter().map(|l| format!("{l}\n")).collect();
@@ -1392,7 +1478,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
             }
             let ir = undefine(&ir, &gone, with);
             let ir = weak_undefined(&ir, &bound);
-            let (ir, labels) = asm_labels(&ir, with);
+            let (ir, mut labels) = asm_labels(&ir, with);
+            let (ir, own) = asm_own(&ir, with);
+            labels.extend(own);
             if let Some(file) = opt.get("--labels") {
                 let text: String = labels.iter().map(|l| format!("{with}{l}\n")).collect();
                 std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))?;
@@ -1644,6 +1732,27 @@ mod tests {
     fn code_in_a_named_section_goes_to_the_text() {
         let ir = "define weak ptr @_Znwm(i64 %0) #3 section \"__lcxx_override\" comdat {\n@c = global i32 0, section \"OTHER\"\n";
         assert_eq!(code_in_the_text(ir), "define weak ptr @_Znwm(i64 %0) #3 comdat {\n@c = global i32 0, section \"OTHER\"\n");
+    }
+
+    #[test]
+    fn assembly_follows_a_name_the_module_keeps_to_itself() {
+        let ir = "module asm \".lto_discard __stop_X, __start_X\"\n\
+                  module asm \"\\09.quad\\09__start_X-.\"\n\
+                  @b = internal global { ptr } { ptr @__start_X }\n\
+                  @__start_X = internal alias i8, ptr @w\n\
+                  @__stop_X = internal alias i8, getelementptr (i8, ptr @w, i32 1)\n\
+                  @other = internal global i8 0\n";
+        assert_eq!(asm_own(ir, "").1, ["__start_X", "__stop_X"]);
+        assert_eq!(asm_own(ir, "").0, ir);
+        let (out, names) = asm_own(ir, "p1_");
+        assert_eq!(names, ["__start_X", "__stop_X"]);
+        assert!(out.contains("module asm \"\\09.quad\\09p1___start_X-.\"\n"));
+        assert!(out.contains("module asm \".lto_discard p1___stop_X, p1___start_X\"\n"));
+        assert!(out.contains("@b = internal global { ptr } { ptr @p1___start_X }\n"));
+        assert!(out.contains("@p1___start_X = hidden alias i8, ptr @w\n"));
+        assert!(out.contains("@p1___stop_X = hidden alias i8, getelementptr (i8, ptr @w, i32 1)\n"));
+        assert!(out.contains("@other = internal global i8 0\n"));
+        assert_eq!(asm_own("@x = internal global i8 0\n", "p1_").1, Vec::<String>::new());
     }
 
     #[test]
