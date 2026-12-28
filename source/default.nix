@@ -297,17 +297,16 @@ let
             # every closure with perl in it. Natively the headers are
             # given alone.
             #
-            # The unwinder is not among them natively. Its place on the
-            # link line is in cc-ldflags below, and as a package it would
-            # put LLVM's libunwind.h in front of every build: one that
-            # nixpkgs gives the other libunwind (samba, frr) then compiles
-            # against LLVM's header and links against the other library,
-            # which has none of the header's names. A GCC set has no
-            # libunwind.h but that package's.
-            extraPackages = (if nativeSet then builtins.filter (p: !isUnwind p) else lib.id) (map (
+            # Natively the unwinder is among them as its library alone.
+            # With its headers, LLVM's libunwind.h is in front of every
+            # build: one that nixpkgs gives the other libunwind (samba,
+            # frr) then compiles against LLVM's header and links against
+            # the other library, which has none of the header's names. A
+            # GCC set has no libunwind.h but that package's.
+            extraPackages = map (
               p:
               if isUnwind p then
-                libunwind
+                (if nativeSet then libunwind.out else libunwind)
               else if nativeSet && lib.hasPrefix "compiler-rt" (lib.getName p) then
                 buildPackages.runCommand "compiler-rt-headers-${lib.getVersion p}" { } ''
                   mkdir -p $out
@@ -315,7 +314,7 @@ let
                 ''
               else
                 p
-            ) old.extraPackages);
+            ) old.extraPackages;
             nixSupport = (old.nixSupport or { }) // {
               cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
                 "-flto"
