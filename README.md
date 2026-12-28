@@ -1403,11 +1403,20 @@ times in it are from the day before). Compile and project only:
   cyrus-sasl.
 - zabbix-agent and the 22 modules of the earlier pass (ntpd through
   nginx) pass again.
-- samba and frr compile and link. Their projection was refused for
-  python's `libpython3.so`, which has no code of its own but, with
-  LLVM's runtime, the two start-file functions that every shared object
-  gets; the rule for a library without code now allows those
-  (`source/unit.sh`, every set). Neither has been rerun since.
+- samba and frr compile and link, and after two corrections to the
+  projection their closures pass every check of it; neither fits this
+  machine. The corrections, for every set: python's `libpython3.so` has
+  no code of its own but, with LLVM's runtime, the two start-file
+  functions every shared object gets, and the rule for a library without
+  code now allows those (`source/unit.sh`); FRR names the bounds of its
+  `xref_array` section in module-level assembly, which now follows the
+  definition the projection gives them (`asm_own` in
+  `tools/src/ir_program.rs`). What stops both is what stops mariadb:
+  merging the bitcode is killed for memory on 15 GB. samba's closure is
+  381 programs in 7,429 bound copies of 1,013 files, frr's 136 programs
+  in 5,218 copies of 513 files; openssh's 251 programs take 1,021 copies.
+  Why these two closures share so few copies between programs has not
+  been looked into.
 - rspamd: vectorscan builds, doctest does not.
 
 The others are a package's own flags or sources against clang 21
