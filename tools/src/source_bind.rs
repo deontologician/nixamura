@@ -712,7 +712,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
                                 file(*target),
                                 file(to.get(name).copied().flatten())
                             ),
-                            None => eprintln!("source-bind:   {} gives way to different files' definitions", binder.units[at].path),
+                            None => {
+                                let (ua, ub): (HashSet<u32>, HashSet<u32>) =
+                                    (sa.undefine.iter().copied().collect(), sb.undefine.iter().copied().collect());
+                                let mut names: Vec<&str> =
+                                    ua.symmetric_difference(&ub).map(|n| binder.names.text[*n as usize].as_str()).collect();
+                                names.sort();
+                                names.truncate(12);
+                                eprintln!(
+                                    "source-bind:   {} gives way to another file's definition in one program and not in another: {}",
+                                    binder.units[at].path,
+                                    names.join(" ")
+                                );
+                            }
                         }
                         break;
                     }
