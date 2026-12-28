@@ -333,11 +333,14 @@ let
               # yes: unbound then called pthread_set_name_np, which glibc
               # does not have.
               ++ lib.optionals nativeSet [
+                # Not std::unexpected(), the function: C++23 has a class
+                # template of that name and libstdc++ drops the function
+                # there, where libc++ would keep both (ngtcp2's examples
+                # then do not compile).
                 "-D_LIBCPP_ENABLE_CXX17_REMOVED_AUTO_PTR"
                 "-D_LIBCPP_ENABLE_CXX17_REMOVED_BINDERS"
                 "-D_LIBCPP_ENABLE_CXX17_REMOVED_RANDOM_SHUFFLE"
                 "-D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION"
-                "-D_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS"
                 "-D_LIBCPP_ENABLE_CXX20_REMOVED_BINDER_TYPEDEFS"
                 "-D_LIBCPP_ENABLE_CXX20_REMOVED_NEGATORS"
                 "-D_LIBCPP_ENABLE_CXX20_REMOVED_RAW_STORAGE_ITERATOR"
