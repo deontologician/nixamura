@@ -1364,17 +1364,46 @@ fourteen gave the causes below, which the table's three failures share:
 | what links keeps debug information that names the compiler's directories, so the toolchain is in the closure | openntpd, bind, mariadb, and probably ntpd (a stock library in its closure; not traced to the file) | nothing this set links carries debug information |
 | a plain `strip` at install removes the bitcode | mariadb | the set's `strip` keeps the two sections |
 | ld.lld accepts a shared library whose undefined names nothing on the line defines, where GNU ld refuses; configure then picks a library that cannot load | atd (libfl without `yylex`) | the set's linker makes GNU ld's check (`source/lld-shlib-undefined.sh`) |
-| C++17 took `std::binary_function` out and libstdc++ keeps it | dovecot (clucene) | libc++ is asked to keep what C++17 removed |
+| C++17 took `std::binary_function` out and libstdc++ keeps it | dovecot (clucene) | libc++ is asked to keep what C++17 and C++20 removed. The first attempt used one macro for all of it, which libc++ 21 no longer has, and did nothing; the per-feature macros replaced it on 2026-12-28 |
 | an ifunc, which a loader resolves | rsyncd | lowered to a constructor and indirect calls when a unit is prepared (every set) |
 | glibc loads its unwinder by name; a program linked `--as-needed` has none | opensmtpd | the binder gives such a program the closure's unwinder; opensmtpd's closure projects with it |
 | a comdat named only by its definition lost its name in the bind rename | i2pd | the name is written out first (every set) |
 | the manual needs pandoc, and the set would build GHC | pgbouncer | Haskell comes from the stock set, as the other compilers |
 
-kea and frr are not fixed. kea does not compile against boost 1.87 with
-clang 21 (an enum value outside its range in a constant expression, which
-clang makes an error and GCC does not). frr asks for the libunwind of
-nongnu.org and finds LLVM's of the same name on the link line. murmur,
-transmission, zabbix-agent, rspamd and samba were not reached.
+kea is not fixed: it does not compile against boost 1.87 with clang 21
+(an enum value outside its range in a constant expression, which clang
+makes an error and GCC does not).
+
+The rest of the list was run on 2026-12-28, on the set with the six
+corrections described below, the four cyrus-sasl modules with the fixes
+overlay:
+
+| Module | Result | Cause |
+| --- | --- | --- |
+| zabbix-agent | compiles and projects as shipped | |
+| postfix, squid, httpd | compile; the projection refuses them | the toolchain is in the closure through openldap's `slapd`. This project's linker wrapper asked lld to strip debug information from a file's machine-code inputs, and lld does not in a relocatable link (every set) |
+| dovecot | clucene does not compile | the libc++ macro above |
+| samba, frr | do not link | nixpkgs gives them the libunwind of nongnu.org, the set's compiler put LLVM's `libunwind.h` first, and they were compiled against one and linked against the other |
+| rspamd | vectorscan and doctest do not build | vectorscan runs `nm -f p`, GNU's short form, which LLVM's nm refuses; doctest builds with `-Werror` and clang has a warning GCC lacks |
+| murmur | zeroc-ice and qtbase do not build | zeroc-ice: `-Werror` and a clang-only warning (nixpkgs marks it broken on Darwin); Qt 5's qmake cannot read the library search path from this linker |
+| transmission | libutp and fmt 9 do not build | libutp: `-Werror` and a clang-only warning; fmt 9's tests specialize a standard trait, which libc++ 21 refuses |
+
+Four of those causes are the set's or this project's and were corrected
+on 2026-12-28: the linker wrapper strips that object itself, the libc++
+macros, the unwinder is no longer given to the compiler as a package
+with headers (a GCC set has no `libunwind.h` but nongnu's), and the
+set's `nm` takes a format's first letter. A build with the corrected
+compiler shows each working; the set is being rebuilt with them as this
+is written, and nothing above has been rerun on it. The first of the
+four changes the musl and cross-glibc sets too, which are not rebuilt
+yet.
+
+The others are a package's own flags or sources against clang 21
+(doctest, libutp, zeroc-ice, fmt 9, Qt 5, boost for kea). nixpkgs handles
+these package by package where it builds with clang, and this project
+does not: turning `-Werror` off for the whole set would make configure
+tests pass that should fail, as relaxing undeclared functions did. So
+rspamd, murmur, transmission and kea do not build in this set.
 
 The four corrections to the set itself rebuild every package in it. On
 the set rebuilt with them (2026-12-27), no package failed, and:
