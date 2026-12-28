@@ -679,6 +679,58 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     let variant_of = |p: usize, unit: usize| variant[&color[p][&unit]];
 
+    // Where the copies go: the files with the most, and for the first of
+    // them what makes two of its copies differ, followed from file to
+    // file to a name that binds differently.
+    {
+        let mut copies: HashMap<usize, usize> = HashMap::new();
+        for (_, unit) in &representative {
+            *copies.entry(*unit).or_default() += 1;
+        }
+        let mut most: Vec<(usize, usize)> = copies.into_iter().filter(|(_, n)| *n > 1).map(|(u, n)| (n, u)).collect();
+        most.sort_by(|a, b| b.cmp(a));
+        for (n, unit) in most.iter().take(5) {
+            eprintln!("source-bind: {n} copies of {}", binder.units[*unit].path);
+        }
+        if let Some((_, unit)) = most.first() {
+            let users: Vec<usize> = (0..programs.len()).filter(|p| programs[*p].sigs.contains_key(unit)).collect();
+            let other = users.iter().copied().find(|p| variant_of(*p, *unit) != variant_of(users[0], *unit));
+            if let Some(b) = other {
+                let a = users[0];
+                let mut at = *unit;
+                for _ in 0..12 {
+                    let (sa, sb) = (&binder.sigs[programs[a].sigs[&at]], &binder.sigs[programs[b].sigs[&at]]);
+                    if sa != sb {
+                        let to: HashMap<u32, Option<(usize, u32)>> = sb.binds.iter().copied().collect();
+                        let differs = sa.binds.iter().find(|(name, target)| to.get(name) != Some(target));
+                        let file = |t: Option<(usize, u32)>| t.map_or("nothing", |(u, _)| binder.units[u].path.as_str());
+                        match differs {
+                            Some((name, target)) => eprintln!(
+                                "source-bind:   {} takes {} from {} in one program and from {} in another",
+                                binder.units[at].path,
+                                binder.names.text[*name as usize],
+                                file(*target),
+                                file(to.get(name).copied().flatten())
+                            ),
+                            None => eprintln!("source-bind:   {} gives way to different files' definitions", binder.units[at].path),
+                        }
+                        break;
+                    }
+                    let next = sa.binds.iter().filter_map(|(_, to)| to.map(|(u, _)| u)).find(|u| {
+                        programs[a].sigs.contains_key(u) && programs[b].sigs.contains_key(u) && variant_of(a, *u) != variant_of(b, *u)
+                    });
+                    match next {
+                        Some(u) => {
+                            eprintln!("source-bind:   {} differs with {}", binder.units[at].path, binder.units[u].path);
+                            at = u;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
     let write = |p: String, data: &str| std::fs::write(&p, data).map_err(|e| format!("{p}: {e}"));
     for (n, (p, unit)) in representative.iter().enumerate() {
         let dir = format!("{out}/v/{n}");
