@@ -1333,18 +1333,18 @@ into the kernel, booted, probed:
 
 | | Result | On |
 | --- | --- | --- |
-| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-27, this tree |
-| dnsmasq | answers a DNS query after 7 s | 2026-12-27, this tree |
-| openssh (251 programs with systemd's) | answers with its banner | 2026-12-27, this tree |
-| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | 2026-12-27, this tree |
-| lighttpd | answers over HTTP after 7 s | 2026-12-27, this tree |
-| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-27, this tree |
-| unbound | answers a DNS query after 31 s | 2026-12-27, this tree |
-| mosquitto | answers an MQTT connect after 12 s | 2026-12-27, this tree |
-| tor | answers after 19 s | 2026-12-27, this tree |
-| haproxy | answers over HTTP after 7 s | 2026-12-27, this tree |
-| chrony | answers an NTP query after 6 s | 2026-12-27, this tree |
-| knot | answers a DNS query after 12 s | 2026-12-28, this tree |
+| `checks.source-shell-native` (bash, coreutils, a test script) | passes | 2026-12-28, the rebuilt set |
+| dnsmasq | answers a DNS query after 7 s | 2026-12-28, the rebuilt set |
+| openssh (251 programs with systemd's) | answers with its banner | 2026-12-28, the rebuilt set |
+| vsftpd | answers `220 (vsFTPd 3.0.5)`; on musl it needs the fixes overlay | 2026-12-28, the rebuilt set |
+| lighttpd | answers over HTTP after 7 s | 2026-12-28, the rebuilt set |
+| redis (233 programs with systemd's, a 210 MB image, 4 GB machine) | PING, SET, GET after 19 s; on musl it needs the fixes overlay | 2026-12-28, the rebuilt set |
+| unbound | answers a DNS query after 31 s | 2026-12-28, the rebuilt set |
+| mosquitto | answers an MQTT connect after 12 s | 2026-12-28, the rebuilt set |
+| tor | answers after 19 s | 2026-12-28, the rebuilt set |
+| haproxy | answers over HTTP after 7 s | 2026-12-28, the rebuilt set |
+| chrony | answers an NTP query after 6 s | 2026-12-28, the rebuilt set |
+| knot | answers a DNS query after 12 s | 2026-12-28, the rebuilt set |
 | mariadb | builds as shipped (on musl it needs the fixes overlay) and its 315 programs pass every check of the projection; merging their bitcode was then killed for lack of memory on this 15 GB machine, as on musl. Not tried on a larger one | 2026-12-27, this tree |
 | PostgreSQL | does not build: natively nixpkgs builds its JIT plugin, which needs LLVM as a library, and this set has LLVM's tools only. Not rerun on this tree | 2026-12-26 |
 | memcached | does not build without the fixes overlay: cyrus-sasl calls undeclared functions, which nixpkgs lets through for GCC only | 2026-12-27, this tree |
@@ -1395,8 +1395,9 @@ with headers (a GCC set has no `libunwind.h` but nongnu's), and the
 set's `nm` takes a format's first letter. The first of the four changes
 the musl and cross-glibc sets too, which are not rebuilt yet.
 
-On the native set rebuilt with them (2026-12-28), compile and project
-only, nothing booted:
+On the native set rebuilt with them (2026-12-28), the twelve boots of
+the table above pass again (the shell check and eleven modules; the
+times in it are from the day before). Compile and project only:
 
 - postfix, dovecot, squid and httpd pass, with the fixes overlay for
   cyrus-sasl.
