@@ -1392,11 +1392,22 @@ Four of those causes are the set's or this project's and were corrected
 on 2026-12-28: the linker wrapper strips that object itself, the libc++
 macros, the unwinder is no longer given to the compiler as a package
 with headers (a GCC set has no `libunwind.h` but nongnu's), and the
-set's `nm` takes a format's first letter. A build with the corrected
-compiler shows each working; the set is being rebuilt with them as this
-is written, and nothing above has been rerun on it. The first of the
-four changes the musl and cross-glibc sets too, which are not rebuilt
-yet.
+set's `nm` takes a format's first letter. The first of the four changes
+the musl and cross-glibc sets too, which are not rebuilt yet.
+
+On the native set rebuilt with them (2026-12-28), compile and project
+only, nothing booted:
+
+- postfix, dovecot, squid and httpd pass, with the fixes overlay for
+  cyrus-sasl.
+- zabbix-agent and the 22 modules of the earlier pass (ntpd through
+  nginx) pass again.
+- samba and frr compile and link. Their projection was refused for
+  python's `libpython3.so`, which has no code of its own but, with
+  LLVM's runtime, the two start-file functions that every shared object
+  gets; the rule for a library without code now allows those
+  (`source/unit.sh`, every set). Neither has been rerun since.
+- rspamd: vectorscan builds, doctest does not.
 
 The others are a package's own flags or sources against clang 21
 (doctest, libutp, zeroc-ice, fmt 9, Qt 5, boost for kea). nixpkgs handles
