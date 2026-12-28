@@ -171,6 +171,19 @@ let
             "exec -a $name $real --keep-section=.nxm_bitcode --keep-section=.nxm_native \"\$@\"" > $out/bin/$name
           chmod +x $out/bin/$name
         done
+        # And nm takes a format's first letter, as GNU's does
+        # (vectorscan's build runs `nm -f p`).
+        for name in nm llvm-nm; do
+          [ -e $out/bin/$name ] || continue
+          real=$(readlink -f $out/bin/$name)
+          rm $out/bin/$name
+          {
+            printf '%s\n' '#!${native.runtimeShell}'
+            cat ${./nm-gnu-format.sh}
+            printf '%s\n' "exec -a $name $real \"\''${args[@]}\""
+          } > $out/bin/$name
+          chmod +x $out/bin/$name
+        done
       '');
       bintools = stockBintools.override { bintools = unwrapped; };
       # A compiler wrapper with this set's linker and bitcode in every object.
@@ -283,7 +296,15 @@ let
             # sanitizer runtimes: shared libraries without bitcode in
             # every closure with perl in it. Natively the headers are
             # given alone.
-            extraPackages = map (
+            #
+            # The unwinder is not among them natively. Its place on the
+            # link line is in cc-ldflags below, and as a package it would
+            # put LLVM's libunwind.h in front of every build: one that
+            # nixpkgs gives the other libunwind (samba, frr) then compiles
+            # against LLVM's header and links against the other library,
+            # which has none of the header's names. A GCC set has no
+            # libunwind.h but that package's.
+            extraPackages = (if nativeSet then builtins.filter (p: !isUnwind p) else lib.id) (map (
               p:
               if isUnwind p then
                 libunwind
@@ -294,7 +315,7 @@ let
                 ''
               else
                 p
-            ) old.extraPackages;
+            ) old.extraPackages);
             nixSupport = (old.nixSupport or { }) // {
               cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [
                 "-flto"
@@ -313,7 +334,18 @@ let
               # yes: unbound then called pthread_set_name_np, which glibc
               # does not have.
               ++ lib.optionals nativeSet [
-                "-D_LIBCPP_ENABLE_CXX17_REMOVED_FEATURES"
+                "-D_LIBCPP_ENABLE_CXX17_REMOVED_AUTO_PTR"
+                "-D_LIBCPP_ENABLE_CXX17_REMOVED_BINDERS"
+                "-D_LIBCPP_ENABLE_CXX17_REMOVED_RANDOM_SHUFFLE"
+                "-D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION"
+                "-D_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS"
+                "-D_LIBCPP_ENABLE_CXX20_REMOVED_BINDER_TYPEDEFS"
+                "-D_LIBCPP_ENABLE_CXX20_REMOVED_NEGATORS"
+                "-D_LIBCPP_ENABLE_CXX20_REMOVED_RAW_STORAGE_ITERATOR"
+                "-D_LIBCPP_ENABLE_CXX20_REMOVED_SHARED_PTR_UNIQUE"
+                "-D_LIBCPP_ENABLE_CXX20_REMOVED_TEMPORARY_BUFFER"
+                "-D_LIBCPP_ENABLE_CXX20_REMOVED_TYPE_TRAITS"
+                "-D_LIBCPP_ENABLE_CXX20_REMOVED_UNCAUGHT_EXCEPTION"
               ];
               cc-ldflags =
                 map (builtins.replaceStrings [ "${stockUnwind}" ] [ "${libunwind}" ]) (

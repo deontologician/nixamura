@@ -155,7 +155,11 @@ done < "$work/trace"
 [ -z "$incomplete" ] || exit 0
 sections=(--add-section ".nxm_bitcode=$work/module.stripped.bc")
 if [ "${#natives[@]}" -gt 0 ]; then
-  "$lld" -r --strip-debug -o "$work/native.o" "${natives[@]}" 2>> "$work/log" || exit 0
+  "$lld" -r -o "$work/native.o" "${natives[@]}" 2>> "$work/log" || exit 0
+  # lld keeps debug sections in a relocatable link whatever it is told,
+  # and they name the compiler's own directories: a reference that would
+  # bring the toolchain into every closure this file is in.
+  llvm-objcopy --strip-debug "$work/native.o" 2>> "$work/log" || exit 0
   sections+=(--add-section ".nxm_native=$work/native.o")
 fi
 llvm-objcopy "${sections[@]}" "$out" "$work/out" 2>> "$work/log" && cat "$work/out" > "$out"
