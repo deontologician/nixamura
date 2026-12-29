@@ -124,7 +124,7 @@ module.bc, native.o, syscalls, sites
    │  nixamura gen              closure.c (the unit graph as C), kernel.config,
    ▼                            the root file system's list, manifest.json
 residual source
-   │  nix/default.nix           Linux 6.18 + seven patches, clang, full LTO
+   │  nix/default.nix           Linux 6.18 + six patches, clang, full LTO
    ▼
 bzImage
 ```
@@ -207,7 +207,7 @@ Read this before running one anywhere that matters.
   and the like are recorded and not enforced.
 - **No shell, no logs off the box.** Service output goes to the serial
   console. The update path is building a new image.
-- **One kernel, seven patches.** Linux 6.18.37 with patches this repository
+- **One kernel, six patches.** Linux 6.18.37 with patches this repository
   carries.
 - **Shared-memory children.** With compiled unit scripts, a script's
   commands run in children that share its memory until they exec.
@@ -276,7 +276,7 @@ tools/                the build-time tool, in Rust
 mix/                  the specializer behind compileScripts
 enforce/              the pass behind nixamura.enforce
 kernel/nixamura/      in-kernel code compiled into every image
-kernel/patches/       seven kernel patches
+kernel/patches/       six kernel patches
 userland/start.c      where a linked-in program starts
 userland/dl.c         dlopen and dlsym answered from a table made at build time
 appliance/, examples/ the example configurations

@@ -2,16 +2,6 @@
 #ifndef _NIXAMURA_INTERNAL_H
 #define _NIXAMURA_INTERNAL_H
 
-#include <linux/jump_label.h>
-#include <linux/path.h>
-
-struct mnt_namespace;
-
-/* The image's own view of the filesystem, as PID 1 had it when it sealed. */
-extern struct path nxm_root;
-extern struct mnt_namespace *nxm_mnt_ns;
-extern bool nxm_sealed;
-
 /*
  * A program linked into the image (builtin.c). What is left at its path in
  * the root filesystem is NXM_STUB_MAGIC, its name and a newline.

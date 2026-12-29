@@ -19,11 +19,6 @@
 #include <linux/string.h>
 
 #include "fixed.h"
-#include "internal.h"
-
-struct path nxm_root;
-struct mnt_namespace *nxm_mnt_ns;
-bool nxm_sealed;
 
 struct nxm_names {
 	struct dir_context ctx;
@@ -100,8 +95,6 @@ void nxm_seal(void)
 	struct path nix;
 	int err;
 
-	get_fs_root(current->fs, &nxm_root);
-	nxm_mnt_ns = current->nsproxy->mnt_ns;
 	err = kern_path("/nix", 0, &nix);
 	if (err == -ENOENT)
 		return;		/* an image without a store has nothing fixed */
@@ -113,9 +106,8 @@ void nxm_seal(void)
 		path_put(&nix);
 	}
 	if (err) {
-		pr_err("nixamura: could not seal the store (%d); no path is treated as fixed\n", err);
+		pr_err("nixamura: could not seal the store (%d)\n", err);
 		return;
 	}
-	nxm_sealed = true;
 	pr_info("nixamura: store sealed, %lu inodes immutable\n", count);
 }

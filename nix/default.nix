@@ -477,11 +477,10 @@ rec {
     patches = [
       ../kernel/patches/0001-init-hand-PID-1-to-closure-generated-init.patch
       ../kernel/patches/0002-lto-drop-what-the-closure-does-not-reach.patch
-      ../kernel/patches/0003-x86-entry-dispatch-call-site-specialized-system-calls.patch
-      ../kernel/patches/0004-x86-run-the-closure-s-programs-in-ring-0.patch
-      ../kernel/patches/0005-nixamura-programs-linked-into-the-image.patch
-      ../kernel/patches/0006-x86-an-image-of-up-to-1-GiB.patch
-      ../kernel/patches/0007-objtool-a-jump-it-cannot-follow-is-a-warning.patch
+      ../kernel/patches/0003-x86-run-the-closure-s-programs-in-ring-0.patch
+      ../kernel/patches/0004-nixamura-programs-linked-into-the-image.patch
+      ../kernel/patches/0005-x86-an-image-of-up-to-1-GiB.patch
+      ../kernel/patches/0006-objtool-a-jump-it-cannot-follow-is-a-warning.patch
     ];
     hardeningDisable = [ "all" ];
     enableParallelBuilding = true;
