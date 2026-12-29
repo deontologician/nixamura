@@ -27,9 +27,11 @@
 #      same way.
 #   3. Each such copy gets names of its own with the bindings written in
 #      (nixamura ir-program bind), each program a start module
-#      (userland/start.c), and everything is linked into one module, in
-#      which only the programs' entry points stay visible and what no
-#      program can reach is dropped.
+#      (userland/start.c).
+#   4. The copies are linked into one module, in which only the programs'
+#      entry points stay visible and what no program can reach is dropped;
+#      or some are, and the rest are compiled each on its own.
+#   5. The system calls the programs can make are read off the result.
 #
 # Out come
 #
@@ -201,10 +203,10 @@ ls "$work"/bind/v/*/module.bc "$work"/bind/p/*/start.bc > "$work/modules"
 # names: every name is bound by now, so a definition that no other module
 # and no machine code refers to, and that is not a program's entry point,
 # can only be used from inside its own module. The same is done once more
-# for the whole below, where it removes more; done here first, the whole is
-# small enough to hold in memory for a closure the size of mariadb's, and a
-# copy compiled apart from the kernel's link carries only what can be
-# reached in it.
+# below for what is linked into one module, where it removes more; done
+# here first, that module is small enough to hold in memory, and a copy
+# compiled apart from the kernel's link carries only what can be reached
+# in it.
 # (One file of names for each module: several llvm-nm writing to one pipe
 # at a time would cut each other's lines.)
 wants_one() { llvm-nm --undefined-only "$1" | awk 'NF == 2 { print $2 }' > "$1.wants"; }
@@ -226,15 +228,54 @@ export -f trim_one
 ls "$work"/bind/v/*/module.bc | xargs -P "$jobs" -n 1 bash -c 'set -euo pipefail; trim_one "$0"' || die "some files could not be trimmed"
 
 cut -f2 "$work/bind/index.tsv" | sort -u > "$work/entries"
-# The whole in one module: what the checks below and the system calls are
-# read off. With LINKED set it is never made (it is what does not fit in
-# memory for a closure the size of mariadb's), and the same checks are made
-# further down on the part that is linked into the kernel and the machine
-# code of the rest.
-if [ -z "${LINKED:-}" ]; then
-llvm-link "@$work/modules" -o "$work/merged.bc" || die "the modules do not link"
-if ls "$work"/bind/v/*/native.o > "$work/natives" 2> /dev/null; then
-  ld.lld -r -d -o "$work/native.o" "@$work/natives"
+
+# 4. The copies are in two parts. One is linked into one module, which
+# goes into the kernel's link as bitcode: there the kernel's handlers are
+# inlined into the calls of them. The other is compiled here, each copy on
+# its own, and joins the machine code: its calls into the kernel stay
+# calls. By default the first part is everything. With SEPARATE set
+# (nixamura.separatePlugins) it is the copies some program starts with,
+# and with LINKED (nixamura.linkedPrograms) the copies those programs
+# start with: for a closure whose one module is more than the machine that
+# builds the image can hold or link with the kernel. The whole is never
+# made in one piece then.
+ls -d "$work"/bind/v/* | sed 's|.*/||' | sort > "$work/all"
+if [ -n "${SEPARATE:-}" ]; then
+  sort "$work/bind/started" | comm -12 - "$work/all" > "$work/hot"
+else
+  cp "$work/all" "$work/hot"
+fi
+comm -13 "$work/hot" "$work/all" > "$work/cold"
+cold_one() {
+  # wcslen: see compiled_for_the_kernel in the tools; a function without
+  # an attribute group is not covered there.
+  # And the stack as the kernel's own code keeps it, aligned to 8 bytes
+  # (the module flag clang's -mstack-alignment=8 leaves): the code that
+  # is linked with the kernel is compiled that way and calls this code.
+  llvm-link --suppress-warnings "$1/module.bc" "$work/stack8.bc" | opt -O2 --disable-builtin=wcslen -o "$1/cold.bc"
+  llc -O2 -filetype=obj --code-model=kernel --relocation-model=static "$1/cold.bc" -o "$1/cold.raw.o"
+  bash "$UNIT" object "$1/cold.raw.o" "$1/cold.o"
+  : > "$1/cold.bc"; : > "$1/cold.raw.o"
+}
+export -f cold_one
+# (On glibc it is 16 bytes for the whole image: see the end of this file.)
+stack=8; [ -z "${LIBC_LINK:-}" ] || stack=16
+printf '%s\n' '!llvm.module.flags = !{!0}' "!0 = !{i32 1, !\"override-stack-alignment\", i32 $stack}" | llvm-as -o "$work/stack8.bc"
+sed "s|^|$work/bind/v/|" "$work/cold" | xargs -r -P "$jobs" -n 1 bash -c 'set -euo pipefail; cold_one "$0"' \
+  || die "some files could not be compiled apart from the kernel's link"
+[ ! -s "$work/cold" ] || echo "project: $(wc -l < "$work/cold") of $(wc -l < "$work/all") copies compiled apart from the kernel's link" >&2
+
+{
+  ls "$work"/bind/p/*/start.bc
+  sed "s|^|$work/bind/v/|; s|\$|/module.bc|" "$work/hot"
+} > "$work/modules.hot"
+llvm-link "@$work/modules.hot" -o "$work/merged.bc" || die "the modules do not link"
+{
+  ls "$work"/bind/v/*/native.o 2> /dev/null || true
+  sed "s|^|$work/bind/v/|; s|\$|/cold.o|" "$work/cold"
+} > "$work/objects"
+if [ -s "$work/objects" ]; then
+  ld.lld -r -d -o "$work/native.o" "@$work/objects"
 else
   echo | clang --target="$TARGET" -x c -c - -o "$work/native.o"
 fi
@@ -249,15 +290,16 @@ opt -passes='internalize,globaldce' -internalize-public-api-file="$work/keep" "$
 : > "$work/merged.bc"
 
 # Nothing may be left for a dynamic loader to find.
+defined_in() { local file; for file; do llvm-nm --defined-only --extern-only "$file" | awk '{ print $NF }'; done; }
 llvm-nm --undefined-only "$work/module.bc" | awk '$1 == "U" { print $2 }' | sort -u > "$work/undefined.module"
-grep -E '^nxm_s[0-9]+_' "$work/undefined.module" > "$work/sites" || true
+llvm-nm --undefined-only "$work/native.o" | awk '$1 == "U" { print $2 }' | sort -u > "$work/undefined.native"
+cat "$work/undefined.module" "$work/undefined.native" | grep -E '^nxm_s[0-9]+_' | sort -u > "$work/sites" || true
+# A name that only code generation brought in (memcpy, floor, __udivti3)
+# is the image's runtime's or the kernel's, and the kernel's link is
+# where that is checked.
+sort -u "$work/undefined.module" "$work/undefined.native" | comm -12 - "$work/wanted" > "$work/undefined"
 {
-  cat "$work/undefined.module"
-  llvm-nm --undefined-only "$work/native.o" | awk '$1 == "U" { print $2 }'
-} | sort -u > "$work/undefined"
-{
-  llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print $NF }'
-  llvm-nm --defined-only --extern-only "$work/native.o" | awk '{ print $NF }'
+  defined_in "$work/module.bc" "$work/native.o"
   # The image's own: the way into the kernel, and the unwind tables.
   echo nxm_sys
   echo __nxm_eh_frame
@@ -270,86 +312,15 @@ missing=$(comm -23 "$work/undefined" "$work/provided" | tr '\n' ' ')
 # Apart from the entry points and the image's one _Unwind_Resume, a visible
 # name is one of some file's copy, and carries its prefix. Any other would
 # be shared by accident with the kernel.
-visible=$({
-  llvm-nm --defined-only --extern-only "$work/module.bc" | awk '{ print $NF }'
-  llvm-nm --defined-only --extern-only "$work/native.o" | awk '{ print $NF }'
-} | sort -u | comm -23 - "$work/entries" | grep -v -e '^nxu[0-9]*_' -e '^_Unwind_Resume$' -e '^nxm_unwind_resume$' | tr '\n' ' ' || true)
+visible=$(defined_in "$work/module.bc" "$work/native.o" | sort -u | comm -23 - "$work/entries" \
+  | grep -v -e '^nxu[0-9]*_' -e '^_Unwind_Resume$' -e '^nxm_unwind_resume$' | tr '\n' ' ' || true)
 [ -z "$visible" ] || die "names shared with the rest of the image (file-level assembly?): $visible"
-else
-  ls "$work"/bind/v/*/native.o > "$work/natives" 2> /dev/null || true
-fi
 
 mkdir -p "$out"
-# The system calls and the call-site entries are read off everything, as
-# above. With SEPARATE set, what goes into the kernel's link as a module is
-# then only the copies some program starts with. A copy that is reached
-# only by dlopen is compiled here, on its own, and joins the machine code.
-# Its calls into the kernel are then calls, not inlined handlers. This is
-# for closures whose one module is more than the machine that builds the
-# image can link with the kernel (nixamura.separatePlugins).
-if [ -n "${SEPARATE:-}" ]; then
-  cold_one() {
-    # wcslen: see no_wide_strlen in the tools; a function without an
-    # attribute group is not covered there.
-    # And the stack as the kernel's own code keeps it, aligned to 8 bytes
-    # (the module flag clang's -mstack-alignment=8 leaves): the code that
-    # is linked with the kernel is compiled that way and calls this code.
-    llvm-link --suppress-warnings "$1/module.bc" "$work/stack8.bc" | opt -O2 --disable-builtin=wcslen -o "$1/cold.bc"
-    llc -O2 -filetype=obj --code-model=kernel --relocation-model=static "$1/cold.bc" -o "$1/cold.raw.o"
-    bash "$UNIT" object "$1/cold.raw.o" "$1/cold.o"
-    : > "$1/cold.bc"; : > "$1/cold.raw.o"
-  }
-  export -f cold_one
-  # (On glibc it is 16 bytes for the whole image: see the end of this file.)
-  stack=8; [ -z "${LIBC_LINK:-}" ] || stack=16
-  printf '%s\n' '!llvm.module.flags = !{!0}' "!0 = !{i32 1, !\"override-stack-alignment\", i32 $stack}" | llvm-as -o "$work/stack8.bc"
-  ls -d "$work"/bind/v/* | sed 's|.*/||' | sort > "$work/all"
-  sort "$work/bind/started" | comm -13 - "$work/all" > "$work/cold"
-  sed "s|^|$work/bind/v/|" "$work/cold" | xargs -r -P "$jobs" -n 1 bash -c 'set -euo pipefail; cold_one "$0"' \
-    || die "some files reached only by dlopen could not be compiled"
-  {
-    sort "$work/bind/started" | comm -12 - "$work/all" | sed "s|^|$work/bind/v/|; s|\$|/module.bc|"
-    ls "$work"/bind/p/*/start.bc
-  } > "$work/modules.started"
-  llvm-link "@$work/modules.started" -o "$work/merged.bc" || die "the started modules do not link"
-  {
-    cat "$work/natives" 2> /dev/null || true
-    sed "s|^|$work/bind/v/|; s|\$|/cold.o|" "$work/cold"
-  } > "$work/objects"
-  ld.lld -r -d -o "$work/native.o" "@$work/objects"
-  llvm-nm --undefined-only "$work/native.o" | awk '{ print $NF }' | sort -u > "$work/native.wants"
-  # So does the one _Unwind_Resume of the image (start.c), which generated
-# code calls and no module names.
-{ cat "$work/entries" "$work/native.wants"; printf '%s\n' _Unwind_Resume nxm_unwind_resume; } | sort -u > "$work/keep"
-  opt -passes='internalize,globaldce' -internalize-public-api-file="$work/keep" "$work/merged.bc" -o "$work/module.started.bc"
-  : > "$work/merged.bc"
-  echo "project: $(wc -l < "$work/cold") of $(wc -l < "$work/all") copies compiled apart from the kernel's link" >&2
-fi
-if [ -n "${LINKED:-}" ]; then
-  # The checks of the whole, on its two parts.
-  llvm-nm --undefined-only "$work/module.started.bc" | awk '$1 == "U" { print $2 }' | sort -u > "$work/undefined.module"
-  llvm-nm --undefined-only "$work/native.o" | awk '$1 == "U" { print $2 }' | sort -u > "$work/undefined.native"
-  cat "$work/undefined.module" "$work/undefined.native" | grep -E '^nxm_s[0-9]+_' | sort -u > "$work/sites" || true
-  # A name that only code generation brought in (memcpy, floor, __udivti3)
-  # is the image's runtime's or the kernel's, and the kernel's link is
-  # where that is checked.
-  sort -u "$work/undefined.module" "$work/undefined.native" | comm -12 - "$work/wanted" > "$work/undefined"
-  {
-    llvm-nm --defined-only --extern-only "$work/module.started.bc" | awk '{ print $NF }'
-    llvm-nm --defined-only --extern-only "$work/native.o" | awk '{ print $NF }'
-    echo nxm_sys
-    echo __nxm_eh_frame
-    cat "$work/sites"
-    cat "$work"/bind/v/*/labels
-  } | sort -u > "$work/provided"
-  missing=$(comm -23 "$work/undefined" "$work/provided" | tr '\n' ' ')
-  [ -z "$missing" ] || die "nothing defines: $missing"
-  visible=$({
-    llvm-nm --defined-only --extern-only "$work/module.started.bc" | awk '{ print $NF }'
-    llvm-nm --defined-only --extern-only "$work/native.o" | awk '{ print $NF }'
-  } | sort -u | comm -23 - "$work/entries" | grep -v -e '^nxu[0-9]*_' -e '^_Unwind_Resume$' -e '^nxm_unwind_resume$' | tr '\n' ' ' || true)
-  [ -z "$visible" ] || die "names shared with the rest of the image (file-level assembly?): $visible"
-fi
+# 5. The system calls. They are read off the modules' calls into the
+# kernel (the linked module and each copy compiled apart, together: a
+# function of one passes a number on for callers in another) and off the
+# machine code's syscall instructions.
 # The system calls are read off the module's calls
 # into the kernel and off the machine code's syscall instructions.
 # A file whose machine code does not show its numbers that way (a Go
@@ -358,13 +329,7 @@ fi
 # of system calls is made (nix/default.nix).
 : > "$out/native-open"
 {
-  if [ -n "${LINKED:-}" ]; then
-    # Which function passes a number on is a question about the whole,
-    # which this mode never holds at once: the image keeps every call.
-    echo "open the programs were not linked into one module (nixamura.linkedPrograms)"
-  else
-    llvm-dis -o - "$work/module.bc" | nixamura source-syscalls ir
-  fi
+  sed "s|^|$work/bind/v/|; s|\$|/module.bc|" "$work/cold" | xargs nixamura source-syscalls ir "$work/module.bc"
   for v in "$work"/bind/v/*; do
     [ -e "$v/native.o" ] || continue
     calls=$(llvm-objdump -D --no-show-raw-insn -j .nxm_ntext "$v/native.o" | nixamura source-syscalls native)
@@ -403,11 +368,7 @@ sort -u -o "$out/native-open" "$out/native-open"
 sed 's/^/project: system calls taken from the ELF analysis: /' "$out/native-open" >&2
 cp "$work/bind/index.tsv" "$out/index.tsv"
 cp "$work/sites" "$out/sites"
-if [ -n "${SEPARATE:-}" ]; then
-  cp "$work/module.started.bc" "$out/module.bc"
-else
-  cp "$work/module.bc" "$out/module.bc"
-fi
+cp "$work/module.bc" "$out/module.bc"
 # The kernel is compiled for a stack aligned to 8 bytes, and in its link
 # that holds for the programs too. Where the C library is machine code
 # (glibc, LIBC_LINK), that code was compiled for the usual 16 and faults on

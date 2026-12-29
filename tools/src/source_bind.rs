@@ -323,15 +323,7 @@ impl Binder {
         let module = if self.units[unit].opaque {
             ir::Module::default()
         } else {
-            let file = format!("{}/module.bc", self.units[unit].dir);
-            let out = std::process::Command::new("llvm-dis")
-                .args(["-o", "-", &file])
-                .output()
-                .map_err(|e| format!("llvm-dis: {e}"))?;
-            if !out.status.success() {
-                return Err(format!("llvm-dis {file}: {}", String::from_utf8_lossy(&out.stderr)));
-            }
-            ir::Module::parse(&String::from_utf8_lossy(&out.stdout))
+            ir::Module::parse(&ir::disassemble(&format!("{}/module.bc", self.units[unit].dir))?)
         };
         let module = std::rc::Rc::new(module);
         self.modules.insert(unit, module.clone());

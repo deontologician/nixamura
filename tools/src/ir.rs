@@ -184,6 +184,15 @@ pub fn defined(line: &str) -> Option<Defined<'_>> {
     Some(d)
 }
 
+/// The text of a bitcode file.
+pub fn disassemble(file: &str) -> Result<String, String> {
+    let out = std::process::Command::new("llvm-dis").args(["-o", "-", file]).output().map_err(|e| format!("llvm-dis: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("llvm-dis {file}: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("{file}: {e}"))
+}
+
 /// Split at commas that are outside every bracket and string.
 pub fn split_top(s: &str) -> Vec<&str> {
     let mut out = Vec::new();

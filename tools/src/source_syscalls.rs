@@ -47,87 +47,101 @@ pub struct Reach {
     pub open: Vec<String>,
 }
 
-pub fn from_ir(ir: &str) -> Reach {
-    let module = Module::parse(ir);
-    let found = ir::reach(&[&module], "nxm_sys", 0);
-    let mut reach = Reach::default();
-    // The first argument of each call of a function named like `suffix`.
-    let calls_of = |suffix: &str| -> Vec<(&str, &str, Option<&str>)> {
-        let mut out = Vec::new();
-        for (name, function) in &module.functions {
-            for call in &function.calls {
-                if written(&module.resolve(&call.callee)).ends_with(suffix) {
-                    out.push((name.as_str(), call.callee.as_str(), call.args.first().map(String::as_str)));
+/// The numbers a program's modules can ask the kernel for. The modules
+/// are read one at a time and each one's text is let go: what is asked of
+/// them is asked of all together (ir::reach), since a function of one
+/// module passes a number on for the callers in another.
+#[derive(Default)]
+pub struct Reader {
+    modules: Vec<Module>,
+    reach: Reach,
+}
+
+impl Reader {
+    pub fn add(&mut self, ir: &str) {
+        if !ir.contains("@nxm_sys(") && ir.contains("asm sideeffect \"syscall\"") {
+            self.reach.open.push("the module still has inline syscall instructions".to_string());
+        }
+        // Assembly that was not the plain instruction and so stayed: the
+        // number is read where the text itself loads it, as in a native
+        // object.
+        for line in ir.lines() {
+            let Some(at) = line.find(" asm ") else { continue };
+            let Some(text) = line[at..].split('"').nth(1) else { continue };
+            let statements: Vec<&str> =
+                text.split("\\0A").flat_map(|l| l.split(';')).map(|l| l.trim_start_matches("\\09").trim()).collect();
+            for (i, statement) in statements.iter().enumerate() {
+                if *statement != "syscall" {
+                    continue;
+                }
+                let number = statements[..i].iter().rev().find_map(|earlier| {
+                    let rest = earlier.strip_prefix("mov")?.trim_start_matches(['l', 'q']).trim_start();
+                    let (value, register) = rest.split_once(',')?;
+                    matches!(register.trim(), "%rax" | "%eax").then_some(())?;
+                    value.trim().strip_prefix("$$")?.parse::<u64>().ok()
+                });
+                match number {
+                    Some(number) => {
+                        self.reach.numbers.insert(number);
+                    }
+                    None => self.reach.open.push("inline assembly makes a system call with a number it does not load itself".to_string()),
                 }
             }
         }
-        out
-    };
-    // A call site's own entry carries the number in its name.
-    for function in module.functions.values() {
-        for call in &function.calls {
+        self.modules.push(Module::parse(ir));
+    }
+
+    pub fn finish(self) -> Reach {
+        let Reader { modules, mut reach } = self;
+        let all: Vec<&Module> = modules.iter().collect();
+        let found = ir::reach(&all, "nxm_sys", 0);
+        let calls = || all.iter().flat_map(|m| m.functions.iter().flat_map(move |(name, f)| f.calls.iter().map(move |c| (*m, name, c))));
+        // A call site's own entry carries the number in its name.
+        for (module, _, call) in calls() {
             if let Some((number, _)) = crate::ir_program::parse_site(&module.resolve(&call.callee)) {
                 reach.numbers.insert(number);
             }
         }
-    }
-    let mut arrivals: Vec<(&str, &str, Option<&str>)> =
-        found.arrivals.iter().map(|a| (a.caller.as_str(), a.callee.as_str(), a.arg.as_deref())).collect();
-    // A relay makes the call some other function was given the number for.
-    let relayed: BTreeSet<&str> = arrivals
-        .iter()
-        .filter(|(_, _, arg)| arg.and_then(|a| a.parse::<u64>().ok()).is_none())
-        .filter_map(|(caller, _, _)| RELAYS.iter().find(|(relay, _)| written(caller).ends_with(relay)).map(|(_, source)| *source))
-        .collect();
-    arrivals.retain(|(caller, _, _)| !RELAYS.iter().any(|(relay, _)| written(caller).ends_with(relay)));
-    for source in relayed {
-        arrivals.extend(calls_of(source));
-    }
-    for (caller, callee, arg) in arrivals {
-        match arg.and_then(|a| a.parse::<u64>().ok()) {
-            Some(number) => {
-                reach.numbers.insert(number);
+        let mut arrivals: Vec<(&str, &str, Option<&str>)> =
+            found.arrivals.iter().map(|a| (a.caller.as_str(), a.callee.as_str(), a.arg.as_deref())).collect();
+        // A relay makes the call some other function was given the number
+        // for: the number is the first argument of each call of that one.
+        let relay = |caller: &str| RELAYS.iter().find(|(relay, _)| written(caller).ends_with(relay)).map(|(_, source)| *source);
+        let constant = |arg: &Option<&str>| arg.and_then(|a| a.parse::<u64>().ok());
+        let relayed: BTreeSet<&str> =
+            arrivals.iter().filter(|(_, _, arg)| constant(arg).is_none()).filter_map(|(caller, _, _)| relay(caller)).collect();
+        arrivals.retain(|(caller, _, _)| relay(caller).is_none());
+        for (module, name, call) in calls() {
+            if relayed.iter().any(|source| written(&module.resolve(&call.callee)).ends_with(source)) {
+                arrivals.push((name.as_str(), call.callee.as_str(), call.args.first().map(String::as_str)));
             }
-            None => reach.open.push(format!("{caller} passes a number computed at run time to {callee}")),
         }
-    }
-    // A function that passes a number on can be called with any number
-    // once its address is taken.
-    for name in &found.escaped {
-        reach.open.push(format!("the address of {name}, which passes a system call number on, is taken"));
-    }
-    let functions = &module.functions;
-    if functions.is_empty() || !ir.contains("@nxm_sys(") && ir.contains("asm sideeffect \"syscall\"") {
-        reach.open.push("the module still has inline syscall instructions".to_string());
-    }
-    // Assembly that was not the plain instruction and so stayed: the number
-    // is read where the text itself loads it, as in a native object.
-    for line in ir.lines() {
-        let Some(at) = line.find(" asm ") else { continue };
-        let Some(text) = line[at..].split('"').nth(1) else { continue };
-        let statements: Vec<&str> =
-            text.split("\\0A").flat_map(|l| l.split(';')).map(|l| l.trim_start_matches("\\09").trim()).collect();
-        for (i, statement) in statements.iter().enumerate() {
-            if *statement != "syscall" {
-                continue;
-            }
-            let number = statements[..i].iter().rev().find_map(|earlier| {
-                let rest = earlier.strip_prefix("mov")?.trim_start_matches(['l', 'q']).trim_start();
-                let (value, register) = rest.split_once(',')?;
-                matches!(register.trim(), "%rax" | "%eax").then_some(())?;
-                value.trim().strip_prefix("$$")?.parse::<u64>().ok()
-            });
-            match number {
+        for (caller, callee, arg) in arrivals {
+            match constant(&arg) {
                 Some(number) => {
                     reach.numbers.insert(number);
                 }
-                None => reach.open.push("inline assembly makes a system call with a number it does not load itself".to_string()),
+                None => reach.open.push(format!("{caller} passes a number computed at run time to {callee}")),
             }
         }
+        // A function that passes a number on can be called with any number
+        // once its address is taken.
+        for name in &found.escaped {
+            reach.open.push(format!("the address of {name}, which passes a system call number on, is taken"));
+        }
+        if all.iter().all(|m| m.functions.is_empty()) {
+            reach.open.push("the module still has inline syscall instructions".to_string());
+        }
+        reach.open.sort();
+        reach.open.dedup();
+        reach
     }
-    reach.open.sort();
-    reach.open.dedup();
-    reach
+}
+
+pub fn from_ir(ir: &str) -> Reach {
+    let mut reader = Reader::default();
+    reader.add(ir);
+    reader.finish()
 }
 
 /// `llvm-objdump -d --no-show-raw-insn` output, AT&T syntax. The number is
@@ -272,8 +286,18 @@ fn print(reach: &Reach) {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-syscalls <ir|native> < input, or image --projected <dir> --table <tsv> [--also <json> --objects <file>] --out <json>";
+    let usage = "usage: nixamura source-syscalls ir [<module.bc>...] | native, < input, or image --projected <dir> --table <tsv> [--also <json> --objects <file>] --out <json>";
     match args {
+        // Several modules, read together: the parts of one program set
+        // that were not linked into one module.
+        [mode, files @ ..] if mode == "ir" && !files.is_empty() => {
+            let mut reader = Reader::default();
+            for file in files {
+                reader.add(&ir::disassemble(file)?);
+            }
+            print(&reader.finish());
+            Ok(())
+        }
         [mode] if mode == "ir" || mode == "native" => {
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
