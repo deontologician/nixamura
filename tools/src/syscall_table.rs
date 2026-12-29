@@ -21,12 +21,16 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use crate::gen::py;
 
 const DIRS: [&str; 12] =
     ["arch/x86", "block", "fs", "init", "io_uring", "ipc", "kernel", "mm", "net", "security", "drivers", "lib"];
 
 const DEFINE: &str = "SYSCALL_DEFINE";
+
+/// A character of a C identifier.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 
 /// Every `SYSCALL_DEFINEn(name` or `COMPAT_SYSCALL_DEFINEn(name` in `text`,
 /// as (n, name). The macro name has to start a word.
@@ -37,7 +41,7 @@ fn definitions(text: &str) -> Vec<(u32, &str)> {
         let at = from + offset;
         from = at + DEFINE.len();
         let before = text[..at].strip_suffix("COMPAT_").unwrap_or(&text[..at]);
-        if before.chars().next_back().is_some_and(py::is_word) {
+        if before.chars().next_back().is_some_and(is_word) {
             continue;
         }
         let mut rest = text[from..].chars();
@@ -47,8 +51,8 @@ fn definitions(text: &str) -> Vec<(u32, &str)> {
         if rest.next() != Some('(') {
             continue;
         }
-        let name = rest.as_str().trim_start_matches(py::is_space);
-        let len = name.find(|c| !py::is_word(c)).unwrap_or(name.len());
+        let name = rest.as_str().trim_start();
+        let len = name.find(|c| !is_word(c)).unwrap_or(name.len());
         if len == 0 {
             continue;
         }
@@ -98,7 +102,7 @@ fn arities(src: &Path) -> Result<HashMap<String, u32>, String> {
 
 /// The fields of a table line, without its comment.
 fn fields(line: &str) -> Vec<&str> {
-    py::split(line.split('#').next().unwrap_or_default()).collect()
+    line.split('#').next().unwrap_or_default().split_whitespace().collect()
 }
 
 fn is_64bit(abi: &str) -> bool {
@@ -134,10 +138,10 @@ fn table(src: &Path) -> Result<Vec<(i64, u32, String, String)>, String> {
 
 fn prune(keep_file: &str, tbl: &str) -> Result<(), String> {
     let words = fs::read_to_string(keep_file).map_err(|error| format!("{keep_file}: {error}"))?;
-    if py::split(&words).any(|word| word == "all") {
+    if words.split_whitespace().any(|word| word == "all") {
         return Ok(());
     }
-    let keep = py::split(&words).map(number).collect::<Result<HashSet<i64>, String>>()?;
+    let keep = words.split_whitespace().map(number).collect::<Result<HashSet<i64>, String>>()?;
     let text = fs::read_to_string(tbl).map_err(|error| format!("{tbl}: {error}"))?;
     let mut out = String::new();
     let mut removed = 0;

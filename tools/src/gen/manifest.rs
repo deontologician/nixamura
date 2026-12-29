@@ -1,27 +1,60 @@
 // SPDX-License-Identifier: GPL-2.0
 //! manifest.json: every assumption the image relies on.
 
-use super::json::Json;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::facts::{Facts, Syscalls};
 use super::kconfig::ConfigOption;
-use super::py;
 use super::rootfs::Stats;
 use super::unit::Service;
 
-/// The strings of a list in the facts, for joining into a sentence.
-fn strings(value: Option<&Json>) -> Vec<String> {
-    value.map(Json::items).unwrap_or_default().iter().map(py::to_str).collect()
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest<'a> {
+    schema: &'static str,
+    closure: Closure<'a>,
+    kernel_config: Vec<Reason>,
+    system_calls: Option<Surface<'a>>,
+    assumptions: Vec<Assumption>,
 }
 
-fn count(value: u64) -> Json {
-    Json::Int(value.into())
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Closure<'a> {
+    host_name: &'a str,
+    platform: &'a str,
+    store_paths: Vec<&'a String>,
+    files: u64,
+    dirs: u64,
+    symlinks: u64,
+    bytes: u64,
 }
 
-/// `len()` of a list in the analysis.
-fn len(value: &Json) -> usize {
-    match value {
-        Json::Object(pairs) => pairs.len(),
-        other => other.items().len(),
-    }
+#[derive(Serialize)]
+struct Reason {
+    option: String,
+    value: String,
+    reason: String,
+}
+
+/// What the call-site analysis found.
+#[derive(Serialize)]
+struct Surface<'a> {
+    analysed_objects: Value,
+    programs_reached: Value,
+    call_sites_reached: Value,
+    system_calls_kept: &'a [String],
+    unresolved_sites: &'a [Value],
+}
+
+#[derive(Serialize)]
+struct Assumption {
+    id: String,
+    class: &'static str,
+    statement: String,
+    source: String,
+    guard: String,
 }
 
 /// Every assumption the image relies on, and how each is secured.
@@ -30,31 +63,28 @@ fn len(value: &Json) -> usize {
 /// class "acknowledged": neither derived nor guarded; the author listed its
 ///                       id in nixamura.assume. These are the debts against
 ///                       the project's soundness rule.
-pub fn emit_manifest(
-    facts: &Json,
+pub fn emit_manifest<'a>(
+    facts: &'a Facts,
     services: &[Service],
     config_opts: &[ConfigOption],
-    store_paths: &[String],
+    store_paths: &'a [String],
     stats: &Stats,
-    syscalls: Option<&Json>,
-) -> Result<Json, String> {
+    syscalls: Option<&'a Syscalls>,
+) -> Manifest<'a> {
     let mut assumptions = Vec::new();
-    let mut add = |ident: Json, class: &str, statement: Json, source: Json, guard: Json| {
-        assumptions.push(Json::object([
-            ("id", ident),
-            ("class", Json::str(class)),
-            ("statement", statement),
-            ("source", source),
-            ("guard", guard),
-        ]));
-    };
     let mut fixed = |ident: &str, statement: &str, source: &str, guard: &str| {
-        add(Json::str(ident), "static", Json::str(statement), Json::str(source), Json::str(guard));
+        assumptions.push(Assumption {
+            id: ident.into(),
+            class: "static",
+            statement: statement.into(),
+            source: source.into(),
+            guard: guard.into(),
+        });
     };
 
     let immutable = "none needed: the value lives in the read-only image";
     let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
-    let targets = strings(facts.get("targets")).join(", ");
+    let targets = facts.targets.join(", ");
     fixed(
         "service-set",
         &format!(
@@ -62,18 +92,18 @@ pub fn emit_manifest(
              Roots: {}; the rest are pulled in by Wants=, \
              Requires= or a target ({}).",
             names.join(", "),
-            strings(facts.get("roots")).join(", "),
+            facts.roots.join(", "),
             if targets.is_empty() { "no targets" } else { &targets },
         ),
         "nixamura.services; systemd Wants=, Requires=, After=, Before=",
         immutable,
     );
-    if facts.get("allocatedIds").is_some_and(py::truthy) {
+    if !facts.allocated_ids.is_empty() {
         fixed(
             "ids/allocated",
             &format!(
                 "Accounts without a static id get one at build time instead of at activation: {}.",
-                strings(facts.get("allocatedIds")).join(", ")
+                facts.allocated_ids.join(", ")
             ),
             "users.users; users.groups",
             "none needed: ids are only visible through the generated /etc/passwd and /etc/group",
@@ -98,16 +128,13 @@ pub fn emit_manifest(
             immutable,
         );
     }
-    let net = facts.at("network")?;
-    let iface = net.at("interface")?;
+    let net = &facts.network;
+    let iface = &net.interface;
     fixed(
         "network/address",
         &format!(
             "{} has {}/{}, default route via {}.",
-            py::to_str(iface.at("name")?),
-            py::to_str(iface.at("address")?),
-            py::to_str(iface.at("prefixLength")?),
-            py::to_str(net.at("defaultGateway")?),
+            iface.name, iface.address, iface.prefix_length, net.default_gateway,
         ),
         "networking.interfaces; networking.defaultGateway",
         immutable,
@@ -122,7 +149,7 @@ pub fn emit_manifest(
         "generator",
         "a missing feature fails loudly: ENOSYS or a boot failure",
     );
-    let mut surface = Json::Null;
+    let mut surface = None;
     match syscalls {
         None => fixed(
             "kernel/syscall-surface",
@@ -131,21 +158,22 @@ pub fn emit_manifest(
             "none needed",
         ),
         Some(syscalls) => {
-            let st = syscalls.at("stats")?;
-            let stat = |key: &str| st.get(key).cloned().unwrap_or(Json::Int(0));
-            let names = syscalls.at("names")?;
-            let dynamic = syscalls.at("dynamic")?;
-            surface = Json::object([
-                ("analysed_objects", stat("objects")),
-                ("programs_reached", stat("executables_reached")),
-                ("call_sites_reached", stat("sites_reached")),
-                ("system_calls_kept", names.clone()),
-                ("unresolved_sites", dynamic.clone()),
-            ]);
+            let stat = |key: &str| syscalls.stats.get(key).cloned().unwrap_or(Value::from(0));
+            surface = Some(Surface {
+                analysed_objects: stat("objects"),
+                programs_reached: stat("executables_reached"),
+                call_sites_reached: stat("sites_reached"),
+                system_calls_kept: &syscalls.names,
+                unresolved_sites: &syscalls.dynamic,
+            });
             let trap = "kernel/nixamura/strict.c: a removed call is logged on the console \
                         and the caller is killed with SIGSYS";
-            let models = st.get("library_models").map(len).unwrap_or(0);
-            let modeled_sites = py::to_str(&stat("modeled_sites"));
+            let models = match syscalls.stats.get("library_models") {
+                Some(Value::Array(models)) => models.len(),
+                Some(Value::Object(models)) => models.len(),
+                _ => 0,
+            };
+            let modeled_sites = stat("modeled_sites").to_string();
             if models > 0 || modeled_sites != "0" {
                 fixed(
                     "kernel/syscall-surface/models",
@@ -162,13 +190,13 @@ pub fn emit_manifest(
                     trap,
                 );
             }
-            if py::truthy(syscalls.at("open")?) {
+            if syscalls.open {
                 fixed(
                     "kernel/syscall-surface",
                     &format!(
                         "{} reachable call sites take their system call number \
                          from run-time input, so the kernel keeps every system call.",
-                        len(dynamic)
+                        syscalls.dynamic.len()
                     ),
                     "call-site extractor (tools/src/callsites.rs)",
                     "none needed",
@@ -181,9 +209,9 @@ pub fn emit_manifest(
                          found at {} call sites in {} \
                          loaded objects. Every other system call is removed from the kernel, with the \
                          code only it reached.",
-                        len(names),
-                        py::to_str(&stat("sites_reached")),
-                        py::to_str(&stat("objects_loaded")),
+                        syscalls.names.len(),
+                        stat("sites_reached"),
+                        stat("objects_loaded"),
                     ),
                     "call-site extractor (tools/src/callsites.rs)",
                     trap,
@@ -227,42 +255,38 @@ pub fn emit_manifest(
     );
     // Vouched for by the author in nixamura.assume; the extractor refuses to
     // build while any of these is unacknowledged.
-    for item in facts.at("assumptions")?.items() {
-        add(
-            item.at("id")?.clone(),
-            "acknowledged",
-            item.at("statement")?.clone(),
-            item.at("source")?.clone(),
-            item.at("guard")?.clone(),
-        );
+    for item in &facts.assumptions {
+        assumptions.push(Assumption {
+            id: item.id.clone(),
+            class: "acknowledged",
+            statement: item.statement.clone(),
+            source: item.source.clone(),
+            guard: item.guard.clone(),
+        });
     }
 
-    let mut sorted_paths: Vec<&String> = store_paths.iter().collect();
-    sorted_paths.sort();
-    let closure = Json::object([
-        ("hostName", facts.at("hostName")?.clone()),
-        ("platform", facts.at("platform")?.clone()),
-        ("storePaths", Json::Array(sorted_paths.into_iter().map(Json::str).collect())),
-        ("files", count(stats.files)),
-        ("dirs", count(stats.dirs)),
-        ("symlinks", count(stats.symlinks)),
-        ("bytes", count(stats.bytes)),
-    ]);
-    let kernel_config = config_opts
-        .iter()
-        .map(|opt| {
-            Json::object([
-                ("option", Json::str(format!("CONFIG_{}", opt.option))),
-                ("value", Json::str(&opt.value)),
-                ("reason", Json::str(&opt.why)),
-            ])
-        })
-        .collect();
-    Ok(Json::object([
-        ("schema", Json::str("nixamura.manifest/v2")),
-        ("closure", closure),
-        ("kernelConfig", Json::Array(kernel_config)),
-        ("systemCalls", surface),
-        ("assumptions", Json::Array(assumptions)),
-    ]))
+    let mut store_paths: Vec<&String> = store_paths.iter().collect();
+    store_paths.sort();
+    Manifest {
+        schema: "nixamura.manifest/v2",
+        closure: Closure {
+            host_name: &facts.host_name,
+            platform: &facts.platform,
+            store_paths,
+            files: stats.files,
+            dirs: stats.dirs,
+            symlinks: stats.symlinks,
+            bytes: stats.bytes,
+        },
+        kernel_config: config_opts
+            .iter()
+            .map(|opt| Reason {
+                option: format!("CONFIG_{}", opt.option),
+                value: opt.value.clone(),
+                reason: opt.why.clone(),
+            })
+            .collect(),
+        system_calls: surface,
+        assumptions,
+    }
 }

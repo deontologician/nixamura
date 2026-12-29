@@ -4,49 +4,41 @@
 use std::collections::BTreeMap;
 
 use super::closure_c::emit_closure_c;
-use super::json::{self, Json};
-use super::kconfig::netmask;
-use super::py;
+use super::facts::{Facts, ServiceFact, Setting, Syscalls};
+use super::kconfig::{kernel_config, netmask};
+use super::manifest::emit_manifest;
+use super::rootfs::Stats;
 use super::unit::*;
 
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
 }
 
-fn list(items: &[&str]) -> Json {
-    Json::Array(items.iter().map(|item| Json::str(*item)).collect())
+fn s(text: &str) -> Setting {
+    Setting::Text(text.into())
+}
+
+fn list(items: &[&str]) -> Setting {
+    Setting::List(items.iter().map(|item| s(item)).collect())
 }
 
 /// The facts of a service named svc, with these settings added to its unit.
-fn fact(service_config: &[(&str, Json)]) -> Json {
-    let mut config = Json::object([("ExecStart", Json::str("/bin/svc")), ("User", Json::str("svc"))]);
-    for (key, value) in service_config {
-        config.set(*key, value.clone());
+fn fact(service_config: &[(&str, Setting)]) -> ServiceFact {
+    let mut config = BTreeMap::from([("ExecStart".to_string(), s("/bin/svc")), ("User".to_string(), s("svc"))]);
+    config.extend(service_config.iter().map(|(key, value)| (key.to_string(), value.clone())));
+    ServiceFact {
+        name: "svc".into(),
+        uid: Some(7),
+        gid: Some(7),
+        explicit_user: true,
+        user: User { name: "svc".into(), group: "svc".into(), home: "/var/empty".into(), shell: "/bin/nologin".into() },
+        service_config: config,
+        ..Default::default()
     }
-    Json::object([
-        ("name", Json::str("svc")),
-        ("uid", Json::Int(7)),
-        ("gid", Json::Int(7)),
-        ("explicitUser", Json::Bool(true)),
-        (
-            "user",
-            Json::object([
-                ("name", Json::str("svc")),
-                ("group", Json::str("svc")),
-                ("home", Json::str("/var/empty")),
-                ("shell", Json::str("/bin/nologin")),
-            ]),
-        ),
-        ("serviceConfig", config),
-    ])
 }
 
-fn service(service_config: &[(&str, Json)]) -> Result<Service, String> {
+fn service(service_config: &[(&str, Setting)]) -> Result<Service, String> {
     Service::new(&fact(service_config), "localhost")
-}
-
-fn s(text: &str) -> Json {
-    Json::str(text)
 }
 
 /// Exec lines: the plain subset parses, everything systemd would expand is refused.
@@ -97,19 +89,20 @@ fn exec_line_errors_say_what_is_wrong() {
 
 #[test]
 fn values_parse() {
-    assert_eq!(parse_duration_ms(&s("10s"), "t"), Ok(10000));
-    assert_eq!(parse_duration_ms(&s("500ms"), "t"), Ok(500));
-    assert_eq!(parse_duration_ms(&Json::Int(2), "t"), Ok(2000));
-    assert_eq!(parse_duration_ms(&s("1min"), "t"), Ok(60000));
-    assert_eq!(parse_duration_ms(&s("soon"), "t"), Err("t: cannot parse time span 'soon'".to_string()));
+    assert_eq!(parse_duration_ms("10s", "t"), Ok(10000));
+    assert_eq!(parse_duration_ms("500ms", "t"), Ok(500));
+    assert_eq!(parse_duration_ms(&Setting::Int(2).to_string(), "t"), Ok(2000));
+    assert_eq!(parse_duration_ms(&Setting::Float(1.5).to_string(), "t"), Ok(1500));
+    assert_eq!(parse_duration_ms("1min", "t"), Ok(60000));
+    assert_eq!(parse_duration_ms("soon", "t"), Err("t: cannot parse time span \"soon\"".to_string()));
 
-    assert_eq!(parse_mode(&s("0750"), "t"), Ok(0o750));
-    assert!(parse_mode(&s("rwx"), "t").is_err());
+    assert_eq!(parse_mode("0750", "t"), Ok(0o750));
+    assert!(parse_mode("rwx", "t").is_err());
     assert_eq!(
-        parse_caps(Some(list(&["CAP_NET_BIND_SERVICE CAP_SYS_RESOURCE"])), "t"),
+        parse_caps(&strings(&["CAP_NET_BIND_SERVICE cap_sys_resource"]), "t"),
         Ok(strings(&["CAP_NET_BIND_SERVICE", "CAP_SYS_RESOURCE"]))
     );
-    assert!(parse_caps(Some(list(&["~CAP_SYS_ADMIN"])), "t").is_err());
+    assert!(parse_caps(&strings(&["~CAP_SYS_ADMIN"]), "t").is_err());
     assert_eq!(netmask(24), "255.255.255.0");
     assert_eq!(netmask(20), "255.255.240.0");
     assert_eq!(c_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\012\"");
@@ -131,13 +124,13 @@ fn unit_settings_resolve() {
     assert_eq!(svc.env["USER"], "svc");
     assert_eq!((svc.umask, svc.restart.as_str(), svc.restart_ms), (0o027, "always", 2000));
     assert_eq!(service(&[]).unwrap().restart_ms, DEFAULT_RESTART_MS);
-    assert!(service(&[("DynamicUser", Json::Bool(true))]).is_err());
+    assert!(service(&[("DynamicUser", Setting::Flag(true))]).is_err());
     assert!(service(&[("Type", s("socket"))]).is_err());
     assert!(service(&[("Type", s("forking")), ("Restart", s("always"))]).unwrap().forking);
     assert!(service(&[("Restart", s("on-watchdog"))]).is_err());
     let lim = service(&[
         ("Restart", s("on-failure")),
-        ("LimitNOFILE", Json::Int(4096)),
+        ("LimitNOFILE", Setting::Int(4096)),
         ("SuccessExitStatus", s("2 SIGUSR1")),
         ("WorkingDirectory", s("/srv")),
     ])
@@ -161,11 +154,11 @@ fn unit_settings_resolve() {
 
 #[test]
 fn unit_errors_say_what_is_wrong() {
-    let error = |settings: &[(&str, Json)]| service(settings).unwrap_err();
-    assert_eq!(error(&[("DynamicUser", Json::Bool(true))]), "service svc: settings not understood: DynamicUser");
+    let error = |settings: &[(&str, Setting)]| service(settings).unwrap_err();
+    assert_eq!(error(&[("DynamicUser", Setting::Flag(true))]), "service svc: settings not understood: DynamicUser");
     assert_eq!(error(&[("Type", s("socket"))]), "service svc: Type=socket is not supported");
     assert_eq!(error(&[("Restart", s("on-watchdog"))]), "service svc: Restart=on-watchdog is not supported");
-    assert_eq!(error(&[("SuccessExitStatus", s("TEMPFAIL"))]), "service svc: cannot parse exit status 'TEMPFAIL'");
+    assert_eq!(error(&[("SuccessExitStatus", s("TEMPFAIL"))]), "service svc: cannot parse exit status \"TEMPFAIL\"");
     assert_eq!(error(&[("RuntimeDirectory", s("a/../b"))]), "service svc: RuntimeDirectory=a/../b is not supported");
     assert_eq!(
         error(&[("ExecStart", list(&["/bin/a", "/bin/b"]))]),
@@ -174,8 +167,7 @@ fn unit_errors_say_what_is_wrong() {
 }
 
 fn named(name: &str, after: &[&str]) -> Service {
-    let mut fact = fact(&[]);
-    fact.set("name", Json::str(name));
+    let fact = ServiceFact { name: name.into(), ..fact(&[]) };
     let mut svc = Service::new(&fact, "localhost").unwrap();
     svc.after = strings(after);
     svc
@@ -195,9 +187,9 @@ fn start_order() {
 /// octal modes octal.
 #[test]
 fn generated_c() {
-    let facts = Json::object([("hostName", s("h")), ("platform", s("p"))]);
+    let facts = Facts { host_name: "h".into(), platform: "p".into(), ..Default::default() };
     let order = order_services(vec![named("a", &["c"]), named("b", &["a"]), named("c", &[])]).unwrap();
-    let text = emit_closure_c(&facts, &order).unwrap();
+    let text = emit_closure_c(&facts, &order);
     assert_eq!(text.matches("nxm_spawn(").count(), 3);
     assert!(text.contains("c_unit.pid = -1;"));
     assert!(text.contains("nxm_umask(0022);"));
@@ -205,43 +197,132 @@ fn generated_c() {
     assert!(!text.contains("nxm_wait_started(&b_unit)"));
 }
 
-/// The manifest is compared byte for byte, so the JSON writer has to match
-/// Python's json.dumps(indent=2), and the reader has to keep key order.
+/// A setting is a scalar or a list, and reads as the unit file would spell it.
 #[test]
-fn json_round_trip() {
-    let text = "{\"b\": [1, -2, 1.5, 1e-05, 1e+16, true, null], \"a\": {}, \"c\": [], \
-                \"s\": \"\u{e9}\u{1f600}\\\"\\\\\\n\\u0001\u{7f}/\"}";
-    let value = json::parse(text).unwrap();
-    let keys: Vec<&str> = value.pairs().iter().map(|(key, _)| key.as_str()).collect();
-    assert_eq!(keys, ["b", "a", "c", "s"]);
-    assert_eq!(
-        json::dumps(&value),
-        "{\n  \"b\": [\n    1,\n    -2,\n    1.5,\n    1e-05,\n    1e+16,\n    true,\n    null\n  ],\n  \"a\": {},\n  \
-         \"c\": [],\n  \"s\": \"\\u00e9\\ud83d\\ude00\\\"\\\\\\n\\u0001\\u007f/\"\n}"
-    );
-    // Escapes read back as the characters they name, surrogate pairs included.
-    let escaped = "\"\\u00e9\\ud83d\\ude00\\/\"";
-    assert_eq!(json::parse(escaped), Ok(Json::str("\u{e9}\u{1f600}/")));
-    assert_eq!(json::parse(r#"{"k": 1, "j": 2, "k": 3}"#).unwrap(), Json::object([("k", Json::Int(3)), ("j", Json::Int(2))]));
-    for bad in ["", "{", "[1,]", "{\"a\" 1}", "01", "1.", "\"\t\"", "nul", "1 2"] {
-        assert!(json::parse(bad).is_err(), "{bad}");
+fn settings_read() {
+    let read = |text: &str| serde_json::from_str::<Setting>(text).unwrap();
+    assert_eq!(read("\"a\""), s("a"));
+    assert_eq!(read("[\"a\", 2, true]").list(), [s("a"), Setting::Int(2), Setting::Flag(true)]);
+    assert_eq!(read("7").list(), [Setting::Int(7)]);
+    assert!(read("null").list().is_empty());
+    assert_eq!(read("[\"a b\", 2, false, 0.5]").to_string(), "a b 2 false 0.5");
+    assert!(serde_json::from_str::<Setting>("{}").is_err());
+    for (text, flag) in [("true", true), ("\"yes\"", true), ("\"on\"", true), ("1", true), ("false", false), ("\"no\"", false)] {
+        assert_eq!(read(text).flag(), Ok(flag), "{text}");
     }
+    assert!(read("\"maybe\"").flag().is_err());
+    assert!(service(&[("NoNewPrivileges", s("on"))]).unwrap().no_new_privs);
+    assert!(!service(&[("NoNewPrivileges", s("false"))]).unwrap().no_new_privs);
+    assert_eq!(
+        service(&[("NoNewPrivileges", s("maybe"))]).unwrap_err(),
+        "service svc: NoNewPrivileges: \"maybe\" is not a boolean"
+    );
+    assert_eq!(service(&[("Nice", s(" -5 "))]).unwrap().nice, Some(-5));
+    assert_eq!(service(&[("Nice", s("low"))]).unwrap_err(), "service svc: Nice: \"low\" is not an integer");
+    // No value is the setting left unset, but still a setting that has to be understood.
+    assert_eq!(service(&[("WorkingDirectory", Setting::Null)]).unwrap().cwd, None);
+    assert!(service(&[("Wibble", Setting::Null)]).is_err());
 }
 
+const FACTS: &str = r#"{
+  "schema": "nixamura.closure/v2", "system": "x86_64-linux", "platform": "qemu-x86_64", "ring0": true,
+  "hostName": "box", "kernelParams": ["quiet"],
+  "network": {"interface": {"name": "eth0", "address": "10.0.0.2", "prefixLength": 24}, "defaultGateway": "10.0.0.1"},
+  "firewall": null,
+  "services": [{
+    "name": "web", "type": "simple", "uid": 70, "gid": 70, "description": "",
+    "user": {"name": "web", "group": "web", "home": "/var/empty", "shell": "/bin/nologin"},
+    "serviceConfig": {"ExecStart": "/bin/web --port 80", "ExecStartPre": ["/bin/a", "-/bin/b"], "RestartSec": 5,
+                      "Restart": "always", "NoNewPrivileges": true, "LimitNOFILE": 1024},
+    "stop": {"timeout": 10}, "conditions": {"ConditionPathExists": ["/etc/web"]},
+    "listen": [{"type": "stream", "address": "80"}], "after": ["db.service"]
+  }, {
+    "name": "db", "uid": 71, "gid": 71,
+    "user": {"name": "db", "group": "db", "home": "/var/lib/db", "shell": "/bin/nologin"},
+    "serviceConfig": {"ExecStart": "/bin/db", "Type": "notify"}
+  }],
+  "assumptions": [{"id": "a/b", "statement": "s", "source": "src", "guard": "none"}]
+}"#;
+
+/// The facts file reads into the structures; fields nothing reads (system,
+/// a service's type) are allowed, a missing or mistyped one is not.
 #[test]
-fn python_text() {
-    assert_eq!(py::repr("it's"), "\"it's\"");
-    assert_eq!(py::repr("a\"b'\n"), "'a\"b\\'\\n'");
-    assert_eq!(py::float_repr(0.1), "0.1");
-    assert_eq!(py::float_repr(100.0), "100.0");
-    assert_eq!(py::float_repr(1e22), "1e+22");
-    assert_eq!(py::float_repr(-1.5e-7), "-1.5e-07");
-    assert_eq!(py::float_repr(0.0001), "0.0001");
-    assert_eq!(py::float_repr(123456789012345680.0), "1.2345678901234568e+17");
-    assert_eq!(py::to_str(&Json::Bool(true)), "True");
-    assert_eq!(py::to_str(&list(&["a"])), "['a']");
-    assert_eq!(py::splitlines("a\r\nb\rc\n"), ["a", "b", "c"]);
-    assert_eq!(py::split(" a\tb\u{1f}c ").collect::<Vec<_>>(), ["a", "b", "c"]);
+fn facts_read() {
+    let facts: Facts = serde_json::from_str(FACTS).unwrap();
+    assert_eq!((facts.host_name.as_str(), facts.network.interface.prefix_length, facts.cpus), ("box", 24, None));
+    assert!(facts.firewall.is_none() && facts.volumes.is_empty() && !facts.network.ipv6);
+    let services: Vec<Service> = facts.services.iter().map(|fact| Service::new(fact, "box").unwrap()).collect();
+    let web = &services[0];
+    assert_eq!((web.description.as_str(), web.restart_ms, web.stop_ms, web.no_new_privs), ("web", 5000, 10000, true));
+    assert_eq!(web.rlimits, [("NOFILE".to_string(), "1024UL".to_string(), "1024UL".to_string())]);
+    assert_eq!((web.pre.len(), web.pre[1].flags.as_slice()), (2, &["NXM_IGNORE_FAILURE"][..]));
+    assert_eq!(web.conditions, ["nxm_path_exists(\"/etc/web\")"]);
+    assert_eq!((web.after.as_slice(), web.listen[0].port), (&strings(&["db"])[..], 80));
+    let order = order_services(services).unwrap();
+    assert_eq!(order[0].name, "db");
+
+    let without = |field: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(FACTS).unwrap();
+        let (holder, field) = match field.strip_prefix("service.") {
+            Some(field) => (&mut value["services"][0], field),
+            None => (&mut value, field),
+        };
+        holder.as_object_mut().unwrap().remove(field).unwrap();
+        serde_path_to_error::deserialize::<_, Facts>(value).err().map(|error| error.to_string())
+    };
+    assert_eq!(without("hostName").unwrap(), "missing field `hostName`");
+    assert_eq!(without("service.user").unwrap(), "services[0]: missing field `user`");
+    assert_eq!(without("service.serviceConfig").unwrap(), "services[0]: missing field `serviceConfig`");
+    assert_eq!(without("kernelParams"), None);
+    // An account without an id reads, and is refused when the unit is resolved.
+    let mut facts: Facts = serde_json::from_str(&FACTS.replace("\"uid\": 70", "\"uid\": null")).unwrap();
+    assert_eq!(Service::new(&facts.services[0], "box").unwrap_err(), "service web: user web has no uid");
+    facts.services[0].uid = Some(70);
+    assert!(Service::new(&facts.services[0], "box").is_ok());
+    let mistyped = serde_path_to_error::deserialize::<_, Facts>(&mut serde_json::Deserializer::from_str(
+        &FACTS.replace("\"prefixLength\": 24", "\"prefixLength\": \"24\""),
+    ));
+    assert!(mistyped.err().unwrap().to_string().starts_with("network.interface.prefixLength: invalid type"));
+}
+
+/// The manifest carries the closure, each kernel option with its reason, the
+/// analysis and every assumption, in that order.
+#[test]
+fn manifest_written() {
+    let facts: Facts = serde_json::from_str(FACTS).unwrap();
+    let services: Vec<Service> = facts.services.iter().map(|fact| Service::new(fact, "box").unwrap()).collect();
+    let syscalls: Syscalls = serde_json::from_str(
+        r#"{"open": false, "numbers": [0, 1, 202], "names": ["read", "write", "futex"], "dynamic": [],
+            "stats": {"objects": 9, "executables_reached": 2, "sites_reached": 40, "objects_loaded": 5}, "schema": "x"}"#,
+    )
+    .unwrap();
+    let options = kernel_config(&facts, &services, Some(&syscalls), 0).unwrap();
+    let option = |name: &str| options.iter().find(|opt| opt.option == name).map(|opt| opt.value.as_str());
+    assert_eq!(option("FUTEX"), Some("y"));
+    assert_eq!(option("EPOLL"), None);
+    assert_eq!(option("CMDLINE"), Some("\"console=ttyS0 quiet ip=10.0.0.2::10.0.0.1:255.255.255.0::eth0:off\""));
+    let paths = strings(&["/nix/store/b", "/nix/store/a"]);
+    let stats = Stats { files: 3, dirs: 2, symlinks: 1, bytes: 10 };
+    let manifest = serde_json::to_value(emit_manifest(&facts, &services, &options, &paths, &stats, Some(&syscalls))).unwrap();
+    let text = serde_json::to_string(&emit_manifest(&facts, &services, &options, &paths, &stats, Some(&syscalls))).unwrap();
+    let at = |key: &str| text.find(&format!("\"{key}\":")).unwrap();
+    assert!(at("schema") < at("closure") && at("closure") < at("kernelConfig") && at("systemCalls") < at("assumptions"));
+    assert_eq!(manifest["schema"], "nixamura.manifest/v2");
+    assert_eq!(manifest["closure"]["storePaths"], serde_json::json!(["/nix/store/a", "/nix/store/b"]));
+    assert_eq!(manifest["closure"]["bytes"], 10);
+    assert_eq!(manifest["kernelConfig"][0], serde_json::json!({"option": "CONFIG_64BIT", "value": "y", "reason": "platform qemu-x86_64"}));
+    assert_eq!(manifest["systemCalls"]["system_calls_kept"], serde_json::json!(["read", "write", "futex"]));
+    assert_eq!(manifest["systemCalls"]["analysed_objects"], 9);
+    let assumptions = manifest["assumptions"].as_array().unwrap();
+    assert_eq!(assumptions[0]["id"], "service-set");
+    assert_eq!(assumptions[0]["class"], "static");
+    assert_eq!(
+        assumptions.last().unwrap(),
+        &serde_json::json!({"id": "a/b", "class": "acknowledged", "statement": "s", "source": "src", "guard": "none"})
+    );
+    // Without an analysis the kernel keeps every call and the manifest says so.
+    let manifest = serde_json::to_value(emit_manifest(&facts, &services, &options, &paths, &stats, None)).unwrap();
+    assert!(manifest["systemCalls"].is_null());
 }
 
 #[test]

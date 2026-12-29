@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 
 [profile.release]
 opt-level = 3

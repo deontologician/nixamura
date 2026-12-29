@@ -14,7 +14,6 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 
-use crate::gen::py;
 
 /// LLVM bitcode starts with these bytes; anything else is machine code.
 const BITCODE_MAGIC: &[u8] = b"BC\xc0\xde";
@@ -28,7 +27,7 @@ fn output(program: &str, args: &[&str]) -> Result<(String, bool), String> {
 /// Every `[A-Za-z_.$][\w.$]*` in `text`: the names a linker script mentions.
 fn names(text: &str) -> impl Iterator<Item = &str> {
     let starts = |c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '.' | '$');
-    let continues = |c: char| py::is_word(c) || matches!(c, '.' | '$');
+    let continues = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '$');
     let mut rest = text;
     std::iter::from_fn(move || {
         let start = rest.find(starts)?;
@@ -50,7 +49,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             if !ok {
                 return Err(format!("llvm-ar t {archive} failed"));
             }
-            members.extend(py::split(&listing).map(String::from));
+            members.extend(listing.split_whitespace().map(String::from));
         }
     }
     let mut native = Vec::new();
@@ -70,8 +69,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         // nm's exit status is not checked: it complains about objects without
         // symbols and still lists the rest.
         let (listing, _) = output(nm, &nm_args)?;
-        for line in py::splitlines(&listing) {
-            let fields: Vec<&str> = py::split(line).collect();
+        for line in listing.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
             // Undefined, or weak: "U", "w" or "v".
             if fields.len() == 2 && "Uwv".contains(fields[0]) {
                 keep.insert(fields[1].to_string());
@@ -84,8 +83,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     for seed in seeds {
         let text = fs::read_to_string(seed).map_err(|error| format!("{seed}: {error}"))?;
         for line in text.split_inclusive('\n') {
-            if !py::strip(line).is_empty() && !line.starts_with('#') {
-                keep.insert(py::strip(line).to_string());
+            if !line.trim().is_empty() && !line.starts_with('#') {
+                keep.insert(line.trim().to_string());
             }
         }
     }

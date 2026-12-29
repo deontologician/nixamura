@@ -20,10 +20,9 @@
 //! the init system once, at build time, and writes down what would have happened.
 
 mod closure_c;
-pub mod json;
+mod facts;
 mod kconfig;
 mod manifest;
-pub mod py;
 mod rootfs;
 #[cfg(test)]
 mod tests;
@@ -32,10 +31,8 @@ mod unit;
 use std::fs;
 use std::path::Path;
 
-use json::Json;
+use facts::{Facts, Syscalls, SCHEMA};
 use unit::Service;
-
-const SCHEMA: &str = "nixamura.closure/v2";
 
 const USAGE: &str = "usage: nixamura gen --facts F --store-paths P [--syscalls S] --out DIR";
 
@@ -82,12 +79,25 @@ fn read(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
 }
 
-fn read_json(path: &str) -> Result<Json, String> {
-    json::parse(&read(path)?).map_err(|error| format!("{path}: {error}"))
+/// A JSON file as a `T`. An error names the field it is about.
+fn read_json<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
+    let text = read(path)?;
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text))
+        .map_err(|error| format!("{path}: {error}"))
 }
 
-/// `path` made absolute and tidied without looking at the filesystem, like
-/// Python's os.path.abspath: the directory is written into initramfs.list.
+/// The facts file. Its schema is looked at first, so that a file of another
+/// version is called that and not a file with a field missing.
+fn read_facts(path: &str) -> Result<Facts, String> {
+    let value: serde_json::Value = read_json(path)?;
+    if value["schema"] != SCHEMA {
+        return Err(format!("{path}: facts schema is {}, expected {SCHEMA:?}", value["schema"]));
+    }
+    serde_path_to_error::deserialize(value).map_err(|error| format!("{path}: {error}"))
+}
+
+/// `path` made absolute and tidied without looking at the filesystem: the
+/// directory is written into initramfs.list.
 fn absolute(path: &str) -> Result<String, String> {
     let joined = if path.starts_with('/') {
         path.to_string()
@@ -120,15 +130,12 @@ fn is_bootstrap(path: &str) -> bool {
 pub fn main(args: &[String]) -> Result<(), String> {
     let args = parse_args(args)?;
 
-    let facts = read_json(&args.facts)?;
-    if facts.get("schema").and_then(Json::as_str) != Some(SCHEMA) {
-        let found = facts.get("schema").map(py::value_repr).unwrap_or("None".into());
-        return Err(format!("facts schema is {found}, expected {}", py::repr(SCHEMA)));
-    }
+    let facts = read_facts(&args.facts)?;
     // The facts file is in the closure of whatever built this, not in the
     // image.
     let facts_path = fs::canonicalize(&args.facts).map_err(|error| format!("{}: {error}", args.facts))?;
-    let store_paths: Vec<String> = py::split(&read(&args.store_paths)?)
+    let store_paths: Vec<String> = read(&args.store_paths)?
+        .split_whitespace()
         .filter(|path| fs::canonicalize(Path::new(path)).ok().as_ref() != Some(&facts_path))
         .map(String::from)
         .collect();
@@ -141,26 +148,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
 
     let outdir = absolute(&args.out)?;
     fs::create_dir_all(&outdir).map_err(|error| format!("{outdir}: {error}"))?;
-    let host = py::to_str(facts.at("hostName")?);
-    let mut services = Vec::new();
-    for fact in facts.at("services")?.items() {
-        services.push(Service::new(fact, &host)?);
-    }
-    let services = unit::order_services(services)?;
+    let services: Result<Vec<Service>, String> =
+        facts.services.iter().map(|fact| Service::new(fact, &facts.host_name)).collect();
+    let services = unit::order_services(services?)?;
 
     let etc_files = rootfs::emit_etc(&facts, &services, &outdir)?;
-    let directories = facts.get("directories").map(Json::items).unwrap_or_default();
-    let (initramfs, stats) =
-        rootfs::emit_initramfs_list(
-            &services,
-            &store_paths,
-            &etc_files,
-            &outdir,
-            facts.get("links"),
-            directories,
-            facts.get("volumes").map(Json::items).unwrap_or_default(),
-        )?;
-    let syscalls = args.syscalls.as_deref().map(read_json).transpose()?;
+    let (initramfs, stats) = rootfs::emit_initramfs_list(&services, &store_paths, &etc_files, &outdir, &facts)?;
+    let syscalls: Option<Syscalls> = args.syscalls.as_deref().map(read_json).transpose()?;
     let syscalls = syscalls.as_ref();
     // Programs that carry the bitcode of their link, which the projection
     // turns into modules for the kernel's link.
@@ -177,19 +171,17 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     let config_opts = kconfig::kernel_config(&facts, &services, syscalls, bitcode_programs)?;
     let keep = match syscalls {
-        Some(syscalls) if !py::truthy(syscalls.at("open")?) => {
-            syscalls.at("numbers")?.items().iter().map(|nr| py::to_str(nr) + "\n").collect()
-        }
+        Some(syscalls) if !syscalls.open => syscalls.numbers.iter().map(|nr| format!("{nr}\n")).collect(),
         _ => "all\n".to_string(),
     };
-    let manifest =
-        manifest::emit_manifest(&facts, &services, &config_opts, &store_paths, &stats, syscalls)?;
+    let manifest = manifest::emit_manifest(&facts, &services, &config_opts, &store_paths, &stats, syscalls);
+    let manifest = serde_json::to_string_pretty(&manifest).map_err(|error| format!("manifest.json: {error}"))?;
     let outputs = [
-        ("closure.c", closure_c::emit_closure_c(&facts, &services)?),
+        ("closure.c", closure_c::emit_closure_c(&facts, &services)),
         ("kernel.config", kconfig::emit_kernel_config(&config_opts)),
         ("initramfs.list", initramfs),
         ("syscalls.keep", keep),
-        ("manifest.json", json::dumps(&manifest) + "\n"),
+        ("manifest.json", manifest + "\n"),
     ];
     for (name, content) in outputs {
         let path = format!("{outdir}/{name}");

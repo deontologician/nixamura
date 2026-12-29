@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::json::Json;
-use super::py;
+use super::facts::{ServiceFact, Setting};
+pub use super::facts::{Group, User};
 
 // include/uapi/linux/capability.h
 const CAPABILITIES: &str = "
@@ -51,13 +51,43 @@ const DIRECTORY_KINDS: [(&str, &str, &str); 5] = [
 /// What each %-specifier stands for, by its letter.
 pub type Specifiers = HashMap<char, String>;
 
-/// A setting that may be one value or a list of them, as a list.
-fn as_list(value: Option<Json>) -> Vec<Json> {
-    match value {
-        None | Some(Json::Null) => Vec::new(),
-        Some(Json::Array(items)) => items,
-        Some(single) => vec![single],
+/// A unit's settings by name. They are taken out as they are understood.
+type Settings = BTreeMap<String, Setting>;
+
+/// A setting that may be one value or a list of them, as a list of texts.
+fn texts(value: Option<Setting>) -> Vec<String> {
+    value.map(Setting::list).unwrap_or_default().iter().map(Setting::to_string).collect()
+}
+
+fn list(sc: &mut Settings, key: &str) -> Vec<String> {
+    texts(sc.remove(key))
+}
+
+fn text(sc: &mut Settings, key: &str) -> Option<String> {
+    sc.remove(key).filter(|value| *value != Setting::Null).map(|value| value.to_string())
+}
+
+fn flag(sc: &mut Settings, key: &str, where_: &str) -> Result<bool, String> {
+    sc.remove(key).map_or(Ok(false), |value| value.flag().map_err(|error| format!("{where_}: {key}: {error}")))
+}
+
+/// How many characters at the start of `text` are a variable's name.
+fn name_len(text: &[char]) -> usize {
+    match text.first() {
+        Some(first) if first.is_ascii_alphabetic() || *first == '_' => {
+            text.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').count()
+        }
+        _ => 0,
     }
+}
+
+fn is_name(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    !chars.is_empty() && name_len(&chars) == chars.len()
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Resolve systemd %-specifiers. All of them are static facts here.
@@ -115,8 +145,7 @@ pub fn parse_command(
             // The first word is the program, the second its argv[0].
             '@' => flags.insert("NXM_ARGV0"),
             _ => {
-                let prefix = py::repr(&prefix.to_string());
-                return Err(format!("{where_}: executable prefix {prefix} is not supported"));
+                return Err(format!("{where_}: executable prefix {prefix:?} is not supported"));
             }
         };
         text = &text[1..];
@@ -166,18 +195,18 @@ pub fn parse_command(
                 have = true;
                 i = end + 1;
             } else {
-                let len = py::identifier_len(&text[i..]);
+                let len = name_len(&text[i..]);
                 let whole = len > 0
                     && !have
                     && quote.is_none()
-                    && (i + len == text.len() || py::is_space(text[i + len]));
+                    && (i + len == text.len() || text[i + len].is_whitespace());
                 if !whole {
                     // systemd leaves a $ that is not a whole word alone.
                     word.push('$');
                     have = true;
                 } else {
                     let name: String = text[i..i + len].iter().collect();
-                    argv.extend(py::split(lookup(&name)?).map(String::from));
+                    argv.extend(lookup(&name)?.split_whitespace().map(String::from));
                     i += len;
                 }
             }
@@ -190,7 +219,7 @@ pub fn parse_command(
         } else if ch == '\'' || ch == '"' {
             quote = Some(ch);
             have = true;
-        } else if py::is_space(ch) {
+        } else if ch.is_whitespace() {
             if have {
                 argv.push(std::mem::take(&mut word));
             }
@@ -216,11 +245,10 @@ pub fn parse_command(
 }
 
 /// An Exec* setting as a list of lines; an empty line resets the list.
-pub fn exec_lines(value: Option<Json>) -> Vec<String> {
+pub fn exec_lines(value: Option<Setting>) -> Vec<String> {
     let mut lines = Vec::new();
-    for line in as_list(value) {
-        let line = py::to_str(&line);
-        if py::strip(&line).is_empty() {
+    for line in texts(value) {
+        if line.trim().is_empty() {
             lines.clear();
         } else {
             lines.push(line);
@@ -230,11 +258,11 @@ pub fn exec_lines(value: Option<Json>) -> Vec<String> {
 }
 
 /// systemd time span -> milliseconds (plain numbers are seconds).
-pub fn parse_duration_ms(value: &Json, where_: &str) -> Result<u64, String> {
+pub fn parse_duration_ms(text: &str, where_: &str) -> Result<u64, String> {
     // The whole of the text must be: number, optional unit, with optional
     // spaces around each.
     fn split(text: &str) -> Option<(f64, &str)> {
-        let text = py::strip(text);
+        let text = text.trim();
         let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
         let mut len = digits(text);
         if len == 0 {
@@ -246,16 +274,15 @@ pub fn parse_duration_ms(value: &Json, where_: &str) -> Result<u64, String> {
             }
             len += 1 + digits(fraction);
         }
-        let unit = py::strip(&text[len..]);
+        let unit = text[len..].trim();
         // No space may split the unit, and a space after the number is only
-        // allowed before a unit or the end, which strip() already covers.
+        // allowed before a unit or the end, which trim() already covers.
         if !unit.bytes().all(|b| b.is_ascii_lowercase()) {
             return None;
         }
         Some((text[..len].parse().ok()?, unit))
     }
 
-    let text = py::to_str(value);
     let scale = |unit: &str| {
         Some(match unit {
             "" | "s" | "sec" => 1000.0,
@@ -265,46 +292,41 @@ pub fn parse_duration_ms(value: &Json, where_: &str) -> Result<u64, String> {
             _ => return None,
         })
     };
-    split(&text)
+    split(text)
         .and_then(|(number, unit)| Some((number * scale(unit)?) as u64))
-        .ok_or_else(|| format!("{where_}: cannot parse time span {}", py::value_repr(value)))
+        .ok_or_else(|| format!("{where_}: cannot parse time span {text:?}"))
 }
 
-pub fn parse_mode(value: &Json, where_: &str) -> Result<u32, String> {
-    let text = py::to_str(value);
+pub fn parse_mode(text: &str, where_: &str) -> Result<u32, String> {
     if !(3..=4).contains(&text.len()) || !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-        return Err(format!("{where_}: cannot parse mode {}", py::value_repr(value)));
+        return Err(format!("{where_}: cannot parse mode {text:?}"));
     }
-    Ok(u32::from_str_radix(&text, 8).expect("checked to be octal digits"))
+    Ok(u32::from_str_radix(text, 8).expect("checked to be octal digits"))
 }
 
-pub fn parse_caps(value: Option<Json>, where_: &str) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    for item in as_list(value) {
-        names.extend(py::split(&py::to_str(&item)).map(str::to_uppercase));
-    }
+pub fn parse_caps(items: &[String], where_: &str) -> Result<Vec<String>, String> {
+    let names: Vec<String> = items.iter().flat_map(|item| item.split_whitespace()).map(str::to_uppercase).collect();
     for name in &names {
-        if !py::split(CAPABILITIES).any(|known| known == name) {
-            return Err(format!("{where_}: unknown or unsupported capability {}", py::repr(name)));
+        if !CAPABILITIES.split_whitespace().any(|known| known == name) {
+            return Err(format!("{where_}: unknown or unsupported capability {name:?}"));
         }
     }
     Ok(names)
 }
 
 /// Limit<NAME>= value -> (soft, hard) as C expressions.
-fn parse_rlimit(value: &Json, where_: &str) -> Result<(String, String), String> {
-    let bad = || format!("{where_}: cannot parse limit {}", py::value_repr(value));
+fn parse_rlimit(text: &str, where_: &str) -> Result<(String, String), String> {
+    let bad = || format!("{where_}: cannot parse limit {text:?}");
     let one = |text: &str| {
-        let text = py::strip(text);
+        let text = text.trim();
         if text == "infinity" {
             Ok("RLIM_INFINITY".to_string())
-        } else if py::is_digits(text) {
+        } else if is_digits(text) {
             Ok(format!("{text}UL"))
         } else {
             Err(bad())
         }
     };
-    let text = py::to_str(value);
     let parts: Vec<&str> = text.split(':').collect();
     if parts.len() > 2 {
         return Err(bad());
@@ -316,11 +338,11 @@ fn parse_rlimit(value: &Json, where_: &str) -> Result<(String, String), String> 
 ///
 /// Numeric exit codes and signal names; systemd's symbolic exit names
 /// (TEMPFAIL and so on) are refused.
-fn parse_statuses(value: Option<Json>, where_: &str) -> Result<Vec<String>, String> {
+fn parse_statuses(items: &[String], where_: &str) -> Result<Vec<String>, String> {
     let mut tests = Vec::new();
-    for item in as_list(value) {
-        for word in py::split(&py::to_str(&item)) {
-            let code = word.parse::<u64>().ok().filter(|code| py::is_digits(word) && *code <= 255);
+    for item in items {
+        for word in item.split_whitespace() {
+            let code = word.parse::<u64>().ok().filter(|code| is_digits(word) && *code <= 255);
             let signal = word
                 .strip_prefix("SIG")
                 .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
@@ -329,7 +351,7 @@ fn parse_statuses(value: Option<Json>, where_: &str) -> Result<Vec<String>, Stri
             } else if signal {
                 tests.push(format!("nxm_signaled(status, {word})"));
             } else {
-                return Err(format!("{where_}: cannot parse exit status {}", py::repr(word)));
+                return Err(format!("{where_}: cannot parse exit status {word:?}"));
             }
         }
     }
@@ -340,12 +362,12 @@ fn parse_statuses(value: Option<Json>, where_: &str) -> Result<Vec<String>, Stri
 fn parse_assignments(items: &[String], where_: &str) -> Result<Vec<(String, String)>, String> {
     let mut env = Vec::new();
     for item in items {
-        for word in py::split(item) {
+        for word in item.split_whitespace() {
             let assignment = word.split_once('=').filter(|(name, value)| {
-                py::is_identifier(name) && !value.chars().any(|c| matches!(c, '"' | '\'' | '\\' | '$'))
+                is_name(name) && !value.chars().any(|c| matches!(c, '"' | '\'' | '\\' | '$'))
             });
             let Some((name, value)) = assignment else {
-                return Err(format!("{where_}: cannot parse environment assignment {}", py::repr(word)));
+                return Err(format!("{where_}: cannot parse environment assignment {word:?}"));
             };
             env.push((name.to_string(), value.to_string()));
         }
@@ -364,18 +386,17 @@ fn read_environment_file(path: &str, where_: &str) -> Result<Vec<(String, String
     }
     let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
     let mut env = Vec::new();
-    // A lone carriage return ends a line too, as when Python reads text.
     for raw in text.split(['\n', '\r']) {
-        let line = py::strip(raw);
+        let line = raw.trim();
         if line.is_empty() || line.starts_with(['#', ';']) {
             continue;
         }
-        let bad = || format!("{where_}: cannot parse line in {path}: {}", py::repr(line));
-        let (name, mut value) = line.split_once('=').filter(|(name, _)| py::is_identifier(name)).ok_or_else(bad)?;
+        let bad = || format!("{where_}: cannot parse line in {path}: {line:?}");
+        let (name, mut value) = line.split_once('=').filter(|(name, _)| is_name(name)).ok_or_else(bad)?;
         let first = value.chars().next();
         if value.chars().count() >= 2 && first == value.chars().last() && matches!(first, Some('\'' | '"')) {
             value = &value[1..value.len() - 1];
-        } else if value.chars().any(|c| py::is_space(c) || matches!(c, '"' | '\'' | '\\')) {
+        } else if value.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
             return Err(bad());
         }
         env.push((name.to_string(), value.to_string()));
@@ -409,22 +430,6 @@ pub struct Command {
     pub flags: Vec<&'static str>,
 }
 
-/// The account a service runs as.
-#[derive(Clone, Debug)]
-pub struct User {
-    pub name: String,
-    pub group: String,
-    pub home: String,
-    pub shell: String,
-}
-
-/// A supplementary group of a service.
-#[derive(Clone, Debug)]
-pub struct Group {
-    pub name: String,
-    pub gid: i64,
-}
-
 /// A credential of a service: a file fixed at build time.
 #[derive(Clone, Debug)]
 pub enum Credential {
@@ -444,6 +449,7 @@ pub struct Service {
     pub requires: Vec<String>,
     pub uid: i64,
     pub gid: i64,
+    /// Supplementary groups.
     pub groups: Vec<Group>,
     pub user: User,
     /// simple, notify, oneshot or forking.
@@ -546,33 +552,23 @@ pub struct Root {
 }
 
 /// The names in a list of units, without the ".service" suffix.
-fn unit_names(value: Option<&Json>) -> Vec<String> {
-    let items = value.map(Json::items).unwrap_or_default();
-    items.iter().map(py::to_str).map(|unit| unit.strip_suffix(".service").unwrap_or(&unit).to_string()).collect()
+fn unit_names(units: &[String]) -> Vec<String> {
+    units.iter().map(|unit| unit.strip_suffix(".service").unwrap_or(unit).to_string()).collect()
 }
 
 impl Service {
-    pub fn new(fact: &Json, host: &str) -> Result<Service, String> {
-        let name = py::to_str(fact.at("name")?);
+    pub fn new(fact: &ServiceFact, host: &str) -> Result<Service, String> {
+        let name = fact.name.clone();
         let ident = c_ident(&name);
-        let description = fact.get("description").filter(|d| py::truthy(d)).map(py::to_str).unwrap_or(name.clone());
-        let (uid, gid) = (fact.int_at("uid")?, fact.int_at("gid")?);
-        let mut groups = Vec::new();
-        for group in fact.get("groups").map(Json::items).unwrap_or_default() {
-            groups.push(Group { name: py::to_str(group.at("name")?), gid: group.int_at("gid")? });
-        }
-        let user = fact.at("user")?;
-        let user = User {
-            name: py::to_str(user.at("name")?),
-            group: py::to_str(user.at("group")?),
-            home: py::to_str(user.at("home")?),
-            shell: py::to_str(user.at("shell")?),
-        };
-        // Settings are taken out as they are understood; what is left at the
-        // end is an error.
-        let mut sc: BTreeMap<String, Json> = fact.at("serviceConfig")?.pairs().iter().cloned().collect();
         let where_ = format!("service {name}");
         let where_ = where_.as_str();
+        let description = if fact.description.is_empty() { name.clone() } else { fact.description.clone() };
+        let uid = fact.uid.ok_or_else(|| format!("{where_}: user {} has no uid", fact.user.name))?;
+        let gid = fact.gid.ok_or_else(|| format!("{where_}: group {} has no gid", fact.user.group))?;
+        let groups = fact.groups.clone();
+        let user = fact.user.clone();
+        // What is left of the settings at the end is an error.
+        let mut sc = fact.service_config.clone();
         let (prefix, instance) = name.split_once('@').unwrap_or((&name, ""));
         let mut spec = Specifiers::from(
             [
@@ -593,9 +589,9 @@ impl Service {
         );
         spec.insert('n', format!("{name}.service"));
 
-        let has_start = sc.get("ExecStart").is_some_and(py::truthy);
-        let mut kind = match sc.remove("Type").filter(py::truthy) {
-            Some(kind) => py::to_str(&kind),
+        let has_start = sc.get("ExecStart").is_some_and(|start| !start.is_empty());
+        let mut kind = match text(&mut sc, "Type").filter(|kind| !kind.is_empty()) {
+            Some(kind) => kind,
             None => if has_start { "simple" } else { "oneshot" }.to_string(),
         };
         if kind == "exec" || kind == "idle" {
@@ -627,46 +623,48 @@ impl Service {
             sc.remove(ignored);
         }
 
-        let restart = sc.remove("Restart").map(|value| py::to_str(&value)).unwrap_or("no".into());
+        let restart = text(&mut sc, "Restart").unwrap_or("no".into());
         if !["no", "always", "on-failure", "on-success", "on-abnormal", "on-abort"].contains(&restart.as_str()) {
             return Err(format!("{where_}: Restart={restart} is not supported"));
         }
-        let success = parse_statuses(sc.remove("SuccessExitStatus"), where_)?;
-        let no_restart = parse_statuses(sc.remove("RestartPreventExitStatus"), where_)?;
-        let restart_ms = match sc.remove("RestartSec") {
+        let success = parse_statuses(&list(&mut sc, "SuccessExitStatus"), where_)?;
+        let no_restart = parse_statuses(&list(&mut sc, "RestartPreventExitStatus"), where_)?;
+        let restart_ms = match text(&mut sc, "RestartSec") {
             Some(value) => parse_duration_ms(&value, &format!("{where_}: RestartSec"))?,
             None => DEFAULT_RESTART_MS,
         };
 
-        let stop = fact.get("stop");
         let stop_signal = {
-            let text = stop.and_then(|s| s.get("signal")).map(py::to_str).unwrap_or("SIGTERM".into());
+            let text = fact.stop.signal.clone().unwrap_or("SIGTERM".into());
             let name = text.strip_prefix("SIG").unwrap_or(&text).to_string();
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
                 return Err(format!("{where_}: KillSignal={text} is not a signal name"));
             }
             format!("SIG{name}")
         };
-        let stop_ms = match stop.and_then(|s| s.get("timeout")) {
-            Some(value) if py::strip(&py::to_str(value)) == "infinity" => 0,
-            Some(value) => parse_duration_ms(value, &format!("{where_}: TimeoutStopSec"))?,
+        let stop_ms = match fact.stop.timeout.as_ref().map(Setting::to_string) {
+            Some(value) if value.trim() == "infinity" => 0,
+            Some(value) => parse_duration_ms(&value, &format!("{where_}: TimeoutStopSec"))?,
             None => DEFAULT_STOP_MS,
         };
 
-        let umask = parse_mode(&sc.remove("UMask").unwrap_or(Json::str("0022")), &format!("{where_}: UMask"))?;
-        let ambient = parse_caps(sc.remove("AmbientCapabilities"), where_)?;
+        let umask = parse_mode(&text(&mut sc, "UMask").unwrap_or("0022".into()), &format!("{where_}: UMask"))?;
+        let ambient = parse_caps(&list(&mut sc, "AmbientCapabilities"), where_)?;
         let bounding = match sc.remove("CapabilityBoundingSet") {
-            Some(value) => Some(parse_caps(Some(value), where_)?),
+            Some(value) => Some(parse_caps(&texts(Some(value)), where_)?),
             None => None,
         };
-        let no_new_privs = sc.remove("NoNewPrivileges").is_some_and(|value| py::truthy(&value));
-        let nice = sc.remove("Nice").map(|value| py::to_int(&value)).transpose()?;
-        let oom_score_adj = sc.remove("OOMScoreAdjust").map(|value| py::to_int(&value)).transpose()?;
+        let no_new_privs = flag(&mut sc, "NoNewPrivileges", where_)?;
+        let mut int = |key: &str| {
+            sc.remove(key).map(|value| value.int().map_err(|error| format!("{where_}: {key}: {error}"))).transpose()
+        };
+        let nice = int("Nice")?;
+        let oom_score_adj = int("OOMScoreAdjust")?;
 
         let mut cwd = None;
         let mut cwd_optional = false;
-        if let Some(value) = sc.remove("WorkingDirectory").filter(|value| *value != Json::Null) {
-            let mut dir = expand_specifiers(&py::to_str(&value), &spec, where_)?;
+        if let Some(value) = text(&mut sc, "WorkingDirectory") {
+            let mut dir = expand_specifiers(&value, &spec, where_)?;
             if let Some(rest) = dir.strip_prefix('-') {
                 dir = rest.to_string();
                 cwd_optional = true;
@@ -686,7 +684,7 @@ impl Service {
             if !RLIMITS.contains(&resource) {
                 return Err(format!("{where_}: {key} is not a known resource limit"));
             }
-            let value = sc.remove(&key).expect("the key was just listed");
+            let value = sc.remove(&key).expect("the key was just listed").to_string();
             let (soft, hard) = parse_rlimit(&value, &format!("{where_}: {key}"))?;
             rlimits.push((resource.to_string(), soft, hard));
         }
@@ -694,19 +692,16 @@ impl Service {
         // Environment, in systemd's order of precedence: EnvironmentFile=
         // overrides Environment=, which overrides the manager's defaults.
         let mut dirs = Vec::new();
-        let mut env = BTreeMap::new();
-        for (key, value) in fact.get("environment").map(Json::pairs).unwrap_or_default() {
-            env.insert(key.clone(), py::to_str(value));
-        }
+        let mut env = fact.environment.clone();
         let mut assignments = Vec::new();
-        for assignment in as_list(sc.remove("Environment")) {
-            assignments.push(expand_specifiers(&py::to_str(&assignment), &spec, where_)?);
+        for assignment in list(&mut sc, "Environment") {
+            assignments.push(expand_specifiers(&assignment, &spec, where_)?);
         }
         env.extend(parse_assignments(&assignments, where_)?);
         for path in exec_lines(sc.remove("EnvironmentFile")) {
             env.extend(read_environment_file(&path, where_)?);
         }
-        if fact.get("explicitUser").is_some_and(py::truthy) {
+        if fact.explicit_user {
             // systemd sets these for a service that names a User=.
             env.entry("USER".into()).or_insert(user.name.clone());
             env.entry("LOGNAME".into()).or_insert(user.name.clone());
@@ -714,11 +709,10 @@ impl Service {
             env.entry("SHELL".into()).or_insert(user.shell.clone());
         }
         for (key, base, var) in DIRECTORY_KINDS {
-            let listed: Vec<String> = as_list(sc.remove(key)).iter().map(py::to_str).collect();
-            let listed = listed.join(" ");
-            let names: Vec<&str> = py::split(&listed).collect();
+            let listed = list(&mut sc, key).join(" ");
+            let names: Vec<&str> = listed.split_whitespace().collect();
             let mode_key = format!("{key}Mode");
-            let mode = parse_mode(&sc.remove(&mode_key).unwrap_or(Json::str("0755")), &format!("{where_}: {mode_key}"))?;
+            let mode = parse_mode(&text(&mut sc, &mode_key).unwrap_or("0755".into()), &format!("{where_}: {mode_key}"))?;
             for name in &names {
                 let parts: Vec<&str> = name.split('/').collect();
                 if parts.iter().any(|part| ["", ".", ".."].contains(part)) || name.contains(':') {
@@ -738,8 +732,8 @@ impl Service {
         // RootDirectory= and the bind mounts into it. The mount points are
         // made in the image; the mounts themselves are made in a private
         // mount namespace each time a process of the unit starts.
-        let start_only = sc.remove("RootDirectoryStartOnly").is_some_and(|value| py::truthy(&value));
-        let api = sc.remove("MountAPIVFS").is_some_and(|value| py::truthy(&value));
+        let start_only = flag(&mut sc, "RootDirectoryStartOnly", where_)?;
+        let api = flag(&mut sc, "MountAPIVFS", where_)?;
         let mut binds = Vec::new();
         if api {
             for dir in ["/proc", "/sys", "/dev", "/run"] {
@@ -747,8 +741,8 @@ impl Service {
             }
         }
         for (key, read_only) in [("BindPaths", false), ("BindReadOnlyPaths", true)] {
-            for item in as_list(sc.remove(key)) {
-                let item = expand_specifiers(&py::to_str(&item), &spec, where_)?;
+            for item in list(&mut sc, key) {
+                let item = expand_specifiers(&item, &spec, where_)?;
                 let (optional, item) = match item.strip_prefix('-') {
                     Some(rest) => (true, rest.to_string()),
                     None => (false, item),
@@ -767,9 +761,9 @@ impl Service {
             }
         }
         let mut root = None;
-        match sc.remove("RootDirectory").filter(|value| *value != Json::Null) {
+        match text(&mut sc, "RootDirectory") {
             Some(value) => {
-                let dir = expand_specifiers(&py::to_str(&value), &spec, where_)?;
+                let dir = expand_specifiers(&value, &spec, where_)?;
                 let dir = dir.trim_end_matches('/').to_string();
                 if !dir.starts_with('/') || dir.is_empty() {
                     return Err(format!("{where_}: RootDirectory={dir} must be an absolute path other than /"));
@@ -795,8 +789,7 @@ impl Service {
 
         // Credentials are files fixed at build time, so they go in the image.
         let mut credentials = Vec::new();
-        for item in as_list(sc.remove("SetCredential")) {
-            let item = py::to_str(&item);
+        for item in list(&mut sc, "SetCredential") {
             match item.split_once(':') {
                 Some((name, content)) if !name.contains('/') => {
                     credentials.push(Credential::Literal { name: name.into(), content: content.into() })
@@ -804,8 +797,7 @@ impl Service {
                 _ => return Err(format!("{where_}: cannot parse SetCredential={item}")),
             }
         }
-        for item in as_list(sc.remove("LoadCredential")) {
-            let item = py::to_str(&item);
+        for item in list(&mut sc, "LoadCredential") {
             match item.split_once(':') {
                 Some((name, source)) if !name.contains('/') && source.starts_with("/nix/store/") => {
                     credentials.push(Credential::File { name: name.into(), source: source.into() })
@@ -823,11 +815,10 @@ impl Service {
             env.insert("CREDENTIALS_DIRECTORY".into(), credentials_dir.clone());
         }
         let mut listen = Vec::new();
-        for entry in fact.get("listen").map(Json::items).unwrap_or_default() {
-            let stream = py::to_str(entry.at("type")?) == "stream";
-            listen.push(Listen::parse(stream, &py::to_str(entry.at("address")?)).map_err(|e| format!("{where_}: {e}"))?);
+        for entry in &fact.listen {
+            listen.push(Listen::parse(entry.kind == "stream", &entry.address).map_err(|e| format!("{where_}: {e}"))?);
         }
-        let accept = fact.get("accept").is_some_and(py::truthy);
+        let accept = fact.accept;
         if accept && (kind != "simple" || restart != "no") {
             return Err(format!("{where_}: a per-connection service must be Type=simple without Restart="));
         }
@@ -851,7 +842,7 @@ impl Service {
         let mut pre = commands("ExecStartPre")?;
         let start = commands("ExecStart")?;
         let mut post = commands("ExecStartPost")?;
-        if sc.remove("PermissionsStartOnly").is_some_and(|value| py::truthy(&value)) {
+        if flag(&mut sc, "PermissionsStartOnly", where_)? {
             // Deprecated spelling of a "+" prefix on every other command.
             for command in pre.iter_mut().chain(post.iter_mut()) {
                 let mut flags: BTreeSet<&str> = command.flags.iter().copied().collect();
@@ -873,14 +864,11 @@ impl Service {
 
         let mut conditions = Vec::new();
         let mut any_of = Vec::new();
-        let mut by_key: Vec<&(String, Json)> = fact.get("conditions").map(Json::pairs).unwrap_or_default().iter().collect();
-        by_key.sort_by(|a, b| a.0.cmp(&b.0));
-        for (key, values) in by_key {
+        for (key, values) in &fact.conditions {
             let Some((_, test)) = CONDITIONS.iter().find(|(name, _)| name == key) else {
                 return Err(format!("{where_}: {key} is not supported"));
             };
-            for value in as_list(Some(values.clone())) {
-                let value = py::to_str(&value);
+            for value in texts(Some(values.clone())) {
                 let (triggering, value) = match value.strip_prefix('|') {
                     Some(rest) => (true, rest),
                     None => (false, value.as_str()),
@@ -912,8 +900,8 @@ impl Service {
         }
 
         Ok(Service {
-            after: unit_names(fact.get("after")),
-            requires: unit_names(fact.get("requires")),
+            after: unit_names(&fact.after),
+            requires: unit_names(&fact.requires),
             name,
             ident,
             description,

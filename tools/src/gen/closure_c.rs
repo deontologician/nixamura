@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! closure.c: the unit graph compiled to C.
 
-use super::json::Json;
-use super::py;
+use super::facts::{Facts, Firewall, Ports};
 use super::unit::{c_ident, c_string, Command, Service};
 
 /// Append one formatted line.
@@ -12,10 +11,9 @@ macro_rules! w {
     };
 }
 
-pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, String> {
+pub fn emit_closure_c(facts: &Facts, services: &[Service]) -> String {
     let mut out: Vec<String> = Vec::new();
-    let host = py::to_str(facts.at("hostName")?);
-    let platform = py::to_str(facts.at("platform")?);
+    let (host, platform) = (&facts.host_name, &facts.platform);
     let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
     w!(out, "// SPDX-License-Identifier: GPL-2.0");
     w!(out, "/*");
@@ -36,9 +34,8 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
         emit_service(&mut out, svc);
     }
 
-    let firewall = facts.get("firewall").filter(|fw| **fw != Json::Null);
-    if let Some(fw) = firewall {
-        emit_firewall(&mut out, fw)?;
+    if let Some(fw) = &facts.firewall {
+        emit_firewall(&mut out, fw);
     }
 
     let notify: Vec<&Service> = services.iter().filter(|s| s.kind == "notify").collect();
@@ -58,15 +55,14 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, "\tnxm_mount(\"devpts\", \"/dev/pts\", \"devpts\", MS_NOSUID | MS_NOEXEC);");
     w!(out, "\tnxm_mkdir(\"/dev/shm\", 01777);");
     w!(out, "\tnxm_mount(\"tmpfs\", \"/dev/shm\", \"tmpfs\", MS_NOSUID | MS_NODEV);");
-    for volume in facts.get("volumes").map(Json::items).unwrap_or_default() {
-        let flags: Vec<String> = volume.at("flags")?.items().iter().map(py::to_str).collect();
+    for volume in &facts.volumes {
         w!(
             out,
             "\tnxm_volume({}, {}, {}, {});",
-            c_string(&py::to_str(volume.at("device")?)),
-            c_string(&py::to_str(volume.at("mountPoint")?)),
-            c_string(&py::to_str(volume.at("fsType")?)),
-            if flags.is_empty() { "0".to_string() } else { flags.join(" | ") }
+            c_string(&volume.device),
+            c_string(&volume.mount_point),
+            c_string(&volume.fs_type),
+            if volume.flags.is_empty() { "0".to_string() } else { volume.flags.join(" | ") }
         );
     }
     w!(out, "\treturn 0;");
@@ -98,13 +94,7 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
         w!(out, "\t{{ &{}_unit, {}, {} }},", svc.ident, svc.stop_signal, svc.stop_ms);
     }
     w!(out, "}};");
-    let volumes: Vec<String> = facts
-        .get("volumes")
-        .map(Json::items)
-        .unwrap_or_default()
-        .iter()
-        .map(|v| Ok(c_string(&py::to_str(v.at("mountPoint")?))))
-        .collect::<Result<_, String>>()?;
+    let volumes: Vec<String> = facts.volumes.iter().map(|volume| c_string(&volume.mount_point)).collect();
     w!(out, "static const char *const nixamura_volumes[] = {{ {} }};", if volumes.is_empty() { "NULL".to_string() } else { volumes.join(", ") });
     w!(out, "");
     w!(out, "int nixamura_main(void)");
@@ -112,9 +102,8 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     w!(out, "\tnxm_init_task = current;");
     w!(out, "\tnxm_stop_requests();");
     w!(out, "\tnxm_seal();");
-    if firewall.is_some() {
-        let v6 = facts.at("network")?.get("ipv6").is_some_and(py::truthy);
-        w!(out, "\tnxm_firewall(nixamura_firewall, {v6});");
+    if facts.firewall.is_some() {
+        w!(out, "\tnxm_firewall(nixamura_firewall, {});", facts.network.ipv6);
     }
     w!(out, "\tpr_info(\"nixamura: starting {} units\\n\");", services.len());
     for svc in &notify {
@@ -153,25 +142,19 @@ pub fn emit_closure_c(facts: &Json, services: &[Service]) -> Result<String, Stri
     }
     w!(out, "\t}}");
     w!(out, "}}");
-    Ok(out.join("\n") + "\n")
+    out.join("\n") + "\n"
 }
 
-/// A set of capabilities as a C expression.
 /// networking.firewall, compiled: NixOS's input chain as one function whose
 /// ports and interface names are constants.
-fn emit_firewall(out: &mut Vec<String>, fw: &Json) -> Result<(), String> {
-    fn ports(set: &Json) -> Result<[Vec<String>; 2], String> {
-        let mut by_proto = [Vec::new(), Vec::new()];
-        for (k, (single, ranges)) in [("tcp", "tcpRanges"), ("udp", "udpRanges")].iter().enumerate() {
-            for port in set.at(single)?.items() {
-                by_proto[k].push(format!("p.dport == {}", py::to_int(port)?));
-            }
-            for range in set.at(ranges)?.items() {
-                let (from, to) = (py::to_int(&range.items()[0])?, py::to_int(&range.items()[1])?);
-                by_proto[k].push(format!("(p.dport >= {from} && p.dport <= {to})"));
-            }
-        }
-        Ok(by_proto)
+fn emit_firewall(out: &mut Vec<String>, fw: &Firewall) {
+    /// The tests that accept a port, for TCP and for UDP.
+    fn ports(set: &Ports) -> [Vec<String>; 2] {
+        [(&set.tcp, &set.tcp_ranges), (&set.udp, &set.udp_ranges)].map(|(single, ranges)| {
+            let single = single.iter().map(|port| format!("p.dport == {port}"));
+            let ranges = ranges.iter().map(|(from, to)| format!("(p.dport >= {from} && p.dport <= {to})"));
+            single.chain(ranges).collect()
+        })
     }
     let protos = ["IPPROTO_TCP", "IPPROTO_UDP"];
     w!(out, "/*");
@@ -185,7 +168,7 @@ fn emit_firewall(out: &mut Vec<String>, fw: &Json) -> Result<(), String> {
     w!(out, "\tstruct nxm_fw_pkt p;");
     w!(out, "");
     let mut trusted = vec!["lo".to_string()];
-    trusted.extend(fw.at("trusted")?.items().iter().map(py::to_str).filter(|name| name != "lo"));
+    trusted.extend(fw.trusted.iter().filter(|name| *name != "lo").cloned());
     let test: Vec<String> = trusted.iter().map(|name| format!("!strcmp(in, {})", c_string(name))).collect();
     w!(out, "\tif ({})", test.join(" || "));
     w!(out, "\t\treturn nxm_fw_accept();");
@@ -193,22 +176,21 @@ fn emit_firewall(out: &mut Vec<String>, fw: &Json) -> Result<(), String> {
     w!(out, "\t\treturn nxm_fw_accept();");
     w!(out, "\tif (!nxm_fw_parse(skb, state->pf, &p))");
     w!(out, "\t\treturn nxm_fw_drop();");
-    let global = ports(fw.at("ports")?)?;
-    for (k, tests) in global.iter().enumerate() {
+    for (k, tests) in ports(&fw.ports).iter().enumerate() {
         if !tests.is_empty() {
             w!(out, "\tif (p.proto == {} && ({}))", protos[k], tests.join(" || "));
             w!(out, "\t\treturn nxm_fw_accept();");
         }
     }
-    for (name, set) in fw.at("interfaces")?.pairs() {
-        for (k, tests) in ports(set)?.iter().enumerate() {
+    for (name, set) in &fw.interfaces {
+        for (k, tests) in ports(set).iter().enumerate() {
             if !tests.is_empty() {
                 w!(out, "\tif (p.proto == {} && !strcmp(in, {}) && ({}))", protos[k], c_string(name), tests.join(" || "));
                 w!(out, "\t\treturn nxm_fw_accept();");
             }
         }
     }
-    if py::truthy(fw.at("ping")?) {
+    if fw.ping {
         w!(out, "\tif (state->pf == NFPROTO_IPV4 && p.proto == IPPROTO_ICMP && p.icmp == ICMP_ECHO)");
         w!(out, "\t\treturn nxm_fw_accept();");
     }
@@ -221,9 +203,9 @@ fn emit_firewall(out: &mut Vec<String>, fw: &Json) -> Result<(), String> {
     w!(out, "\treturn nxm_fw_drop();");
     w!(out, "}}");
     w!(out, "");
-    Ok(())
 }
 
+/// A set of capabilities as a C expression.
 fn c_caps(names: &[String]) -> String {
     if names.is_empty() {
         return "0".into();

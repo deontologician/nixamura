@@ -3,8 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::json::Json;
-use super::py;
+use super::facts::{Facts, Syscalls};
 use super::unit::Service;
 
 // Mitigations that default to on in arch/x86/Kconfig (Linux 6.18), minus
@@ -73,29 +72,28 @@ pub fn netmask(prefix: u32) -> String {
 
 /// Kconfig fragment: the options, each with the fact that requires it.
 pub fn kernel_config(
-    facts: &Json,
+    facts: &Facts,
     services: &[Service],
-    syscalls: Option<&Json>,
+    syscalls: Option<&Syscalls>,
     bitcode_programs: usize,
 ) -> Result<Vec<ConfigOption>, String> {
-    let net = facts.at("network")?;
-    let iface = net.at("interface")?;
-    let host = py::to_str(facts.at("hostName")?);
-    let prefix = u32::try_from(py::to_int(iface.at("prefixLength")?)?)
-        .ok()
-        .filter(|prefix| *prefix <= 32)
-        .ok_or("network.interface.prefixLength is not between 0 and 32")?;
+    let net = &facts.network;
+    let iface = &net.interface;
+    let host = &facts.host_name;
+    if iface.prefix_length > 32 {
+        return Err("network.interface.prefixLength is not between 0 and 32".into());
+    }
     let mut params = vec!["console=ttyS0".to_string()];
-    params.extend(facts.get("kernelParams").map(Json::items).unwrap_or_default().iter().map(py::to_str));
+    params.extend(facts.kernel_params.iter().cloned());
     // With a block layer the kernel looks for a root device to mount unless
     // the initramfs holds the program rdinit= names. PID 1 is in the kernel
     // here and there is no such program, so name a path that is always there.
-    if facts.get("volumes").map(Json::items).is_some_and(|v| !v.is_empty()) {
+    if !facts.volumes.is_empty() {
         params.push("rdinit=/".to_string());
     }
     // Firecracker ends the machine when the guest resets it through the
     // keyboard controller, which is how a stopped image says it is done.
-    if py::to_str(facts.at("platform")?) == "firecracker-x86_64" {
+    if facts.platform == "firecracker-x86_64" {
         params.push("reboot=k".to_string());
         // The controller has no mouse port and need not be probed:
         // Firecracker's own recommended parameters.
@@ -106,10 +104,10 @@ pub fn kernel_config(
     let cmdline = format!(
         "{} ip={}::{}:{}::{}:off",
         params.join(" "),
-        py::to_str(iface.at("address")?),
-        py::to_str(net.at("defaultGateway")?),
-        netmask(prefix),
-        py::to_str(iface.at("name")?),
+        iface.address,
+        net.default_gateway,
+        netmask(iface.prefix_length),
+        iface.name,
     );
 
     let mut opts = Vec::new();
@@ -117,11 +115,11 @@ pub fn kernel_config(
         opts.push(ConfigOption { option: option.into(), value: value.into(), why: why.into() });
     };
 
-    let platform = format!("platform {}", py::to_str(facts.at("platform")?));
+    let platform = format!("platform {}", facts.platform);
     let platform = platform.as_str();
     need("64BIT", "y", platform);
     need("EXPERT", "y", "allow turning off features the closure does not use");
-    let cpus = facts.get("cpus").map(py::to_int).transpose()?.unwrap_or(1);
+    let cpus = facts.cpus.unwrap_or(1);
     if cpus > 1 {
         let why = format!("nixamura.cpus = {cpus}");
         need("SMP", "y", &why);
@@ -132,7 +130,7 @@ pub fn kernel_config(
     // allnoconfig turns every CPU vulnerability mitigation off; a specialized
     // image must not be weaker than a distribution kernel, so turn the
     // kernel's default-on set back on.
-    let ring0 = facts.get("ring0").map(py::truthy).unwrap_or(false);
+    let ring0 = facts.ring0;
     if ring0 {
         // One trust domain: the mitigations guard a boundary that is gone.
         need("NIXAMURA_RING0", "y", "nixamura.ring0: services run in ring 0");
@@ -147,7 +145,7 @@ pub fn kernel_config(
             ));
         }
         need("CPU_MITIGATIONS", "y", "CPU vulnerability mitigations, as in a distribution kernel");
-        for name in py::split(X86_MITIGATIONS) {
+        for name in X86_MITIGATIONS.split_whitespace() {
             need(&format!("MITIGATION_{name}"), "y", "CPU vulnerability mitigations, as in a distribution kernel");
         }
     }
@@ -158,7 +156,7 @@ pub fn kernel_config(
     need("SERIAL_8250", "y", &format!("{platform}: serial console"));
     need("SERIAL_8250_CONSOLE", "y", &format!("{platform}: serial console"));
     need("VIRTIO_MENU", "y", platform);
-    match py::to_str(facts.at("platform")?).as_str() {
+    match facts.platform.as_str() {
         "qemu-x86_64" => {
             need("PCI", "y", &format!("{platform}: virtio over PCI"));
             need("VIRTIO_PCI", "y", &format!("{platform}: virtio over PCI"));
@@ -235,8 +233,8 @@ pub fn kernel_config(
     need("SHMEM", "y", "root filesystem is tmpfs");
     need("TMPFS", "y", "root filesystem is tmpfs");
 
-    for volume in facts.get("volumes").map(Json::items).unwrap_or_default() {
-        let why = format!("fileSystems.\"{}\"", py::to_str(volume.at("mountPoint")?));
+    for volume in &facts.volumes {
+        let why = format!("fileSystems.\"{}\"", volume.mount_point);
         need("BLOCK", "y", &why);
         need("BLK_DEV", "y", &why);
         need("VIRTIO_BLK", "y", &why);
@@ -246,11 +244,11 @@ pub fn kernel_config(
     need("NET", "y", "networking.interfaces");
     need("INET", "y", "networking.interfaces: IPv4 address");
     need("IP_PNP", "y", "static address configured from the command line");
-    if net.get("ipv6").is_some_and(py::truthy) {
+    if net.ipv6 {
         need("IPV6", "y", "networking.enableIPv6");
     }
 
-    if facts.get("firewall").is_some_and(|fw| *fw != Json::Null) {
+    if facts.firewall.is_some() {
         let why = "networking.firewall: the compiled input rules accept established connections";
         need("NETFILTER", "y", why);
         need("NETFILTER_ADVANCED", "y", why);
@@ -258,7 +256,7 @@ pub fn kernel_config(
     }
 
     let surface = "reached through arguments of calls the closure makes; not yet decided per closure";
-    for option in py::split(SYSCALL_SURFACE) {
+    for option in SYSCALL_SURFACE.split_whitespace() {
         // An IPC namespace has nothing in it unless one of the two IPC
         // families is built, and Kconfig will not select it without them.
         if option != "IPC_NS" && !(ring0 && option == "X86_VSYSCALL_EMULATION") {
@@ -267,12 +265,8 @@ pub fn kernel_config(
     }
     // Without an analysis, or with one that could not bound the calls, every
     // system call stays and so does every feature behind one.
-    let reachable: Option<BTreeSet<&str>> = match syscalls {
-        Some(syscalls) if !py::truthy(syscalls.at("open")?) => {
-            Some(syscalls.at("names")?.items().iter().filter_map(Json::as_str).collect())
-        }
-        _ => None,
-    };
+    let reachable: Option<BTreeSet<&str>> =
+        syscalls.filter(|syscalls| !syscalls.open).map(|syscalls| syscalls.names.iter().map(String::as_str).collect());
     let mut ipc = false;
     for (option, calls) in SYSCALL_GATES {
         let Some(reachable) = &reachable else {
@@ -280,7 +274,7 @@ pub fn kernel_config(
             ipc = true;
             continue;
         };
-        let gated: BTreeSet<&str> = py::split(calls).collect();
+        let gated: BTreeSet<&str> = calls.split_whitespace().collect();
         let used: Vec<&str> = reachable.intersection(&gated).copied().collect();
         if !used.is_empty() {
             need(option, "y", &format!("the closure's programs can call {}", used.join(", ")));
