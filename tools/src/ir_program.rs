@@ -71,6 +71,10 @@ fn asm_words(line: &str) -> Vec<(usize, &str)> {
         } else if bytes[i] == b';' {
             head = true;
             i += 1;
+        } else if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            // An operand of inline assembly with a modifier (`${1:k}`): the
+            // letter is how to print it, not a name.
+            i += line[i..end].find('}').map_or(end - i, |close| close + 1);
         } else if asm_word_byte(bytes[i]) {
             let len = bytes[i..end].iter().take_while(|&&b| asm_word_byte(b)).count();
             let word = &line[i..i + len];
@@ -1424,6 +1428,9 @@ mod tests {
         assert!(out.contains("@p1___stop_X = hidden alias i8, getelementptr (i8, ptr @w, i32 1)\n"));
         assert!(out.contains("@other = internal global i8 0\n"));
         assert_eq!(asm_own("@x = internal global i8 0\n", "p1_").1, Vec::<String>::new());
+        // An operand's modifier is not a mention of the module's `k`.
+        let ir = "@k = internal global i8 0\ndefine void @f() {\n  call void asm \"rep;bsfl ${1:k}, ${0:k}\", \"\"()\n}\n";
+        assert_eq!(asm_own(ir, "p1_").1, Vec::<String>::new());
         // A variable named as a prefix, a mnemonic or a register is not
         // what the assembly means by the word.
         let ir = "@lock = internal global i32 0\n\
