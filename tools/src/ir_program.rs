@@ -108,19 +108,42 @@ fn asm_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')
 }
 
-/// The words of a line's assembly text, with where each starts in the line.
+/// The words of a line's assembly text that can name a symbol, with where
+/// each starts in the line: the operands of its statements. Not a
+/// statement's label, instruction prefixes (`lock`, `rep`), its mnemonic
+/// or directive, or a register (`%rax`).
 fn asm_words(line: &str) -> Vec<(usize, &str)> {
+    const PREFIXES: [&str; 12] =
+        ["lock", "rep", "repe", "repz", "repne", "repnz", "data16", "addr32", "notrack", "bnd", "xacquire", "xrelease"];
     let Some((start, end)) = asm_text(line) else { return Vec::new() };
     let bytes = line.as_bytes();
     let mut words = Vec::new();
     let mut i = start;
+    // Until a statement's mnemonic or directive has gone by.
+    let mut head = true;
     while i < end {
-        // An escape (\0A, \09, \22) is two hex digits, never a name.
+        // An escape (\0A, \09, \22) is two hex digits, never a name; a
+        // line feed ends the statement.
         if bytes[i] == b'\\' {
-            i = (i + 3).min(end);
+            let stop = (i + 3).min(end);
+            if &line[i..stop] == "\\0A" {
+                head = true;
+            }
+            i = stop;
+        } else if bytes[i] == b';' {
+            head = true;
+            i += 1;
         } else if asm_word_byte(bytes[i]) {
             let len = bytes[i..end].iter().take_while(|&&b| asm_word_byte(b)).count();
-            words.push((i, &line[i..i + len]));
+            let word = &line[i..i + len];
+            let label = bytes.get(i + len) == Some(&b':');
+            let register = i > start && bytes[i - 1] == b'%';
+            if head {
+                // A label or a prefix leaves the mnemonic still to come.
+                head = label || PREFIXES.contains(&word);
+            } else if !register && !word.as_bytes()[0].is_ascii_digit() {
+                words.push((i, word));
+            }
             i += len;
         } else {
             i += 1;
@@ -1753,6 +1776,19 @@ mod tests {
         assert!(out.contains("@p1___stop_X = hidden alias i8, getelementptr (i8, ptr @w, i32 1)\n"));
         assert!(out.contains("@other = internal global i8 0\n"));
         assert_eq!(asm_own("@x = internal global i8 0\n", "p1_").1, Vec::<String>::new());
+        // A variable named as a prefix, a mnemonic or a register is not
+        // what the assembly means by the word.
+        let ir = "@lock = internal global i32 0\n\
+                  @rax = internal global i32 0\n\
+                  @cmpxchg = internal global i32 0\n\
+                  @v = internal global i32 0\n\
+                  define void @f() {\n\
+                  \x20 call void asm \"lock ; cmpxchg %ecx, 140(%rsi)\\0A\\09lock cmpxchg %rax, v(%rip)\\0A1: rep movsb\", \"\"()\n\
+                  }\n";
+        assert_eq!(asm_own(ir, "").1, ["v"]);
+        let (out, _) = asm_own(ir, "p1_");
+        assert!(out.contains("asm \"lock ; cmpxchg %ecx, 140(%rsi)\\0A\\09lock cmpxchg %rax, p1_v(%rip)\\0A1: rep movsb\""));
+        assert!(out.contains("@lock = internal global i32 0\n@rax = internal global i32 0\n@cmpxchg = internal global i32 0\n@p1_v = hidden global i32 0\n"));
     }
 
     #[test]
