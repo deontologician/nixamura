@@ -1,5 +1,5 @@
 # A program that races its own threads, forks and signals (tests/stress.c),
-# on four CPUs, as an ordinary ring-3 program.
+# on four CPUs. tests/source-stress.nix is the configuration that is built.
 { lib, pkgs, ... }:
 let
   program = pkgs.runCommandCC "nixamura-stress-program" { } ''

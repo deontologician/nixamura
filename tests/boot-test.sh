@@ -10,8 +10,7 @@
 #
 # Environment: QEMU (binary), PORT (host port), TIMEOUT (seconds),
 # REQUESTS (how many times to repeat the request), APPEND (extra kernel
-# parameters), REPORTS (wait for this many of the image's own reports after
-# the requests; needs nixamura.report= in APPEND), CONSOLE_OUT (keep the
+# parameters), CONSOLE_OUT (keep the
 # console here), MACHINE (QEMU machine and its options, default pc) and
 # GUEST (the guest's address, when APPEND gives it another than QEMU's
 # default with ip=), NET_DEVICE (default virtio-net-pci; virtio-net-device on a machine whose
@@ -65,14 +64,6 @@ for i in $(seq "$requests"); do
   diff -u "$expected" "$work/response" >&2 || fail "request $i: response differs from the baseline"
 done
 
-if [ -n "${REPORTS:-}" ]; then
-  seen=$(grep -c 'nixamura: fixed paths:' "$console" || true)
-  until [ "$(grep -c 'nixamura: fixed paths:' "$console" || true)" -ge "$((seen + REPORTS))" ]; do
-    kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited before reporting"
-    [ "$(date +%s)" -lt "$deadline" ] || fail "no report on the console"
-    sleep 1
-  done
-fi
 if [ -n "${SMP:-}" ]; then
   grep -q "smp: Brought up 1 node, $SMP CPUs" "$console" || fail "the kernel did not bring up $SMP CPUs"
   ! grep -qE 'BUG|Oops|panic|traps:|rcu.*stall' "$console" || fail "the kernel reported a fault"

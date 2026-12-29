@@ -9,7 +9,6 @@ let
 in
 {
   networking.hostName = "bench";
-  nixamura.level = 0;
   nixamura.services = [ "bench" ];
   nixamura.assume = [
     "services"

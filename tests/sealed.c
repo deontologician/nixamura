@@ -65,7 +65,7 @@ int main(void)
 
 	setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 	if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) || listen(srv, 16)) {
-		perror("fixed: listen");
+		perror("sealed: listen");
 		return 1;
 	}
 	for (;;) {
@@ -93,7 +93,7 @@ int main(void)
 				 "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n"
 				 "Content-Length: %d\r\n\r\n%s", len, body);
 		if (write(c, out, total) < 0)
-			perror("fixed: write");
+			perror("sealed: write");
 		close(c);
 	}
 }

@@ -14,6 +14,9 @@
     "name-service"
     "locale-and-time-zone"
     "logging"
+    "ring0"
+    "build-platform-paths"
+    "dlopen-order"
   ];
 
   systemd.services.once = {
