@@ -236,12 +236,17 @@ removed, and the projection's tools were restructured around the four ideas
 above. What has been checked on the tree as it is now:
 
 - The tools' unit tests pass.
-- The restructuring was checked against the tree before it: the projections
-  of the shell, C++, Python and TLS tests are byte-identical in every
-  intermediate file, and the derivations of both package sets are unchanged.
-- The checks that were converted from the ELF form are being built for the
-  first time; `sealed` and `restart` have passed.
-- The full set of checks and the module corpus have not been rerun yet.
+- The restructuring was checked against the tree before it, step by step:
+  the projections of the shell, C++, Python and TLS tests are byte-identical
+  in every intermediate file, the derivations of both package sets are
+  unchanged, the generator's outputs are byte-identical on 19 real
+  closures, and the machine-code analysis reports the same sites and
+  numbers on two closures.
+- `source-shell` and `sealed` build and boot on the tree as it is now,
+  kernel changes included. Before the kernel changes, `restart` and
+  `forking` (two of the checks converted from the ELF form) passed.
+- The rest of the checks and the module corpus are being rerun, one build
+  at a time; they have not passed on this tree yet.
 
 Before the cut, on the tree of 2026-12-28 and earlier: 21 stock service
 modules booted and answered in source form on musl (openssh, dnsmasq,
