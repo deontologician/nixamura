@@ -242,11 +242,16 @@ above. What has been checked on the tree as it is now:
   unchanged, the generator's outputs are byte-identical on 19 real
   closures, and the machine-code analysis reports the same sites and
   numbers on two closures.
-- `source-shell` and `sealed` build and boot on the tree as it is now,
-  kernel changes included. Before the kernel changes, `restart` and
-  `forking` (two of the checks converted from the ELF form) passed.
-- The rest of the checks and the module corpus are being rerun, one build
-  at a time; they have not passed on this tree yet.
+- Sixteen checks built and booted on the tree of that morning, kernel
+  changes included: `source-shell`, `sealed`, `firewall`, `source-cxx`,
+  `source-python`, `source-tls`, `source`, `appliance-source`, `restart`,
+  `forking`, `stop`, `secret`, `volume`, `firecracker`, `procs` and
+  `socket-source`.
+- `socket-accept-source` failed there, on a fault in a pass from the day
+  before the cut (a letter in an inline-assembly operand was taken for a
+  name). That is fixed, and since the fix changes the tools every image is
+  built with, all of the checks and the module corpus are being run again
+  on the fixed tree, one build at a time. None has passed on it yet.
 
 Before the cut, on the tree of 2026-12-28 and earlier: 21 stock service
 modules booted and answered in source form on musl (openssh, dnsmasq,
