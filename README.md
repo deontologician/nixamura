@@ -251,7 +251,13 @@ above. What has been checked on the tree as it is now:
   before the cut (a letter in an inline-assembly operand was taken for a
   name). That is fixed, and since the fix changes the tools every image is
   built with, all of the checks and the module corpus are being run again
-  on the fixed tree, one build at a time. None has passed on it yet.
+  on the fixed tree, one build at a time.
+- On the fixed tree so far, with no failure: the checks
+  `socket-accept-source`, `smp-source`, `smp-stress-source`,
+  `source-enforce` and `tools`, and the stock modules dnsmasq, chrony,
+  haproxy, lighttpd and memcached, and openssh in two parts
+  (`separatePlugins`). Still to run there: the other modules on musl, the
+  Go services, the glibc set, and the sixteen checks above again.
 
 Before the cut, on the tree of 2026-12-28 and earlier: 21 stock service
 modules booted and answered in source form on musl (openssh, dnsmasq,
