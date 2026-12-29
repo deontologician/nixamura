@@ -4,10 +4,8 @@
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
-pub const PT_NOTE: u32 = 4;
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
-pub const PF_R: u32 = 4;
 
 pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_SYMTAB: u32 = 2;
@@ -19,12 +17,8 @@ pub const DT_NEEDED: i64 = 1;
 pub const DT_STRTAB: i64 = 5;
 pub const DT_SONAME: i64 = 14;
 pub const DT_RPATH: i64 = 15;
-pub const DT_BIND_NOW: i64 = 24;
 pub const DT_RUNPATH: i64 = 29;
-pub const DT_FLAGS: i64 = 30;
 pub const DT_FLAGS_1: i64 = 0x6fff_fffb;
-pub const DF_BIND_NOW: u64 = 8;
-pub const DF_1_NOW: u64 = 1;
 
 pub const STT_FUNC: u8 = 2;
 pub const STT_GNU_IFUNC: u8 = 10;
@@ -46,7 +40,6 @@ pub struct Phdr {
     pub offset: u64,
     pub vaddr: u64,
     pub filesz: u64,
-    pub memsz: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,8 +83,6 @@ pub struct Elf {
     pub data: Vec<u8>,
     pub kind: u16,
     pub entry: u64,
-    pub phoff: u64,
-    pub phentsize: u16,
     pub phdrs: Vec<Phdr>,
     pub shdrs: Vec<Shdr>,
     shstrndx: u16,
@@ -142,7 +133,6 @@ impl Elf {
                 offset: u64_at(&data, o + 8)?,
                 vaddr: u64_at(&data, o + 16)?,
                 filesz: u64_at(&data, o + 32)?,
-                memsz: u64_at(&data, o + 40)?,
             });
         }
         let mut shdrs = Vec::with_capacity(shnum);
@@ -161,7 +151,7 @@ impl Elf {
             };
             shdrs.push(Shdr { name, kind, flags, addr, offset, size, link });
         }
-        Some(Elf { data, kind, entry, phoff, phentsize, phdrs, shdrs, shstrndx })
+        Some(Elf { data, kind, entry, phdrs, shdrs, shstrndx })
     }
 
     pub fn is_pie(&self) -> bool {
@@ -248,13 +238,5 @@ impl Elf {
         let strtab = dynamic.iter().find(|(t, _)| *t == DT_STRTAB)?.1;
         let offset = self.offset_of(strtab, 1)?;
         Some(self.cstr(offset + index as usize))
-    }
-
-    pub fn binds_now(&self) -> bool {
-        self.dynamic().iter().any(|&(tag, value)| {
-            tag == DT_BIND_NOW
-                || (tag == DT_FLAGS && value & DF_BIND_NOW != 0)
-                || (tag == DT_FLAGS_1 && value & DF_1_NOW != 0)
-        })
     }
 }

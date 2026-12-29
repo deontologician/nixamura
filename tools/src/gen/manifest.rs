@@ -37,7 +37,6 @@ pub fn emit_manifest(
     store_paths: &[String],
     stats: &Stats,
     syscalls: Option<&Json>,
-    special: Option<&Json>,
 ) -> Result<Json, String> {
     let mut assumptions = Vec::new();
     let mut add = |ident: Json, class: &str, statement: Json, source: Json, guard: Json| {
@@ -226,93 +225,6 @@ pub fn emit_manifest(
         "enforced: PID 1 marks every inode under /nix immutable before the first unit starts \
          (kernel/nixamura/seal.c)",
     );
-    if let Some(special) = special {
-        let fixed_paths = special.get("fixed_paths").map(len).unwrap_or(0);
-        if fixed_paths > 0 {
-            fixed(
-                "specialized-calls/fixed-paths",
-                &format!(
-                    "{fixed_paths} constant store paths that programs open read-only are resolved at \
-                     build time: the open skips the path walk, or fails at once for a path that does \
-                     not exist. {} bytes of those files are carried in the kernel and read from there. \
-                     Every directory on such a path is searchable and the file readable by everyone.",
-                    special.get("fixed_bytes_in_kernel").map(py::to_str).unwrap_or_else(|| "0".into()),
-                ),
-                "level-1 planner (tools/src/specialize.rs); store/sealed",
-                "each open compares the path text, the caller's root and mount namespace, and the \
-                 mount generation; the first use resolves the path the ordinary way and compares the \
-                 file's bytes (kernel/nixamura/fixed.c). Any mismatch takes the ordinary path",
-            );
-        }
-        let folds = special.get("folded_reads").map(len).unwrap_or(0);
-        if folds > 0 {
-            fixed(
-                "specialized-calls/folded-reads",
-                &format!(
-                    "{folds} places where a program opens a constant store path, reads it once and \
-                     closes it make no system call: the file's bytes are carried in the program and \
-                     the read is a copy. Proven per function from its instructions: the descriptor \
-                     reaches only that read and close. Not checked at run time, and different from \
-                     an ordinary kernel in these ways: the open cannot fail for lack of descriptors; \
-                     a read into an unwritable buffer faults where it would have returned EFAULT; the \
-                     file's access time does not change; the descriptor is not in /proc/<pid>/fd.",
-                ),
-                "tools/src/callsites/fold.rs; store/sealed; no program in the closure can call \
-                 mount, chroot or pivot_root, so the path names the same file in every process",
-                "none at run time: the build refuses the rewrite unless its conditions hold",
-            );
-        }
-        let recipes = special.get("entries_with_recipes").map(py::to_str).unwrap_or_else(|| "0".into());
-        if recipes != "0" {
-            fixed(
-                "specialized-calls/descriptor-kinds",
-                &format!(
-                    "{recipes} kinds of call first try a recipe written for the kind of object a \
-                     snapshot boot of the level-1 image saw their descriptor name (for example a TCP \
-                     socket): the ordinary handler's work with its lookups through operation tables \
-                     replaced by direct calls. The snapshot decides only where a recipe is tried.",
-                ),
-                "snapshot boot (kernel/nixamura/trace.c, tools/src/snapshot.rs); recipes in \
-                 kernel/nixamura/recipes.c",
-                "each recipe looks up the descriptor it is given and compares its file, socket and \
-                 protocol operations with the ones it was written for; on a mismatch it has done \
-                 nothing and the ordinary handler runs. Booting with nixamura.inject=1 makes every \
-                 such guard miss",
-            );
-        }
-        let n = |key: &str| special.get(key).map(py::to_str).unwrap_or_else(|| "0".into());
-        fixed(
-            "specialized-calls/arguments",
-            &format!(
-                "{} kinds of call (a system call together with its constant arguments) have \
-                 their own kernel entry, compiled with the constants folded in. {} call sites \
-                 load such an entry's number in place; {} more reach one through a private \
-                 copy of a library wrapper.",
-                special.get("entries").map(len).unwrap_or(0),
-                n("in_place"),
-                n("unwrapped"),
-            ),
-            "level-1 planner (tools/src/specialize.rs)",
-            "each entry compares the registers with its constants; a mismatch runs the \
-             ordinary handler and is counted (boot with nixamura.report=<seconds> to print the counts)",
-        );
-        fixed(
-            "specialized-calls/wrapper-binding",
-            "A call redirected to a copy of a library wrapper would have bound to that \
-             library's wrapper: the name has one definition among the objects the closure \
-             loads, at one address, the importing object binds at load time, and no reached \
-             file names LD_PRELOAD, LD_AUDIT or LD_LIBRARY_PATH.",
-            "level-1 planner (tools/src/specialize.rs)",
-            "checked at build time for every redirected call; a call that fails a check keeps the ordinary wrapper",
-        );
-        fixed(
-            "specialized-calls/no-unwinding",
-            "Nothing unwinds the stack through a copied wrapper: the copies carry no unwind \
-             tables. No loaded object uses pthread_cancel.",
-            "level-1 planner (tools/src/specialize.rs)",
-            "checked at build time: with a pthread_cancel user in the closure no wrapper is copied",
-        );
-    }
     // Vouched for by the author in nixamura.assume; the extractor refuses to
     // build while any of these is unacknowledged.
     for item in facts.at("assumptions")?.items() {
@@ -351,7 +263,6 @@ pub fn emit_manifest(
         ("closure", closure),
         ("kernelConfig", Json::Array(kernel_config)),
         ("systemCalls", surface),
-        ("specializedCalls", special.cloned().unwrap_or(Json::Null)),
         ("assumptions", Json::Array(assumptions)),
     ]))
 }

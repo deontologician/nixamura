@@ -112,7 +112,7 @@ mod tests {
         let str_off = d.len();
         d.extend_from_slice(names);
         let shoff = d.len();
-        let mut sh = |kind: u32, off: usize, size: usize, link: u32| {
+        let sh = |kind: u32, off: usize, size: usize, link: u32| {
             let mut h = [0u8; 64];
             h[4..8].copy_from_slice(&kind.to_le_bytes());
             h[0x18..0x20].copy_from_slice(&(off as u64).to_le_bytes());

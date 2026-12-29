@@ -7,9 +7,6 @@
 //!   nixamura lto-keep       names the kernel's LTO link must keep visible
 //!   nixamura callsites      system call sites of one ELF object
 //!   nixamura analyze        system calls a whole closure can make
-//!   nixamura specialize     levels 1 and 2: per-call-site kernel entries and rewritten programs
-//!   nixamura snapshot       level 2: read what a snapshot boot recorded
-//!   nixamura measure        per-entry cost, with and without specialization
 //!   nixamura programs       find programs in source form and emit what links them in
 //!   nixamura elf-names        give plain names to the symbols of machine code
 //!   nixamura source-programs  list a source-form closure's programs
@@ -28,16 +25,13 @@ mod elf;
 mod gen;
 mod ir_program;
 mod lto_keep;
-mod measure;
 mod native_ifunc;
 mod probe;
 mod elf_names;
 mod programs;
-mod snapshot;
 mod source_bind;
 mod source_dlopen;
 mod source_syscalls;
-mod specialize;
 mod syscall_table;
 
 use std::process::ExitCode;
@@ -55,9 +49,6 @@ fn main() -> ExitCode {
         "lto-keep" => lto_keep::main(rest),
         "callsites" => callsites::main(rest),
         "analyze" => analyze::main(rest),
-        "specialize" => specialize::main(rest),
-        "snapshot" => snapshot::main(rest),
-        "measure" => measure::main(rest),
         "probe" => probe::main(rest),
         "programs" => programs::main(rest),
         "elf-names" => elf_names::main(rest),

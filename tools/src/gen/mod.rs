@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! nixamura generator: closure facts -> residual source.
 //!
-//!   nixamura gen --facts F --store-paths P [--syscalls S] [--special J] --out DIR
+//!   nixamura gen --facts F --store-paths P [--syscalls S] --out DIR
 //!
 //! Input is the facts file written by the configuration extractor
 //! (nix/facts.nix) plus the list of store paths in the closure. Output is a
@@ -37,7 +37,7 @@ use unit::Service;
 
 const SCHEMA: &str = "nixamura.closure/v2";
 
-const USAGE: &str = "usage: nixamura gen --facts F --store-paths P [--syscalls S] [--special J] --out DIR";
+const USAGE: &str = "usage: nixamura gen --facts F --store-paths P [--syscalls S] --out DIR";
 
 struct Args {
     /// facts JSON from nix/facts.nix
@@ -46,14 +46,12 @@ struct Args {
     store_paths: String,
     /// call-site analysis from `nixamura analyze`
     syscalls: Option<String>,
-    /// level-1 report from `nixamura specialize`
-    special: Option<String>,
     /// output directory
     out: String,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
-    let (mut facts, mut store_paths, mut syscalls, mut special, mut out) = (None, None, None, None, None);
+    let (mut facts, mut store_paths, mut syscalls, mut out) = (None, None, None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -64,7 +62,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--facts" => &mut facts,
             "--store-paths" => &mut store_paths,
             "--syscalls" => &mut syscalls,
-            "--special" => &mut special,
             "--out" => &mut out,
             _ => return Err(format!("unrecognized argument {arg}\n{USAGE}")),
         };
@@ -77,7 +74,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         store_paths: required(store_paths, "--store-paths")?,
         // An empty --syscalls is no analysis, so a caller can pass it always.
         syscalls: syscalls.filter(|path| !path.is_empty()),
-        special: special.filter(|path| !path.is_empty()),
         out: required(out, "--out")?,
     })
 }
@@ -186,9 +182,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         _ => "all\n".to_string(),
     };
-    let special = args.special.as_deref().map(read_json).transpose()?;
     let manifest =
-        manifest::emit_manifest(&facts, &services, &config_opts, &store_paths, &stats, syscalls, special.as_ref())?;
+        manifest::emit_manifest(&facts, &services, &config_opts, &store_paths, &stats, syscalls)?;
     let outputs = [
         ("closure.c", closure_c::emit_closure_c(&facts, &services)?),
         ("kernel.config", kconfig::emit_kernel_config(&config_opts)),
