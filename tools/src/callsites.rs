@@ -175,7 +175,6 @@ pub const K_CALL: u8 = 1;
 pub const K_JMP: u8 = 2;
 pub const K_CALL_MEM: u8 = 3;
 pub const K_JMP_MEM: u8 = 4;
-pub const K_SYSCALL: u8 = 5;
 pub const K_FALL: u8 = 6;
 /// A call through a pointer, to a function a model names (see `RELAY_MODELS`).
 pub const K_RELAY: u8 = 7;
@@ -198,12 +197,7 @@ const MAX_DEPTH: u8 = 12;
 /// and what it calls. A list from the outside in.
 #[derive(Debug)]
 pub struct Link {
-    pub object: Arc<str>,
     pub at: u64,
-    pub len: u8,
-    pub kind: u8,
-    pub callee: Option<Arc<str>>,
-    pub target: u64,
     pub next: Option<Arc<Link>>,
 }
 
@@ -217,17 +211,8 @@ pub struct Tpl {
     pub a: [Val; 6],
     /// Call instruction in this object that supplied the values (0: none).
     pub via: u64,
-    pub via_len: u8,
-    pub via_kind: u8,
-    /// Imported function called at `via`, if any.
-    pub callee: Option<Arc<str>>,
-    /// Function of this object that `via` calls directly (0: none, or it
-    /// goes through the GOT and could be bound elsewhere).
-    pub via_target: u64,
-    /// How many calls lie between `via` and the site.
+    /// How many calls lie between `via` and the site, and which.
     pub depth: u8,
-    /// Object holding `via`, and the calls between it and the site.
-    pub via_object: Option<Arc<str>>,
     pub chain: Option<Arc<Link>>,
     /// The texts that `Kind::Str` values in this summary point to. Only set
     /// on summaries handed from one object to another.
@@ -283,20 +268,6 @@ pub struct Record {
     pub origin: Arc<str>,
     pub site: u64,
     pub nr: Option<i64>,
-    pub args: [Option<i64>; 6],
-    /// For an argument that is a path: the text, when the pointer is to a
-    /// constant in a read-only part of an image.
-    pub paths: [Option<Arc<str>>; 6],
-    pub via: u64,
-    pub via_len: u8,
-    pub via_kind: u8,
-    pub callee: Option<Arc<str>>,
-    pub via_target: u64,
-    /// Address of the immediate that loads the number, when it can be patched.
-    pub nr_imm: u64,
-    pub depth: u8,
-    /// The calls between `via` and the site, outermost first.
-    pub chain: Vec<Arc<Link>>,
 }
 
 #[derive(Default)]
@@ -383,7 +354,6 @@ pub struct Object<'a> {
     relays: Vec<u64>,
     imports: HashMap<Arc<str>, Vec<Tpl>>,
     strings: Vec<Arc<str>>,
-    path_args: &'a [u8],
     import_callers: HashMap<Arc<str>, Vec<u32>>,
     arity: &'a [i32],
     names: HashMap<String, Arc<str>>,
@@ -528,7 +498,7 @@ impl<'a> Object<'a> {
         }
     }
 
-    pub fn load(path: &str, elf: &'a Elf, arity: &'a [i32], path_args: &'a [u8]) -> Object<'a> {
+    pub fn load(path: &str, elf: &'a Elf, arity: &'a [i32]) -> Object<'a> {
         let mut o = Object {
             path: Arc::from(path),
             elf,
@@ -544,7 +514,6 @@ impl<'a> Object<'a> {
             relays: Vec::new(),
             imports: HashMap::new(),
             strings: Vec::new(),
-            path_args,
             import_callers: HashMap::new(),
             arity,
             names: HashMap::new(),
@@ -907,9 +876,7 @@ impl<'a> Object<'a> {
             }
             t.site = 0;
             t.via = 0;
-            t.via_target = 0;
             t.chain = None;
-            t.callee = None;
             t.a = [UNK; 6];
         }
         self.regions[r].tpl.push(t);
@@ -958,7 +925,6 @@ impl<'a> Object<'a> {
         slot: Option<GotSlot>,
         s: &St,
         at: u64,
-        len: u8,
     ) {
         let name = slot.as_ref().and_then(|sl| sl.name.clone());
         let internal = match &slot {
@@ -1004,25 +970,9 @@ impl<'a> Object<'a> {
                         }
                     }
                     if t.via != 0 {
-                        t.chain = Some(Arc::new(Link {
-                            object: t.via_object.take().unwrap_or_else(|| self.path.clone()),
-                            at: t.via,
-                            len: t.via_len,
-                            kind: t.via_kind,
-                            callee: t.callee.take(),
-                            target: t.via_target,
-                            next: t.chain.take(),
-                        }));
+                        t.chain = Some(Arc::new(Link { at: t.via, next: t.chain.take() }));
                     }
-                    t.via_object = Some(self.path.clone());
                     t.via = at;
-                    t.via_len = len;
-                    t.via_kind = kind;
-                    t.callee = name.clone();
-                    t.via_target = match (&slot, callee) {
-                        (None, Some(c)) if kind == K_CALL || kind == K_JMP => self.regions[c].addr,
-                        _ => 0,
-                    };
                     t.depth += 1;
                     t.round = self.cur_round;
                     self.tpl_add(r, t);
@@ -1209,7 +1159,7 @@ impl<'a> Object<'a> {
             if !first {
                 if f & F_CUT != 0 {
                     // Fell through into another function: a call in all but name.
-                    self.on_transfer(r, mode, K_FALL, a, None, &s, a, 0);
+                    self.on_transfer(r, mode, K_FALL, a, None, &s, a);
                     return;
                 }
                 if f & F_JT != 0 {
@@ -1232,12 +1182,7 @@ impl<'a> Object<'a> {
                         nr: s.r[RAX],
                         a: [s.r[RDI], s.r[RSI], s.r[RDX], s.r[R10], s.r[R8], s.r[R9]],
                         via: 0,
-                        via_len: 0,
-                        via_kind: K_SYSCALL,
-                        callee: None,
-                        via_target: 0,
                         depth: 0,
-                        via_object: None,
                         chain: None,
                         strings: Vec::new(),
                         round: 0,
@@ -1268,10 +1213,10 @@ impl<'a> Object<'a> {
                         return;
                     }
                     if target != 0 || slot.is_some() {
-                        self.on_transfer(r, mode, kind, target, slot, &s, ip, i.len() as u8);
+                        self.on_transfer(r, mode, kind, target, slot, &s, ip);
                     } else if !self.relays.is_empty() && !matches!(s.r[RDI].k, Kind::Unknown | Kind::StackAddr | Kind::Image) {
                         for k in 0..self.relays.len() {
-                            self.on_transfer(r, mode, K_RELAY, self.relays[k], None, &s, ip, i.len() as u8);
+                            self.on_transfer(r, mode, K_RELAY, self.relays[k], None, &s, ip);
                         }
                     }
                     self.clobber_after_call(&mut s);
@@ -1280,7 +1225,7 @@ impl<'a> Object<'a> {
                 FlowControl::ConditionalBranch if direct => {
                     let target = i.near_branch_target();
                     if self.has(target, F_CUT) && target != r_addr {
-                        self.on_transfer(r, mode, K_JMP, target, None, &s, ip, i.len() as u8);
+                        self.on_transfer(r, mode, K_JMP, target, None, &s, ip);
                     } else if mode == Mode::Flow {
                         self.flow_to(target, &s, havoc);
                     }
@@ -1301,7 +1246,7 @@ impl<'a> Object<'a> {
                         (0, None, K_JMP)
                     };
                     if slot.is_some() || (target != 0 && (self.has(target, F_CUT) || self.text_of(target).is_none())) {
-                        self.on_transfer(r, mode, kind, target, slot, &s, ip, i.len() as u8);
+                        self.on_transfer(r, mode, kind, target, slot, &s, ip);
                     } else if target != 0 {
                         if mode == Mode::Flow {
                             self.flow_to(target, &s, havoc);
@@ -1675,16 +1620,6 @@ impl<'a> Object<'a> {
                             origin: self.path.clone(),
                             site: t.lo + i as u64,
                             nr: None,
-                            args: [None; 6],
-                            paths: Default::default(),
-                            via: 0,
-                            via_len: 0,
-                            via_kind: K_SYSCALL,
-                            callee: None,
-                            via_target: 0,
-                            nr_imm: 0,
-                            depth: 0,
-                            chain: Vec::new(),
                         });
                     }
                 }
@@ -1749,23 +1684,7 @@ impl<'a> Object<'a> {
                 ));
             }
             for t in &r.tpl {
-                let n = self.nargs_of(&t.nr);
-                let mut args = [None; 6];
-                let mut paths: [Option<Arc<str>>; 6] = Default::default();
                 let nr = t.nr.as_const();
-                let mask = nr.and_then(|n| self.path_args.get(n as usize).copied()).unwrap_or(0);
-                for (k, a) in t.a.iter().enumerate() {
-                    if k < n {
-                        args[k] = a.as_const();
-                        if mask & (1 << k) != 0 {
-                            paths[k] = self.path_of(a);
-                            if paths[k].is_some() {
-                                // The pointer's value is the loader's business.
-                                args[k] = None;
-                            }
-                        }
-                    }
-                }
                 if nr.is_none() && *t.origin == *self.path {
                     if let Some(sym) = self.sym_at(t.site) {
                         out.symbols.insert(t.site, sym);
@@ -1783,16 +1702,6 @@ impl<'a> Object<'a> {
                     origin: t.origin.clone(),
                     site: t.site,
                     nr,
-                    args,
-                    paths,
-                    via: t.via,
-                    via_len: t.via_len,
-                    via_kind: t.via_kind,
-                    callee: t.callee.clone(),
-                    via_target: t.via_target,
-                    nr_imm: if nr.is_some() { t.nr.def } else { 0 },
-                    depth: t.depth,
-                    chain: std::iter::successors(t.chain.clone(), |l| l.next.clone()).collect(),
                 });
             }
         }
@@ -1802,8 +1711,8 @@ impl<'a> Object<'a> {
 
 /// Analyse one object. `imports`: summaries of functions other objects
 /// export, by name; only the ones this object calls matter.
-pub fn extract(path: &str, elf: &Elf, arity: &[i32], path_args: &[u8], imports: &[(Arc<str>, Tpl)]) -> Output {
-    let mut o = Object::load(path, elf, arity, path_args);
+pub fn extract(path: &str, elf: &Elf, arity: &[i32], imports: &[(Arc<str>, Tpl)]) -> Output {
+    let mut o = Object::load(path, elf, arity);
     o.set_imports(imports);
     o.run()
 }
@@ -1834,38 +1743,15 @@ fn gopclntab(elf: &Elf) -> Vec<(u64, String)> {
 
 // --------------------------------------------------------------------- CLI
 
-/// Which arguments of a system call are paths, as a bit mask.
-fn path_mask(name: &str) -> u8 {
-    match name {
-        "open" | "creat" | "stat" | "lstat" | "access" | "readlink" | "execve" | "chdir" | "unlink" | "rmdir"
-        | "mkdir" | "chmod" | "chown" | "lchown" | "truncate" | "statfs" | "chroot" | "mknod" | "utime"
-        | "utimes" | "swapon" | "acct" | "uselib" => 1,
-        "openat" | "openat2" | "newfstatat" | "statx" | "faccessat" | "faccessat2" | "readlinkat" | "execveat"
-        | "unlinkat" | "mkdirat" | "fchmodat" | "fchmodat2" | "fchownat" | "utimensat" | "mknodat"
-        | "inotify_add_watch" | "name_to_handle_at" | "futimesat" => 2,
-        "rename" | "link" | "symlink" | "mount" | "pivot_root" => 3,
-        "renameat" | "renameat2" | "linkat" => 0b1010,
-        "symlinkat" => 0b101,
-        _ => 0,
-    }
-}
-
 pub struct Table {
     pub arity: Vec<i32>,
-    pub path_args: Vec<u8>,
     /// number, argument count, name, entry point
     pub rows: Vec<(i64, usize, String, String)>,
 }
 
 pub fn read_table(path: &str) -> Result<Table, String> {
     let (arity, rows) = read_arity(path)?;
-    let mut path_args = vec![0u8; arity.len()];
-    for (nr, _, name, _) in &rows {
-        if (0..path_args.len() as i64).contains(nr) {
-            path_args[*nr as usize] = path_mask(name);
-        }
-    }
-    Ok(Table { arity, path_args, rows })
+    Ok(Table { arity, rows })
 }
 
 pub fn read_arity(path: &str) -> Result<(Vec<i32>, Vec<(i64, usize, String, String)>), String> {
@@ -1899,7 +1785,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let table = read_table(table)?;
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let elf = Elf::parse(data).ok_or_else(|| format!("{path}: not an x86-64 ELF executable or shared object"))?;
-    let out = extract(path, &elf, &table.arity, &table.path_args, &[]);
+    let out = extract(path, &elf, &table.arity, &[]);
     println!(
         "# go={} syscall instructions={} functions={} exports={} summaries={}",
         out.is_go,
@@ -1908,25 +1794,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
         out.exports.len(),
         out.summaries.len()
     );
-    let show = |v: Option<i64>| v.map(|v| format!("C{v}")).unwrap_or_else(|| "U".into());
     for r in &out.records {
-        let args: Vec<String> = r.args.iter().map(|a| show(*a)).collect();
-        println!(
-            "I\t{:#x}\t{}\t{}\t{:#x}\t{}\t{}\t{:#x}\t{}\t{}\t{}\t{:#x}\t{}\t{}",
-            r.region,
-            r.open as u8,
-            r.origin,
-            r.site,
-            show(r.nr),
-            args.join("\t"),
-            r.via,
-            r.via_len,
-            r.via_kind,
-            r.callee.as_deref().unwrap_or("-"),
-            r.nr_imm,
-            r.depth,
-            r.paths.iter().flatten().map(|p| &**p).collect::<Vec<_>>().join(" ")
-        );
+        let nr = r.nr.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+        println!("I\t{:#x}\t{}\t{}\t{:#x}\t{nr}", r.region, r.open as u8, r.origin, r.site);
         if r.nr.is_none() && !r.open {
             println!("U\t{:#x}\t{}", r.region, out.symbols.get(&r.region).map(|s| &**s).unwrap_or("-"));
         }

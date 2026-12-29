@@ -30,7 +30,7 @@
 
 use crate::callsites::{self, Output, Table, Target, Tpl};
 use crate::elf::{self, Elf};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -189,7 +189,7 @@ fn run_all(objs: &[Obj], todo: &[usize], table: &Table, imports: &[Vec<(Arc<str>
                 let out = std::fs::read(&o.path)
                     .ok()
                     .and_then(Elf::parse)
-                    .map(|e| callsites::extract(&o.path, &e, &table.arity, &table.path_args, &imports[k]))
+                    .map(|e| callsites::extract(&o.path, &e, &table.arity, &imports[k]))
                     .unwrap_or_default();
                 results.lock().unwrap()[k] = Some(out);
             });
@@ -569,14 +569,6 @@ fn hex(v: u64) -> String {
     format!("{v:#x}")
 }
 
-struct Call {
-    nr: i64,
-    args: [Option<i64>; 6],
-    paths: [Option<Arc<str>>; 6],
-    via: Vec<Value>,
-    seen: HashSet<String>,
-}
-
 pub fn main(args: &[String]) -> Result<(), String> {
     let mut opt: HashMap<&str, &str> = HashMap::new();
     let mut it = args.iter();
@@ -600,20 +592,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let mut objs = find_elfs(&store_paths);
     link(&mut objs);
     extract_all(&mut objs, &full_table, jobs)?;
-    let (allowed, why) = narrow(&objs, &store_paths, &facts);
+    let (allowed, _) = narrow(&objs, &store_paths, &facts);
     let r = reach(&objs, &allowed);
 
     let names: HashMap<i64, &str> = table.iter().map(|(nr, _, name, _)| (*nr, name.as_str())).collect();
     let name_of = |n: i64| names.get(&n).map(|s| s.to_string()).unwrap_or_else(|| format!("nr{n}"));
     let by_path: HashMap<&str, usize> = objs.iter().enumerate().map(|(i, o)| (o.path.as_str(), i)).collect();
-    let mut numbers = BTreeSet::new();
     let mut dynamic: BTreeMap<(String, u64), Value> = BTreeMap::new();
-    let mut sites: BTreeMap<(String, u64), Vec<Call>> = BTreeMap::new();
-    // Which entry of a site's list holds a given call; a wrapper everything
-    // goes through has too many to search each time.
-    type CallKey = (String, u64, i64, [Option<i64>; 6], [Option<Arc<str>>; 6]);
-    let mut index: HashMap<CallKey, usize> = HashMap::new();
-    let mut modeled = 0usize;
+    let mut sites: BTreeMap<(String, u64), BTreeSet<i64>> = BTreeMap::new();
     for (i, o) in objs.iter().enumerate() {
         if !r.loaded.contains(&i) {
             continue;
@@ -637,12 +623,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
                         .unwrap_or_else(|| "-".into());
                     let caller = o.out.symbols.get(&rec.region).map(|s| &**s).unwrap_or("-");
                     if MODELS.contains(&sym.as_str()) {
-                        modeled += 1;
                         SETXID.to_vec()
                     } else if o.out.is_go && caller == GO_REPLAY {
                         // It makes no call that was not first made, with its
                         // number in view, by the function that asked.
-                        modeled += 1;
                         Vec::new()
                     } else {
                         dynamic.entry((rec.origin.to_string(), rec.site)).or_insert_with(|| {
@@ -652,148 +636,25 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     }
                 }
             };
-            for n in nrs {
-                numbers.insert(n);
-                let calls = sites.entry((rec.origin.to_string(), rec.site)).or_default();
-                let via = json!({
-                    "object": o.path, "at": hex(rec.via), "len": rec.via_len, "kind": rec.via_kind,
-                    "callee": rec.callee.as_deref().unwrap_or("-"), "target": hex(rec.via_target), "nr_imm": hex(rec.nr_imm), "depth": rec.depth,
-                    "chain": rec.chain.iter().map(|l| json!({
-                        "object": &*l.object, "at": hex(l.at), "len": l.len, "kind": l.kind,
-                        "callee": l.callee.as_deref().unwrap_or("-"), "target": hex(l.target),
-                    })).collect::<Vec<_>>(),
-                });
-                let k = *index.entry((rec.origin.to_string(), rec.site, n, rec.args, rec.paths.clone())).or_insert_with(|| {
-                    calls.push(Call { nr: n, args: rec.args, paths: rec.paths.clone(), via: Vec::new(), seen: HashSet::new() });
-                    calls.len() - 1
-                });
-                if calls[k].seen.insert(via.to_string()) {
-                    calls[k].via.push(via);
-                }
-            }
+            sites.entry((rec.origin.to_string(), rec.site)).or_default().extend(nrs);
         }
     }
 
-    // What a rewriter needs to know about each reachable site and wrapper.
-    let mut local: Map<String, Value> = Map::new();
-    for (origin, site) in sites.keys() {
-        let Some(j) = by_path.get(origin.as_str()) else { continue };
-        let mut views: Vec<(Option<i64>, [Option<i64>; 6], [Option<Arc<str>>; 6], u64)> = Vec::new();
-        for rec in &objs[*j].out.records {
-            if rec.via == 0 && rec.site == *site && *rec.origin == **origin {
-                let v = (rec.nr, rec.args, rec.paths.clone(), rec.nr_imm);
-                if !views.contains(&v) {
-                    views.push(v);
-                }
-            }
-        }
-        if let [(Some(nr), view_args, view_paths, imm)] = &views[..] {
-            if *imm != 0 {
-                let view_paths: Vec<Option<&str>> = view_paths.iter().map(|p| p.as_deref()).collect();
-                local.entry(origin.clone()).or_insert_with(|| json!({}))[hex(*site)] =
-                    json!({"nr": nr, "args": view_args, "paths": view_paths, "nr_imm": hex(*imm)});
-            }
-        }
-    }
-    let mut providers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (i, o) in objs.iter().enumerate().filter(|(i, _)| r.loaded.contains(i)) {
-        let _ = i;
-        for (name, _) in &o.out.exports {
-            providers.entry(name).or_default().insert(&o.path);
-        }
-    }
-    let wrappers: Map<String, Value> = providers
-        .iter()
-        .filter(|(_, p)| p.len() == 1)
-        .map(|(n, p)| (n.to_string(), json!(p.iter().next().unwrap())))
-        .collect();
-    let loaded = |i: usize| r.loaded.contains(&i);
-    let cancel: BTreeSet<&str> = objs
-        .iter()
-        .enumerate()
-        .filter(|(i, o)| {
-            loaded(*i)
-                && (o.imported.contains("pthread_cancel") || o.out.taken_imports.iter().any(|n| &**n == "pthread_cancel"))
-        })
-        .map(|(_, o)| o.path.as_str())
-        .collect();
-
-    // A reached file that names a dynamic-loader override could change which
-    // library a call binds to. The loader and libc name them all; skip those.
-    const OVERRIDES: [&[u8]; 3] = [b"LD_PRELOAD", b"LD_AUDIT", b"LD_LIBRARY_PATH"];
-    let mut loader_overrides = Vec::new();
-    for real in &allowed {
-        let base = basename(real);
-        if base.starts_with("ld-linux") || base.starts_with("libc.so") || base.starts_with("libc-") {
-            continue;
-        }
-        let Ok(data) = std::fs::read(real) else { continue };
-        if OVERRIDES.iter().any(|n| find(&data, n)) {
-            loader_overrides.push(real.clone());
-        }
-    }
-    for svc in facts["services"].as_array().into_iter().flatten() {
-        let text = svc.to_string();
-        if OVERRIDES.iter().any(|n| find(text.as_bytes(), n)) {
-            loader_overrides.push(format!("unit {}", svc["name"].as_str().unwrap_or("?")));
-        }
-    }
-
-    let count = |f: &dyn Fn(usize, &Obj) -> bool| objs.iter().enumerate().filter(|(i, o)| f(*i, o)).count();
-    let stats = json!({
-        "objects": objs.len(),
-        "objects_loaded": r.loaded.len(),
-        "modeled_sites": modeled,
-        "library_models": objs
-            .iter()
-            .enumerate()
-            .filter(|(i, o)| r.loaded.contains(i) && !o.out.relays.is_empty())
-            .map(|(_, o)| json!({
-                "object": o.path,
-                "functions": o.out.relays.iter().map(|a| hex(*a)).collect::<Vec<_>>(),
-                "model": "system calls through a private table of function pointers that forward to syscall(): called only by this library's own indirect calls, with the number as first argument",
-            }))
-            .collect::<Vec<_>>(),
-        "executables": count(&|_, o| o.executable),
-        "executables_reached": count(&|i, o| o.executable && loaded(i)),
-        "plugins": count(&|_, o| o.plugin),
-        "plugins_reached": count(&|i, o| o.plugin && loaded(i)),
-        "functions": objs.iter().map(|o| o.out.functions).sum::<usize>(),
-        "functions_reached": r.reached.len(),
-        "syscall_instructions": objs.iter().map(|o| o.out.syscall_insns).sum::<usize>(),
-        "sites_reached": sites.len(),
-    });
-    let mut sorted: Vec<&Obj> = objs.iter().collect();
-    sorted.sort_by(|a, b| a.path.cmp(&b.path));
-    let programs: Map<String, Value> = sorted
-        .iter()
-        .filter(|o| o.executable && allowed.contains(&o.real))
-        .map(|o| (o.path.clone(), json!(why.get(&o.real).cloned().unwrap_or_default())))
-        .collect();
+    // What the image's list of system calls is made from (source-syscalls
+    // image): each reached site with the calls it can make, and the sites
+    // whose number could not be read.
+    let numbers: BTreeSet<i64> = sites.values().flatten().copied().collect();
     let site_list: Vec<Value> = sites
-        .iter_mut()
+        .iter()
         .map(|((object, site), calls)| {
-            calls.sort_by_key(|c| (c.nr, format!("{:?}{:?}", c.args, c.paths)));
-            let calls: Vec<Value> = calls
-                .iter()
-                .map(|c| json!({"nr": c.nr, "name": name_of(c.nr), "args": c.args, "paths": c.paths.iter().map(|p| p.as_deref()).collect::<Vec<_>>(), "via": c.via}))
-                .collect();
+            let calls: Vec<Value> = calls.iter().map(|n| json!({"nr": n, "name": name_of(*n)})).collect();
             json!({"object": object, "site": hex(*site), "calls": calls})
         })
         .collect();
     let out = json!({
-        "schema": "nixamura.syscalls/v1",
-        "open": !dynamic.is_empty(),
-        "numbers": numbers,
-        "names": numbers.iter().map(|n| name_of(*n)).collect::<Vec<_>>(),
-        "dynamic": dynamic.values().collect::<Vec<_>>(),
-        "stats": stats,
-        "loader_overrides": loader_overrides,
-        "local": local,
-        "wrappers": wrappers,
-        "pthread_cancel_users": cancel,
-        "programs": programs,
+        "schema": "nixamura.syscalls/v2",
         "sites": site_list,
+        "dynamic": dynamic.values().collect::<Vec<_>>(),
     });
     let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
     std::fs::write(out_path, text + "\n").map_err(|e| format!("{out_path}: {e}"))?;
