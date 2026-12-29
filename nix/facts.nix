@@ -995,25 +995,25 @@ let
       filterAttrs (n: _: idOf accounts.${n} == null) ids
     );
 
-  systemAssumptions = lib.optional cfg.ring0 {
+  systemAssumptions = [ {
     id = "ring0";
     statement =
       "The services run in ring 0. No hardware boundary separates them from the kernel or, through it, "
       + "from each other: users, capabilities and file permissions hold only against a service that "
       + "makes system calls and does not otherwise touch kernel memory. CPU vulnerability mitigations "
       + "are off, the services do not use the GS segment or the legacy vsyscall page.";
-    source = "nixamura.ring0";
+    source = "every program of the closure is linked into the kernel image";
     guard = "none";
-  } ++ lib.optional cfg.sourceForm {
+  } {
     id = "build-platform-paths";
     statement =
       "Store paths of the machine that built the packages (those holding a file linked against a C "
       + "library other than the package set's) are in the closure only because a package recorded a "
       + "tool it was built with. The image leaves them out, and nothing in it runs, loads or reads "
       + "them. The closure's `foreign` file lists them.";
-    source = "nixamura.sourceForm; nixamura source-closure";
+    source = "nixamura source-closure";
     guard = "none";
-  } ++ lib.optional (cfg.sourceForm && cfg.machineCodePrograms) {
+  } ] ++ lib.optional cfg.machineCodePrograms {
     id = "machine-code-programs";
     statement =
       "Programs of the closure that carry no LLVM bitcode of their link (the output of a compiler "
@@ -1023,7 +1023,7 @@ let
       + "calls. The projection's `carried` file lists them.";
     source = "nixamura.machineCodePrograms; nixamura source-programs";
     guard = "none";
-  } ++ lib.optional cfg.sourceForm {
+  } ++ [ {
     id = "dlopen-order";
     statement =
       "A dynamic loader binds the names of a library when the library is first loaded, so for a "
@@ -1032,9 +1032,9 @@ let
       + "such a library is bound as it would be if the first of those objects, in the order the build "
       + "considers them (the ones the program names, then by path), were opened first. The build log "
       + "of the projection names each library for which another order would bind differently.";
-    source = "nixamura.sourceForm; nixamura source-bind";
+    source = "nixamura source-bind";
     guard = "none";
-  } ++ [
+  }
     {
       id = "services";
       statement =
@@ -1197,7 +1197,8 @@ else
   {
     schema = "nixamura.closure/v2";
     system = pkgs.stdenv.hostPlatform.system;
-    inherit (cfg) platform ring0 cpus;
+    inherit (cfg) platform cpus;
+    ring0 = true;
     hostName = config.networking.hostName;
     kernelParams = config.boot.kernelParams;
     network = {

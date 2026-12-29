@@ -54,19 +54,6 @@
       '';
     };
 
-    sourceForm = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = ''
-        Build the configuration with the source-form package set
-        (../source): nixpkgs compiled from source by clang against musl,
-        every program carrying the LLVM bitcode of its link. Each program of
-        the closure is then merged with its libraries and compiled into the
-        kernel image; a program without bitcode fails the build. Needs
-        `ring0`.
-      '';
-    };
-
     sourceLibc = lib.mkOption {
       type = lib.types.enum [
         "musl"
@@ -89,7 +76,7 @@
       type = lib.types.bool;
       default = false;
       description = ''
-        With sourceForm: compile every service command that is a script.
+        Compile every service command that is a script.
         The script's interpreter (the closure's own, from the bitcode of
         its package build) is specialized to the script and to what the
         image's init gives the command: its arguments, environment, user,
@@ -179,7 +166,7 @@
       type = lib.types.bool;
       default = false;
       description = ''
-        With sourceForm: keep the programs the projection cannot take as
+        Keep the programs the projection cannot take as
         ordinary executables in the image, where without this they fail the
         build. Those are programs without bitcode: what a compiler other
         than the package set's C and C++ compiler produced (Go, Rust
@@ -195,7 +182,7 @@
       type = lib.types.bool;
       default = false;
       description = ''
-        With sourceForm: compile the files that programs reach only through
+        Compile the files that programs reach only through
         dlopen on their own, to machine code, and give the kernel's link
         only what some program starts with. Calls into the kernel from the
         separately compiled files are function calls and not inlined
@@ -211,7 +198,7 @@
       default = null;
       example = lib.literalExpression ''[ "''${config.services.mysql.package}/bin/mariadbd" ]'';
       description = ''
-        With sourceForm: the programs, by path, whose code is linked into
+        The programs, by path, whose code is linked into
         the kernel. Every other program of the closure, and every shared
         object the listed ones do not start with, is still compiled from
         its source form, but apart, to machine code that calls into the
@@ -234,8 +221,8 @@
       );
       default = [ ];
       description = ''
-        With sourceForm: checks compiled into the programs, in place of
-        what the hardware boundary enforced before `ring0` gave it up.
+        Checks compiled into the programs, in place of
+        what the hardware boundary enforced before ring 0 gave it up.
 
         `stores`: before every instruction of a program's bitcode that
         writes memory through a pointer, a test that all of the write lies
@@ -278,93 +265,18 @@
     allocator = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default =
-        if config.nixamura.sourceForm && config.nixamura.sourceLibc == "musl" then
+        if config.nixamura.sourceLibc == "musl" then
           "${pkgs.mimalloc}/lib/libmimalloc.so"
         else
           null;
-      defaultText = lib.literalExpression ''"''${pkgs.mimalloc}/lib/libmimalloc.so" with sourceForm'';
+      defaultText = lib.literalExpression ''"''${pkgs.mimalloc}/lib/libmimalloc.so" on musl'';
       description = ''
-        With `sourceForm`: a shared library, built by the same package set,
+        A shared library, built by the same package set,
         whose malloc, free and the rest replace the C library's in every
         program of the image, as if it were preloaded. musl's allocator is
         slow under threads; the default is mimalloc. `null` keeps the C
         library's.
       '';
-    };
-
-    ring0 = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = ''
-        Run the services in ring 0, on the kernel's own segments. A system
-        call is then a transfer inside one privilege level: no GS swap, no
-        speculation barriers, and the return is a jump. The hardware no
-        longer keeps a service from reading or writing kernel memory, so
-        what the kernel enforces holds only against a service that goes
-        through its entry points. The `ring0` assumption states this and
-        must be acknowledged.
-      '';
-    };
-
-    level = lib.mkOption {
-      type = lib.types.enum [
-        0
-        1
-        2
-      ];
-      default = 1;
-      description = ''
-        How far the kernel is specialized to the closure's programs.
-
-        0: system calls the programs cannot make are removed, with the kernel
-        code only they reached.
-
-        1: also, every kind of call the programs make with constant arguments
-        gets its own kernel entry with the constants folded in, and the
-        programs' call sites are rewritten to use it. Each entry checks its
-        constants and falls back to the ordinary handler.
-
-        2: also, the level-1 image is booted once in an emulator during the
-        build and records what kind of object each call's descriptor names
-        (see nixamura.snapshot). Calls seen on a kind the kernel has a
-        recipe for try that recipe first: the same work with the lookups
-        through operation tables replaced by direct calls. Each recipe
-        checks the descriptor it is given and falls back to the ordinary
-        handler.
-      '';
-    };
-
-    snapshot = {
-      settle = lib.mkOption {
-        type = lib.types.ints.unsigned;
-        default = 20;
-        description = "Seconds the snapshot boot is left alone before the exercise runs.";
-      };
-      period = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 10;
-        description = "Seconds between the records the snapshot boot writes to its console.";
-      };
-      forwardPorts = lib.mkOption {
-        type = lib.types.listOf lib.types.port;
-        default = [ ];
-        description = ''
-          Guest TCP ports the exercise can reach. Port N is forwarded from a
-          port on 127.0.0.1 whose number the exercise finds in $port_N.
-        '';
-      };
-      exercise = lib.mkOption {
-        type = lib.types.lines;
-        default = "";
-        example = "curl -fsS --retry 60 --retry-delay 1 --retry-all-errors http://127.0.0.1:$port_80/";
-        description = ''
-          Shell commands run on the build machine against the snapshot boot,
-          with curl on PATH. A call site is specialized at level 2 only if
-          the snapshot saw it run, so this should make the services do their
-          ordinary work. It decides what is specialized, never whether the
-          image is correct: every recipe checks what it is given.
-        '';
-      };
     };
 
     cpus = lib.mkOption {
@@ -416,7 +328,7 @@
   # set `import nixpkgs` returns has. In a cross set that makes a module's
   # `nativeBuildInputs = [ pkgs.makeWrapper ]` fail to evaluate (the knot
   # module's wrappers do this). Keep the spliced set through that call.
-  config.nixpkgs.pkgs = lib.mkIf config.nixamura.sourceForm (
+  config.nixpkgs.pkgs =
     let
       keep =
         p:
@@ -432,14 +344,13 @@
         libc = config.nixamura.sourceLibc;
         native = config.nixamura.sourceNative;
       }
-    )
-  );
+    );
 
   # Like system.build.vm or system.build.toplevel: another way to realise
   # this configuration. Attributes: facts, residual, image, run.
   #
-  # The configuration's own package set decides what goes into the image; it
-  # may be the source-form set (../source), which is a cross set. What builds
+  # The configuration's own package set decides what goes into the image: the
+  # source-form set (../source), which may be a cross set. What builds
   # the image (kernel toolchain, tools, QEMU) always comes from the native
   # set behind it.
   config.system.build.nixamura = import ./default.nix {

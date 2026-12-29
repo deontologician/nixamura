@@ -83,7 +83,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: nixamura mkcpio <initramfs.list> <out.cpio> [<replace.tsv> ...]".into()),
     };
     // Original file -> the rewritten copy that goes into the image under
-    // the original's name (`nixamura specialize` writes this).
+    // the original's name (`nixamura programs` writes this).
     let mut replaced: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for replace in replace {
         let text = fs::read_to_string(replace).map_err(|error| format!("{replace}: {error}"))?;

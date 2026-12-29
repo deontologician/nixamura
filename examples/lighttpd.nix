@@ -20,6 +20,9 @@
   # build stops with these ids and what each one means; you add the ones
   # you accept.
   nixamura.assume = [
+    "ring0"
+    "build-platform-paths"
+    "dlopen-order"
     "services"
     "system-options"
     "name-service"

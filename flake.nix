@@ -13,7 +13,8 @@
     in
     {
       nixosModules.default = ./nix/module.nix;
-      nixosConfigurations.appliance = outputs.appliance;
+      # The appliance as stock NixOS; the image is packages.image.
+      nixosConfigurations.appliance = outputs.baseline;
 
       packages.${system} = {
         inherit (outputs)

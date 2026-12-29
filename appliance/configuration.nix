@@ -1,6 +1,7 @@
 # The appliance: an nginx reverse proxy in front of a Python hello-world
-# process. This is ordinary NixOS configuration; nothing in it knows about
-# specialization.
+# process. This is ordinary NixOS configuration; the services know nothing
+# about specialization. nginx, CPython and their libraries are built by the
+# stock package definitions and linked into the kernel image.
 { pkgs, ... }:
 {
   networking.hostName = "nixamura";
@@ -12,17 +13,10 @@
   ];
 
   # What this image takes on trust; see the manifest for each statement.
-  # Specialize as far as the compiler goes. Level 2 boots the level-1 image
-  # once during the build and has it serve some requests, so that the calls
-  # on the request path are seen with the sockets they work on.
-  nixamura.level = 2;
-  nixamura.snapshot.forwardPorts = [ 80 ];
-  nixamura.snapshot.exercise = ''
-    curl -fsS -o /dev/null --retry 120 --retry-delay 1 --retry-all-errors http://127.0.0.1:$port_80/
-    for _ in $(seq 1 20); do curl -fsS -o /dev/null http://127.0.0.1:$port_80/; done
-  '';
-
   nixamura.assume = [
+    "ring0"
+    "build-platform-paths"
+    "dlopen-order"
     "services"
     "system-options"
     "name-service"

@@ -1,6 +1,6 @@
 # Plain-Nix entry point; no flakes needed.
 #
-#   nix-build -A image              the specialized appliance image
+#   nix-build -A image              the appliance as one bootable image
 #   nix-build -A run                script that boots it in QEMU
 #   nix-build -A residual           the generated source
 #   nix-build -A baseline-vm        the appliance as stock NixOS
@@ -29,32 +29,22 @@ let
       modules = [ ./nix/module.nix ] ++ modules;
     };
 
-  # The appliance as an ordinary NixOS system (the unspecialized form), set up
-  # to boot as a QEMU guest so it doubles as the baseline.
-  appliance = evalNixos [
-    ./appliance/configuration.nix
-    ./nix/baseline-vm.nix
-  ];
+  # The example appliance, and the same configuration as an ordinary NixOS
+  # system (the unspecialized form), set up to boot as a QEMU guest: the
+  # baseline.
+  appliance = evalNixos [ ./appliance/configuration.nix ];
+  baseline = import "${nixpkgs}/nixos/lib/eval-config.nix" {
+    inherit system;
+    modules = [
+      ./appliance/configuration.nix
+      ./nix/baseline-vm.nix
+    ];
+  };
   nixamura = appliance.config.system.build.nixamura;
-  # The same appliance with its services in ring 0.
-  ring0 =
-    (evalNixos [
-      ./appliance/configuration.nix
-      {
-        nixamura.ring0 = true;
-        nixamura.assume = [ "ring0" ];
-      }
-    ]).config.system.build.nixamura;
-  # The appliance on two CPUs: as ordinary binaries in ring 3, and with all
-  # of its programs linked into the kernel.
-  smp =
-    (evalNixos [
-      ./appliance/configuration.nix
-      { nixamura.cpus = 2; }
-    ]).config.system.build.nixamura;
+  # The appliance on two CPUs.
   smpSource =
     (evalNixos [
-      ./tests/appliance-source.nix
+      ./appliance/configuration.nix
       { nixamura.cpus = 2; }
     ]).config.system.build.nixamura;
   # The appliance for Firecracker's device set: virtio over MMIO.
@@ -64,20 +54,9 @@ let
       { nixamura.platform = "firecracker-x86_64"; }
     ]).config.system.build.nixamura;
   restartTest = (evalNixos [ ./tests/restart.nix ]).config.system.build.nixamura;
-  socketTest = (evalNixos [ ./tests/socket.nix ]).config.system.build.nixamura;
   socketSource = (evalNixos [ ./tests/socket-source.nix ]).config.system.build.nixamura;
-  # sshd for each connection; the assumptions it needs are acknowledged as
-  # the smoke corpus does.
-  socketAcceptTest =
-    let
-      needed = (evalNixos [ ./tests/socket-accept.nix ]).config.system.build.nixamura.assumptionIds;
-    in
-    (evalNixos [
-      ./tests/socket-accept.nix
-      { nixamura.assume = needed; }
-    ]).config.system.build.nixamura;
-  # The same in source form: sshd linked into the kernel, one process of it
-  # for each connection.
+  # sshd linked into the kernel, one process of it for each connection; the
+  # assumptions it needs are acknowledged as the smoke corpus does.
   socketAcceptSource =
     let
       needed =
@@ -100,16 +79,7 @@ let
       { nixamura.platform = "firecracker-x86_64"; }
     ]).config.system.build.nixamura;
   forkingTest = (evalNixos [ ./tests/forking.nix ]).config.system.build.nixamura;
-  fixedTest = (evalNixos [ ./tests/fixed.nix ]).config.system.build.nixamura;
-  benchTest = (evalNixos [ ./tests/bench.nix ]).config.system.build.nixamura;
-  benchRing0 =
-    (evalNixos [
-      ./tests/bench.nix
-      {
-        nixamura.ring0 = true;
-        nixamura.assume = [ "ring0" ];
-      }
-    ]).config.system.build.nixamura;
+  sealedTest = (evalNixos [ ./tests/sealed.nix ]).config.system.build.nixamura;
   benchSource = (evalNixos [ ./tests/bench-source.nix ]).config.system.build.nixamura;
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
@@ -123,13 +93,10 @@ let
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
   # A linked-in program with store checks compiled in (nixamura.enforce).
   sourceEnforce = (evalNixos [ ./tests/source-enforce.nix ]).config.system.build.nixamura;
-  # A program that races its own threads, forks and signals on four CPUs,
-  # in ring 3 and linked into the kernel.
-  stress = (evalNixos [ ./tests/stress.nix ]).config.system.build.nixamura;
+  # A program that races its own threads, forks and signals on four CPUs.
   sourceStress = (evalNixos [ ./tests/source-stress.nix ]).config.system.build.nixamura;
   sourceCxx = (evalNixos [ ./tests/source-cxx.nix ]).config.system.build.nixamura;
   sourcePython = (evalNixos [ ./tests/source-python.nix ]).config.system.build.nixamura;
-  applianceSource = (evalNixos [ ./tests/appliance-source.nix ]).config.system.build.nixamura;
   sourceAlloc = (evalNixos [ ./tests/source-alloc.nix ]).config.system.build.nixamura;
   # The two benchmarks with store checks compiled in, to see what the
   # checks cost.
@@ -171,26 +138,20 @@ let
       ./tests/source-alloc.nix
       { nixamura.allocator = null; }
     ]).config.system.build.nixamura;
-  deepTest = (evalNixos [ ./tests/deep.nix ]).config.system.build.nixamura;
-  redisTest = (evalNixos [ ./tests/redis.nix ]).config.system.build.nixamura;
-  postgresqlTest = (evalNixos [ ./tests/postgresql.nix ]).config.system.build.nixamura;
-  # The same two stock modules with every program of their closures in
-  # source form.
+  # For stock modules with large closures: the files only dlopen reaches
+  # compiled apart from the kernel's link, and the assumptions every image
+  # needs.
   inSourceForm =
-    { lib, ... }:
     {
-      nixamura.sourceForm = true;
       nixamura.separatePlugins = true;
-      nixamura.ring0 = true;
-      nixamura.level = lib.mkForce 0;
       nixamura.assume = [
         "ring0"
         "build-platform-paths"
         "dlopen-order"
       ];
     };
-  # Corrections to nixpkgs for packages that do not build in the set that
-  # source form builds (nix/nixpkgs-fixes.nix). Not part of the compiler: a
+  # Corrections to nixpkgs for packages that do not build in the source-form
+  # set (nix/nixpkgs-fixes.nix). Not part of the compiler: a
   # configuration adds the overlay as these tests do.
   withFixes = {
     nixpkgs.overlays = [ (import ./nix/nixpkgs-fixes.nix) ];
@@ -261,111 +222,79 @@ let
     system.stateVersion = "25.11";
   };
   smokeCorpus = import ./tests/smoke.nix;
-  smoke = smokeWith [ ];
-  # The same corpus with every program of each closure in source form.
-  smoke-source = smokeWith [
-    {
-      nixamura.sourceForm = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
-    }
-  ];
+  smoke-source = smokeWith [ ];
   # And with each unit script compiled (nixamura.compileScripts). A compiled
   # script says on the console when it leaves the compiled path.
   smoke-source-compiled = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.compileScripts = true;
       nixamura.compileScriptsAnnounce = true;
       nixamura.machineCodePrograms = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # The same for closures too large to link whole on a small machine.
   smoke-source-compiled-separate = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.separatePlugins = true;
       nixamura.compileScripts = true;
       nixamura.compileScriptsAnnounce = true;
       nixamura.machineCodePrograms = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # With the compiled scripts linked into the kernel like the closure's
   # other programs (nixamura.linkCompiledScripts).
   smoke-source-linked-scripts = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.separatePlugins = true;
       nixamura.compileScripts = true;
       nixamura.compileScriptsAnnounce = true;
       nixamura.linkCompiledScripts = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And with the programs those scripts start specialized to how they are
   # started (nixamura.compileCommands).
   smoke-source-compiled-commands = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.separatePlugins = true;
       nixamura.compileScripts = true;
       nixamura.compileScriptsAnnounce = true;
       nixamura.linkCompiledScripts = true;
       nixamura.compileCommands = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And with those programs entered as calls in the script's own process
   # (nixamura.callCommands).
   smoke-source-called-commands = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.separatePlugins = true;
       nixamura.compileScripts = true;
       nixamura.compileScriptsAnnounce = true;
       nixamura.linkCompiledScripts = true;
       nixamura.compileCommands = true;
       nixamura.callCommands = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And with store checks compiled into every program (nixamura.enforce).
   smoke-source-enforced = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.enforce = [ "stores" ];
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And with read and call checks as well.
   smoke-source-checked = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.enforce = [
         "stores"
         "loads"
         "calls"
       ];
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And with the files only dlopen reaches compiled apart from the kernel's
   # link, for closures too large to link whole on a small machine.
   smoke-source-separate = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.separatePlugins = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And in the source-form set on glibc (nixamura.sourceLibc), for the
@@ -373,32 +302,23 @@ let
   # nixpkgs here.
   smoke-source-gnu = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.sourceLibc = "gnu";
       nixamura.separatePlugins = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And in the native glibc set (nixamura.sourceNative).
   smoke-source-native = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.sourceLibc = "gnu";
       nixamura.sourceNative = true;
       nixamura.separatePlugins = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   # And with the corrections to nixpkgs, for the modules whose packages do
   # not build in the source-form set without them (vsftpd, mariadb).
   smoke-source-fixed = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.separatePlugins = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
     withFixes
   ];
@@ -406,9 +326,6 @@ let
   # programs are more than the build machine can merge at once (mariadb).
   smoke-source-linked = smokeWith [
     {
-      nixamura.sourceForm = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
     withFixes
     (
@@ -422,19 +339,13 @@ let
   # ordinary executables next to the linked-in ones.
   smoke-source-carried = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.machineCodePrograms = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   smoke-source-carried-separate = smokeWith [
     {
-      nixamura.sourceForm = true;
       nixamura.machineCodePrograms = true;
       nixamura.separatePlugins = true;
-      nixamura.ring0 = true;
-      nixamura.level = 0;
     }
   ];
   smokeWith = extra: builtins.mapAttrs (
@@ -496,9 +407,7 @@ let
       '';
 in
 {
-  inherit appliance;
-  ring0-image = ring0.image;
-  smp-image = smp.image;
+  inherit appliance baseline;
   stop-image = stopTest.image;
   secret-image = secretTest.image;
   secret-run = secretTest.runFirecracker;
@@ -508,8 +417,6 @@ in
   firecracker-run = firecracker.runFirecracker;
   volume-firecracker-run = volumeFirecracker.runFirecracker;
   smp-source-image = smpSource.image;
-  bench-image = benchTest.image;
-  bench-ring0-image = benchRing0.image;
   bench-source-image = benchSource.image;
   benchSourceHost = (evalNixos [ ./tests/bench-source.nix ]).pkgs;
   bench-source-projected = benchSource.projected;
@@ -521,11 +428,10 @@ in
   source-shell-native-projected = sourceShellNative.projected;
   source-tls-image = sourceTls.image;
   source-enforce-image = sourceEnforce.image;
-  stress-image = stress.image;
   source-stress-image = sourceStress.image;
   source-cxx-image = sourceCxx.image;
   source-python-image = sourcePython.image;
-  appliance-source-image = applianceSource.image;
+  appliance-source-image = nixamura.image;
   source-python-projected = sourcePython.projected;
   source-alloc-image = sourceAlloc.image;
   bench-source-enforced-image = benchSourceEnforced.image;
@@ -539,12 +445,10 @@ in
     image
     run
     ;
-  baseline-vm = appliance.config.system.build.vm;
+  baseline-vm = baseline.config.system.build.vm;
   restart-test-image = restartTest.image;
-  socket-test-image = socketTest.image;
   socket-source-image = socketSource.image;
   inherit
-    smoke
     smoke-source
     smoke-source-compiled
     smoke-source-compiled-separate
@@ -561,10 +465,7 @@ in
     smoke-source-carried
     smoke-source-carried-separate
     ;
-  fixed-test = fixedTest;
-  deep-test = deepTest;
-  redis-test = redisTest;
-  postgresql-test = postgresqlTest;
+  sealed-test = sealedTest;
   # Not among the checks until they pass.
   source-tests = {
     redis = pkgs.runCommand "nixamura-redis-source-test" {
@@ -614,16 +515,9 @@ in
   };
 
   checks = {
-    # The image answers exactly as the stock NixOS baseline does.
-    boot =
-      qemuTest "boot" ./tests/boot-test.sh
-        "${nixamura.image}/bzImage ${./tests/expected-response.txt}";
-    # The appliance with its services in ring 0 answers the same.
-    ring0 =
-      qemuTest "ring0" ./tests/boot-test.sh
-        "${ring0.image}/bzImage ${./tests/expected-response.txt}";
-    # The same benchmark, with every program in its closure built by the
-    # stock package definitions and projected from the bitcode they carry.
+    # A benchmark of cheap system calls, with every program in its closure
+    # built by the stock package definitions and projected from the bitcode
+    # they carry.
     source = qemuTest "source" ./tests/builtin-test.sh "${benchSource.image}";
     # Stock bash and coreutils, linked into the kernel, run a script.
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
@@ -633,7 +527,6 @@ in
         "${sourceShellNative.image}";
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
-    # The appliance on two CPUs, in both forms.
     # The Firecracker platform on QEMU's microvm machine, which has the same
     # devices and runs without KVM: found through ACPI, then the older way,
     # named on the command line.
@@ -658,15 +551,11 @@ in
       MACHINE=microvm NET_DEVICE=virtio-net-device BLK_DEVICE=virtio-blk-device QEMU=${microvmQemu} \
         bash ${./tests/volume-test.sh} ${volumeFirecracker.image}/bzImage | tee -a $out
     '';
-    smp = pkgs.runCommand "nixamura-smp-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
-      SMP=2 REQUESTS=40 APPEND="loglevel=7" bash ${./tests/boot-test.sh} ${smp.image}/bzImage ${./tests/expected-response.txt} | tee $out
-    '';
+    # The appliance on two CPUs.
     smp-source = pkgs.runCommand "nixamura-smp-source-test" { nativeBuildInputs = [ pkgs.qemu_kvm pkgs.curl ]; } ''
       SMP=2 REQUESTS=40 APPEND="loglevel=7" bash ${./tests/boot-test.sh} ${smpSource.image}/bzImage ${./tests/expected-response.txt} | tee $out
     '';
-    # Threads, mappings, pipes, forks and signals racing on four CPUs, in
-    # both forms.
-    smp-stress = qemuTest "smp-stress" ./tests/stress-test.sh "${stress.image}";
+    # Threads, mappings, pipes, forks and signals racing on four CPUs.
     smp-stress-source =
       qemuTest "smp-stress-source" ./tests/stress-test.sh
         "${sourceStress.image} linked-in";
@@ -677,28 +566,20 @@ in
     source-cxx = qemuTest "source-cxx" ./tests/source-cxx-test.sh "${sourceCxx.image}";
     # Stock CPython with its extension modules, which it loads with dlopen.
     source-python = qemuTest "source-python" ./tests/source-python-test.sh "${sourcePython.image}";
-    # The example appliance with all of its programs projected: it answers
-    # exactly as the stock NixOS baseline does.
+    # The example appliance answers exactly as the stock NixOS baseline
+    # does.
     appliance-source =
       qemuTest "appliance-source" ./tests/boot-test.sh
-        "${applianceSource.image}/bzImage ${./tests/expected-response.txt}";
+        "${nixamura.image}/bzImage ${./tests/expected-response.txt}";
     # Such a program forks and is restarted: each process has its own data.
     procs = qemuTest "procs" ./tests/procs-test.sh "${procsTest.image}";
-    # The same image again: its descriptor-kind recipes are taken, and with
-    # every guard forced to miss it still answers as the baseline does.
-    level2 =
-      qemuTest "level2" ./tests/level2-test.sh
-        "${nixamura.image}/bzImage ${./tests/expected-response.txt} ${nixamura.image}/special.json ${./tests/boot-test.sh}";
-    # The same image: networking.firewall, compiled into it.
+    # The appliance's image: networking.firewall, compiled into it.
     firewall = qemuTest "firewall" ./tests/firewall-test.sh "${nixamura.image}/bzImage";
     # A different closure; exercises the supervisor's restart path.
     restart = qemuTest "restart" ./tests/restart-test.sh "${restartTest.image}/bzImage";
     # The socket outlives the service, so a request the client gives up on
     # is still answered by the next process, to nobody: the client waits
     # longer than the service takes to come back.
-    socket = qemuTest "socket" (pkgs.writeShellScript "socket-test" ''
-      REQUEST_TIMEOUT=60 exec bash ${./tests/restart-test.sh} "$@"
-    '') "${socketTest.image}/bzImage";
     socket-source = qemuTest "socket-source" (pkgs.writeShellScript "socket-test" ''
       REQUEST_TIMEOUT=120 TIMEOUT=900 exec bash ${./tests/restart-test.sh} "$@"
     '') "${socketSource.image}/bzImage";
@@ -716,49 +597,11 @@ in
               'banner:SSH-2.0' | tee -a $out
           done
         '';
-    socket-accept =
-      pkgs.runCommand "nixamura-socket-accept-test"
-        {
-          nativeBuildInputs = [
-            pkgs.qemu_kvm
-            socketAcceptTest.tools
-          ];
-        }
-        ''
-          for round in 1 2; do
-            bash ${./tests/smoke-test.sh} sshd-per-connection ${socketAcceptTest.image}/bzImage 22 tcp \
-              'banner:SSH-2.0' | tee -a $out
-          done
-        '';
     # The same service behind a launcher that forks and exits.
     forking = qemuTest "forking" ./tests/restart-test.sh "${forkingTest.image}/bzImage";
-    # A program that opens a path fixed at compile time: the sealed store,
-    # opens without a path walk, reads from bytes carried in the kernel.
-    fixed =
-      qemuTest "fixed" ./tests/fixed-test.sh
-        "${fixedTest.image}/bzImage ${fixedTest.image}/special.json";
-    # A C++ program whose system call arguments are fixed several calls
-    # above the call: copies of the functions in between, exceptions
-    # through them, and the entries the calls arrive at.
-    deep =
-      qemuTest "deep" ./tests/deep-test.sh
-        "${deepTest.image}/bzImage ${deepTest.image}/special.json";
-    # A stock NixOS module, unmodified: notify readiness, privileged
-    # ExecStartPre, resource limits, build-time uid allocation.
-    redis = pkgs.runCommand "nixamura-redis-test" {
-      nativeBuildInputs = [
-        pkgs.qemu_kvm
-        pkgs.redis
-      ];
-    } "bash ${./tests/redis-test.sh} ${redisTest.image}/bzImage | tee $out";
-    # Three units from one root: a notify service, a target, and a oneshot
-    # ordered after the service's readiness.
-    postgresql = pkgs.runCommand "nixamura-postgresql-test" {
-      nativeBuildInputs = [
-        pkgs.qemu_kvm
-        pkgs.postgresql
-      ];
-    } "bash ${./tests/postgresql-test.sh} ${postgresqlTest.image}/bzImage | tee $out";
+    # A program reads a store file and tries to change the store: the sealed
+    # store answers as an ordinary kernel's read-only one would.
+    sealed = qemuTest "sealed" ./tests/sealed-test.sh "${sealedTest.image}/bzImage";
     # The build-time tools; their unit tests run in the package's check phase.
     tools = nixamura.tools;
   };

@@ -39,7 +39,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|specialize|snapshot|measure|probe|programs|elf-names|source-programs|source-closure|ir-program|ir-sites|source-syscalls|source-dlopen|source-bind> ...");
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|probe|programs|elf-names|source-programs|source-closure|ir-program|ir-sites|source-syscalls|source-dlopen|source-bind> ...");
         return ExitCode::from(2);
     };
     let result = match command.as_str() {

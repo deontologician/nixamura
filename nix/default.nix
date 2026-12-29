@@ -3,8 +3,7 @@
 # config.system.build.nixamura.
 #
 # pkgs builds the image; hostPkgs is the package set of the configuration,
-# whose packages go into it. They differ when the configuration uses the
-# source-form set (../source).
+# whose packages go into it: the source-form set (../source).
 {
   pkgs,
   hostPkgs ? pkgs,
@@ -17,7 +16,6 @@ let
     inherit lib config options;
     pkgs = hostPkgs;
   };
-  sourceForm = hostPkgs.nixamuraSourceForm or false;
 
   # The long-term kernel release the project is pinned to.
   kernel = pkgs.linux_6_18;
@@ -42,8 +40,8 @@ rec {
   facts =
     if !config.nixamura.compileScripts then
       factsPlain
-    else if !(sourceForm && (config.nixamura.machineCodePrograms || config.nixamura.linkCompiledScripts)) then
-      throw "nixamura: compileScripts needs sourceForm, and machineCodePrograms or linkCompiledScripts"
+    else if !(config.nixamura.machineCodePrograms || config.nixamura.linkCompiledScripts) then
+      throw "nixamura: compileScripts needs machineCodePrograms or linkCompiledScripts"
     else
       pkgs.runCommand "nixamura-facts.json" { nativeBuildInputs = [ pkgs.jq ]; } ''
         jq -c --slurpfile scripts ${scripts}/scripts.json --arg programs ${scriptPrograms} '
@@ -84,26 +82,23 @@ rec {
         nixamura source-closure --store-paths ${pkgs.closureInfo { rootPaths = [ factsPlain ]; }}/store-paths --out $out ${libcFlag}
       '';
 
-  # What the image carries. A source-form closure also names store paths of
+  # What the image carries. The closure also names store paths of
   # the machine that built the packages (a package that records the compiler
   # it was built with refers to it, and through it to that machine's C
   # library and shell). They are left out, under the acknowledged assumption
   # `build-platform-paths`; `foreign` lists them, each with the file that
   # decided it.
   closure =
-    if !sourceForm then
-      closureInfo
-    else
-      pkgs.runCommand "nixamura-source-closure" { nativeBuildInputs = [ tools ]; } ''
-        nixamura source-closure --store-paths ${closureInfo}/store-paths --out $out ${libcFlag}
-      '';
+    pkgs.runCommand "nixamura-source-closure" { nativeBuildInputs = [ tools ]; } ''
+      nixamura source-closure --store-paths ${closureInfo}/store-paths --out $out ${libcFlag}
+    '';
 
   # A source-form set on glibc (source/default.nix, libc = "gnu"): the C
   # library is several files, built by GCC as nixpkgs builds it, so it is
   # linked into the image as machine code. Its store paths (glibc and what
   # it refers to, GCC's runtime library) are told apart from the copy of
   # glibc on the machine that compiled the packages.
-  gnu = sourceForm && hostPkgs.stdenv.hostPlatform.isGnu;
+  gnu = hostPkgs.stdenv.hostPlatform.isGnu;
   hostLibc = hostPkgs.stdenv.cc.libc;
   libcPaths = "${pkgs.closureInfo { rootPaths = [ (lib.getLib hostLibc) ]; }}/store-paths";
   libcFlag = lib.optionalString gnu "--libc ${libcPaths}";
@@ -135,7 +130,7 @@ rec {
     cargoLock.lockFile = ../enforce/Cargo.lock;
   };
   projected =
-    if projectedPlain == null || config.nixamura.enforce == [ ] then
+    if config.nixamura.enforce == [ ] then
       projectedPlain
     else if config.nixamura.separatePlugins || config.nixamura.machineCodePrograms || config.nixamura.linkedPrograms != null then
       throw "nixamura: enforce cannot be combined with separatePlugins, linkedPrograms or machineCodePrograms: their separately compiled and carried code would run unchecked"
@@ -158,53 +153,50 @@ rec {
           llvm-dis -o - ${projectedPlain}/module.bc | nixamura-enforce ${lib.concatStringsSep " " (lib.unique config.nixamura.enforce)} | llvm-as -o $out/module.bc
         '';
   projectedPlain =
-    if !sourceForm then
-      null
-    else
-      pkgs.runCommand "nixamura-projected"
-        {
-          nativeBuildInputs = [
-            tools
-            llvm.llvm
-            llvm.clang-unwrapped
-            llvm.lld
-          ];
-          MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
-          MUSL_INCLUDE = "${lib.getDev hostPkgs.stdenv.cc.libc}/include";
-          # compiler-rt is built before the standard environment that adds
-          # bitcode exists, so the projection has its own copy with it.
-          BUILTINS =
-            let
-              # (In a native set compiler-rt is the stock one, built by
-              # GCC; built here by the set's compiler.)
-              stockRt =
-                if hostPkgs ? nixamuraStock then
-                  hostPkgs.llvmPackages.compiler-rt.override { stdenv = hostPkgs.stdenv; }
-                else
-                  hostPkgs.llvmPackages.compiler-rt;
-              rt = stockRt.overrideAttrs (old: {
-                env = (old.env or { }) // {
-                  NIX_CFLAGS_COMPILE = toString (old.env.NIX_CFLAGS_COMPILE or "") + " -flto -ffat-lto-objects";
-                };
-              });
-            in
-            "${rt}/lib/linux/libclang_rt.builtins-x86_64.a";
-          UNIT = ../source/unit.sh;
-          START = ../userland/start.c;
-          DL = ../userland/dl.c;
-          TARGET = hostPkgs.stdenv.hostPlatform.config;
-          SYSCALLS = syscallTable;
-        }
-        ''
-          set -o pipefail
-          ${libcExports}
-          ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
-          export JOBS=$NIX_BUILD_CORES
-          ${lib.optionalString config.nixamura.separatePlugins "export SEPARATE=1"}
-          ${lib.optionalString config.nixamura.machineCodePrograms "export CARRY=1"}
-          ${lib.optionalString (config.nixamura.linkedPrograms != null) "export LINKED=${pkgs.writeText "nixamura-linked-programs" (lib.concatLines config.nixamura.linkedPrograms)}"}
-          bash ${../source/project.sh} ${closure}/store-paths $out
-        '';
+    pkgs.runCommand "nixamura-projected"
+      {
+        nativeBuildInputs = [
+          tools
+          llvm.llvm
+          llvm.clang-unwrapped
+          llvm.lld
+        ];
+        MUSL = "${lib.getLib hostPkgs.stdenv.cc.libc}";
+        MUSL_INCLUDE = "${lib.getDev hostPkgs.stdenv.cc.libc}/include";
+        # compiler-rt is built before the standard environment that adds
+        # bitcode exists, so the projection has its own copy with it.
+        BUILTINS =
+          let
+            # (In a native set compiler-rt is the stock one, built by
+            # GCC; built here by the set's compiler.)
+            stockRt =
+              if hostPkgs ? nixamuraStock then
+                hostPkgs.llvmPackages.compiler-rt.override { stdenv = hostPkgs.stdenv; }
+              else
+                hostPkgs.llvmPackages.compiler-rt;
+            rt = stockRt.overrideAttrs (old: {
+              env = (old.env or { }) // {
+                NIX_CFLAGS_COMPILE = toString (old.env.NIX_CFLAGS_COMPILE or "") + " -flto -ffat-lto-objects";
+              };
+            });
+          in
+          "${rt}/lib/linux/libclang_rt.builtins-x86_64.a";
+        UNIT = ../source/unit.sh;
+        START = ../userland/start.c;
+        DL = ../userland/dl.c;
+        TARGET = hostPkgs.stdenv.hostPlatform.config;
+        SYSCALLS = syscallTable;
+      }
+      ''
+        set -o pipefail
+        ${libcExports}
+        ${lib.optionalString (config.nixamura.allocator != null) "export ALLOCATOR=${config.nixamura.allocator}"}
+        export JOBS=$NIX_BUILD_CORES
+        ${lib.optionalString config.nixamura.separatePlugins "export SEPARATE=1"}
+        ${lib.optionalString config.nixamura.machineCodePrograms "export CARRY=1"}
+        ${lib.optionalString (config.nixamura.linkedPrograms != null) "export LINKED=${pkgs.writeText "nixamura-linked-programs" (lib.concatLines config.nixamura.linkedPrograms)}"}
+        bash ${../source/project.sh} ${closure}/store-paths $out
+      '';
 
   # The specializer (../mix) and, with it, each unit script of a
   # source-form closure compiled: the interpreter a service command starts,
@@ -214,9 +206,7 @@ rec {
   # nixamura.compileScripts.
   mix = import ./mix.nix { inherit pkgs; };
   scripts =
-    if !sourceForm then
-      throw "nixamura: scripts are specialized for a source-form closure only (nixamura.sourceForm)"
-    else if config.nixamura.compileCommands && !config.nixamura.linkCompiledScripts then
+    if config.nixamura.compileCommands && !config.nixamura.linkCompiledScripts then
       throw "nixamura: compileCommands needs linkCompiledScripts"
     else if config.nixamura.callCommands && !config.nixamura.compileCommands then
       throw "nixamura: callCommands needs compileCommands"
@@ -253,40 +243,36 @@ rec {
           ${lib.optionalString config.nixamura.callCommands "export CALL_COMMANDS=1 EXEC_CALL_C=${../source/exec-call.c}"}
           ${lib.optionalString (!config.nixamura.shareForks) "export COPY_FORKS=1"}
           mix-units ${factsPlain} > commands.json
-          bash ${../source/scripts.sh} commands.json ${plainClosure}/store-paths ${generate "nixamura-etc" factsPlain "${plainClosure}/store-paths" null null}/etc $out
+          bash ${../source/scripts.sh} commands.json ${plainClosure}/store-paths ${generate "nixamura-etc" factsPlain "${plainClosure}/store-paths" null}/etc $out
         '';
 
   # Routines that generated code calls by name, one copy for the image
   # (../source/runtime.sh).
   runtime =
-    if !sourceForm then
-      null
-    else
-      pkgs.runCommand "nixamura-runtime.a"
-        {
-          nativeBuildInputs = [
-            llvm.llvm
-            llvm.clang-unwrapped
-          ];
-          TARGET = hostPkgs.stdenv.hostPlatform.config;
-          # glibc's mathematics picks its routines when a program starts
-          # and reports errors through the thread's errno; these routines
-          # must keep no state. For a glibc set they are musl's, as the
-          # machine that builds the image has it.
-          MUSL = if gnu then "${lib.getLib pkgs.musl}" else "${lib.getLib hostPkgs.stdenv.cc.libc}";
-          BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
-        }
-        ''
-          bash ${../source/runtime.sh} $out
-        '';
+    pkgs.runCommand "nixamura-runtime.a"
+      {
+        nativeBuildInputs = [
+          llvm.llvm
+          llvm.clang-unwrapped
+        ];
+        TARGET = hostPkgs.stdenv.hostPlatform.config;
+        # glibc's mathematics picks its routines when a program starts
+        # and reports errors through the thread's errno; these routines
+        # must keep no state. For a glibc set they are musl's, as the
+        # machine that builds the image has it.
+        MUSL = if gnu then "${lib.getLib pkgs.musl}" else "${lib.getLib hostPkgs.stdenv.cc.libc}";
+        BUILTINS = "${hostPkgs.stdenv.cc}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a";
+      }
+      ''
+        bash ${../source/runtime.sh} $out
+      '';
 
   # The residual source: everything about the image that depends on the
   # closure, generated once at build time.
-  residualFor = generate "nixamura-residual" facts "${closure}/store-paths" syscalls;
-  residual = image.residual;
+  residual = generate "nixamura-residual" facts "${closure}/store-paths" syscalls;
 
-  # The build-time tools: generator, call-site analysis, ELF rewriting, cpio
-  # packing. One Rust program; its unit tests run as part of its build.
+  # The build-time tools: generator, projection passes, call-site analysis
+  # of machine code, cpio packing. One Rust program; its unit tests run as part of its build.
   tools = pkgs.rustPlatform.buildRustPackage {
     pname = "nixamura-tools";
     version = "0.1.0";
@@ -302,67 +288,38 @@ rec {
   };
 
   generate =
-    name: factsFile: storePaths: syscallsFile: specialDir:
+    name: factsFile: storePaths: syscallsFile:
     pkgs.runCommand name { nativeBuildInputs = [ tools ]; } ''
       nixamura gen \
         --facts ${factsFile} \
         --store-paths ${storePaths} \
         ${lib.optionalString (syscallsFile != null) "--syscalls ${syscallsFile}"} \
-        ${lib.optionalString (specialDir != null) "--special ${specialDir}/special.json"} \
         --out $out
     '';
 
   # Which system calls the closure's programs can make, with the arguments
-  # that are constant at each call site.
-  #
-  # In a source-form closure every program is projected, and the projection
-  # reads each program's calls off its module (tools/src/source_syscalls.rs).
+  # that are constant at each call site. Every program is projected, and
+  # the projection reads each program's calls off its module
+  # (tools/src/source_syscalls.rs).
   syscalls =
-    if sourceForm then
-      pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
-        # Machine code the projection could not read the calls off, and
-        # programs carried as executables: the ELF analysis of the closure
-        # answers for those files.
-        also=
-        cut -f1 ${projected}/native-open | cat - ${projected}/carried > objects
-        if [ -s objects ]; then
-          nixamura analyze \
-            --syscalls ${syscallTable} \
-            --facts ${facts} \
-            --store-paths ${closure}/store-paths \
-            --jobs "$NIX_BUILD_CORES" \
-            --out elf.json
-          also="--also elf.json --objects objects"
-        fi
-        nixamura source-syscalls image --projected ${projected} --table ${syscallTable} $also --out $out
-      ''
-    else
-      pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
+    pkgs.runCommand "nixamura-syscalls.json" { nativeBuildInputs = [ tools ]; } ''
+      # Machine code the projection could not read the calls off, and
+      # programs carried as executables: the analysis of the machine code
+      # answers for those files.
+      also=
+      cut -f1 ${projected}/native-open | cat - ${projected}/carried > objects
+      if [ -s objects ]; then
         nixamura analyze \
           --syscalls ${syscallTable} \
           --facts ${facts} \
           --store-paths ${closure}/store-paths \
           --jobs "$NIX_BUILD_CORES" \
-          --out $out
-      '';
-
-  # Level 1: a kernel entry for every kind of call the closure makes with
-  # constant arguments, and copies of the closure's programs whose call
-  # sites use those entries.
-  specialize =
-    extra:
-    pkgs.runCommand "nixamura-special" { nativeBuildInputs = [ tools ]; } ''
-      nixamura specialize --syscalls ${syscalls} --table ${syscallTable} \
-        --store-paths ${closure}/store-paths ${extra} --out $out
+          --out elf.json
+        also="--also elf.json --objects objects"
+      fi
+      nixamura source-syscalls image --projected ${projected} --table ${syscallTable} $also --out $out
     '';
-  special1 = specialize "";
-  image1 = imageFor special1;
 
-  # Level 2 needs facts that exist only once the system runs: what kind of
-  # object each call's descriptor names. So the level-1 image is booted
-  # here, in an emulator, with recording switched on; it is given time to
-  # start its units, then whatever nixamura.snapshot.exercise does to it,
-  # and what it recorded is read off its console.
   # The emulated machine that has the platform's devices: QEMU's microvm
   # carries virtio over MMIO as Firecracker does.
   emulated =
@@ -377,119 +334,6 @@ rec {
       }
     else
       { machine = "pc"; net = "virtio-net-pci"; time = ""; };
-  snap = config.nixamura.snapshot;
-  forwards = lib.imap0 (i: port: {
-    guest = port;
-    host = 21000 + i;
-  }) snap.forwardPorts;
-  snapshot =
-    pkgs.runCommand "nixamura-snapshot.json"
-      {
-        nativeBuildInputs = [
-          tools
-          pkgs.qemu_kvm
-          pkgs.curl
-        ];
-      }
-      ''
-        console=$PWD/console.log
-        qemu-system-x86_64 \
-          -machine ${emulated.machine},accel=kvm:tcg -cpu max -m 1024${emulated.time} \
-          -nodefaults -no-reboot -display none -serial "file:$console" \
-          -kernel ${image1}/bzImage \
-          -append "loglevel=7 nixamura.snapshot=${toString snap.period}" \
-          -netdev "user,id=n0${
-            lib.concatMapStrings (f: ",hostfwd=tcp:127.0.0.1:${toString f.host}-:${toString f.guest}") forwards
-          }" \
-          -device ${emulated.net},netdev=n0 &
-        qemu=$!
-        trap 'kill $qemu 2>/dev/null || true' EXIT
-        blocks() { grep -c 'nixamura-snapshot: end' "$console" || true; }
-        wait_blocks() {
-          for _ in $(seq 1 600); do
-            [ "$(blocks)" -ge "$1" ] && return 0
-            kill -0 $qemu 2>/dev/null || { cat "$console"; echo "the snapshot boot ended early" >&2; exit 1; }
-            sleep 1
-          done
-          cat "$console"; echo "the snapshot boot wrote no snapshot" >&2; exit 1
-        }
-        # The first block means the kernel is up and recording.
-        wait_blocks 1
-        sleep ${toString snap.settle}
-        ${lib.concatMapStrings (f: "export port_${toString f.guest}=${toString f.host}\n") forwards}
-        (
-          set -e
-          ${snap.exercise}
-        ) || { cat "$console"; echo "nixamura.snapshot.exercise failed" >&2; exit 1; }
-        # A block that began after the exercise ended holds all of it.
-        wait_blocks $(( $(blocks) + 2 ))
-        kill $qemu; wait $qemu 2>/dev/null || true
-        nixamura snapshot --console "$console" --system-map ${image1}/System.map --out $out
-      '';
-  special2 = specialize "--snapshot ${snapshot} --level1 ${special1}/special.json";
-
-  # What each specialized entry costs, with and without its specialization.
-  # The image is booted twice with per-entry accounting on, under an
-  # emulator whose clock advances one nanosecond per instruction, and given
-  # nixamura.snapshot.exercise each time; the second boot forces every guard
-  # to miss, so each entry runs the ordinary handler.
-  measurements =
-    pkgs.runCommand "nixamura-measurements"
-      {
-        nativeBuildInputs = [
-          tools
-          pkgs.qemu_kvm
-          pkgs.curl
-        ];
-      }
-      ''
-        mkdir -p $out
-        ${lib.concatMapStrings (f: "export port_${toString f.guest}=${toString f.host}\n") forwards}
-        boot() {
-          console=$PWD/$1.log
-          qemu-system-x86_64 \
-            -machine ${emulated.machine},accel=tcg -cpu max -m 1024 -icount shift=0 \
-            -nodefaults -no-reboot -display none -serial "file:$console" \
-            -kernel ${image}/bzImage \
-            -append "loglevel=7 nixamura.measure=1 nixamura.report=${toString snap.period} $2" \
-            -netdev "user,id=n0${
-              lib.concatMapStrings (f: ",hostfwd=tcp:127.0.0.1:${toString f.host}-:${toString f.guest}") forwards
-            }" \
-            -device ${emulated.net},netdev=n0 &
-          qemu=$!
-          reports() { grep -c 'nixamura: specialized calls:' "$console" || true; }
-          wait_reports() {
-            for _ in $(seq 1 1800); do
-              [ "$(reports)" -ge "$1" ] && return 0
-              kill -0 $qemu 2>/dev/null || { cat "$console"; echo "the measuring boot ended early" >&2; exit 1; }
-              sleep 1
-            done
-            cat "$console"; echo "the measuring boot printed no report" >&2; exit 1
-          }
-          wait_reports 1
-          sleep ${toString snap.settle}
-          (
-            set -e
-            ${snap.exercise}
-          ) || { cat "$console"; echo "nixamura.snapshot.exercise failed" >&2; exit 1; }
-          wait_reports $(( $(reports) + 2 ))
-          kill $qemu; wait $qemu 2>/dev/null || true
-        }
-        boot specialized ""
-        boot generic "nixamura.inject=1"
-        nixamura measure --specialized specialized.log --generic generic.log \
-          --out $out/measurements.json | tee $out/measurements.txt
-      '';
-
-  special =
-    {
-      "0" = null;
-      "1" = special1;
-      "2" = special2;
-    }
-    .${toString config.nixamura.level};
-  image = imageFor special;
-
   kernelBuildInputs = [
     pkgs.bc
     pkgs.bison
@@ -615,7 +459,6 @@ rec {
         }
       ))
       (pkgs.writeText "no-store-paths" "")
-      null
       null;
   emptyFile =
     name: pkgs.writeText "nixamura-empty-${name}" (builtins.readFile "${emptyResidual}/${name}");
@@ -682,8 +525,8 @@ rec {
   };
 
   # One link-time-optimized kernel image holding the residual init and the
-  # closure's files.
-  imageFor = special: let residual = residualFor special; in llvm.stdenv.mkDerivation {
+  # closure's programs and files.
+  image = llvm.stdenv.mkDerivation {
     pname = "nixamura-image";
     inherit (kernel) version;
     inherit nativeBuildInputs makeFlags;
@@ -723,16 +566,12 @@ rec {
           cmp -s $tbl.new $tbl || cp $tbl.new $tbl
           # The closure's programs in bitcode form join the link; a stub
           # takes each one's place in the root filesystem.
-          nixamura programs ${
-            lib.optionalString (projected != null) "--projected ${projected}"
-          } --out "$TMPDIR/programs"
+          nixamura programs --projected ${projected} --out "$TMPDIR/programs"
           cp "$TMPDIR"/programs/programs.c "$TMPDIR"/programs/programs.mk "$TMPDIR"/programs/sites.h kernel/nixamura/
           rm -f kernel/nixamura/runtime.a
-          ${lib.optionalString (runtime != null) "cp ${runtime} kernel/nixamura/runtime.a"}
+          cp ${runtime} kernel/nixamura/runtime.a
           find "$TMPDIR/programs" -maxdepth 1 -name '*.o_shipped' -exec cp {} kernel/nixamura/ \;
-          nixamura mkcpio ${residual}/initramfs.list nixamura.cpio ${
-            lib.optionalString (special != null) "${special}/replace.tsv"
-          } "$TMPDIR/programs/replace.tsv"
+          nixamura mkcpio ${residual}/initramfs.list nixamura.cpio "$TMPDIR/programs/replace.tsv"
           zstd -q -f -19 -T"$NIX_BUILD_CORES" nixamura.cpio -o nixamura.cpio.zst
           # An archive that did not make it into the image whole shows up
           # only at boot, as a panic: check that it decompresses to what was
@@ -740,7 +579,6 @@ rec {
           [ "$(zstd -dc nixamura.cpio.zst | cksum)" = "$(cksum < nixamura.cpio)" ] \
             || { echo "compressed root filesystem does not match" >&2; exit 1; }
           rm nixamura.cpio
-          ${lib.optionalString (special != null) "cp ${special}/special.c kernel/nixamura/special.c"}
         '';
       }}
       runHook postConfigure
@@ -796,7 +634,6 @@ rec {
       cp ${residual}/manifest.json $out/manifest.json
       cp ${residual}/closure.c $out/closure.c
       cp ${syscalls} $out/syscalls.json
-      ${lib.optionalString (special != null) "cp ${special}/special.json ${special}/special.c $out/"}
       # What specialization bought, for the report.
       {
         echo "system calls kept: $(grep -c . ${residual}/syscalls.keep) (the word all counts as 1 and means every call)"
@@ -808,8 +645,8 @@ rec {
     '';
 
     passthru = {
-      inherit residual kernel kernelTree syscallTable syscalls special tools;
-    } // lib.optionalAttrs (special != null) { inherit measurements; } // lib.optionalAttrs (config.nixamura.level >= 2) { inherit snapshot image1; };
+      inherit residual kernel kernelTree syscallTable syscalls tools;
+    };
   };
 
   # Boot the image in QEMU. The guest's port 80 is forwarded to
