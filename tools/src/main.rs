@@ -23,6 +23,7 @@ mod callsites;
 mod cpio;
 mod elf;
 mod gen;
+mod ir;
 mod ir_program;
 mod lto_keep;
 mod native_ifunc;
@@ -39,7 +40,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|probe|programs|elf-names|source-programs|source-closure|ir-program|ir-sites|source-syscalls|source-dlopen|source-bind> ...");
+        eprintln!("usage: nixamura <gen|mkcpio|syscall-table|lto-keep|callsites|analyze|probe|programs|elf-names|source-programs|source-closure|ir-program|ir-sites|source-syscalls|source-bind> ...");
         return ExitCode::from(2);
     };
     let result = match command.as_str() {
@@ -57,7 +58,6 @@ fn main() -> ExitCode {
         "ir-program" => ir_program::main(rest),
         "ir-sites" => ir_program::sites_main(rest),
         "source-syscalls" => source_syscalls::main(rest),
-        "source-dlopen" => source_dlopen::main(rest),
         "source-bind" => source_bind::main(rest),
         "native-ifunc" => native_ifunc::main(rest),
         "native-undefine" => native_ifunc::undefine_main(rest),

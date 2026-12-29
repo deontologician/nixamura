@@ -18,7 +18,9 @@
 //! where it is nearly exact: the module has already lost everything the
 //! program cannot reach.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::ir::{self, Module};
 use std::io::Read;
 
 /// Functions of the C library that make a system call whose number another
@@ -45,194 +47,56 @@ pub struct Reach {
     pub open: Vec<String>,
 }
 
-fn ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'$' | b'.' | b'_')
-}
-
-/// `... call <ty> @NAME(<ty> [attrs] ARG, ...`: the callee and the last
-/// word of the first argument.
-fn callee_and_first(line: &str) -> Option<(&str, &str)> {
-    let call = if line.trim_start().starts_with("call ") || line.trim_start().starts_with("tail call ") {
-        0
-    } else {
-        line.find(" call ")?
-    };
-    let at = call + line[call..].find(" @")? + 2;
-    let open = at + line[at..].find('(')?;
-    let name = &line[at..open];
-    if name.is_empty() || !name.bytes().all(ident_byte) {
-        return None;
-    }
-    let first = line[open + 1..].split([',', ')']).next()?;
-    Some((name, first.rsplit(' ').next()?))
-}
-
-fn params(define: &str, open: usize) -> Option<(Vec<String>, usize)> {
-    let mut depth = 0usize;
-    let mut close = None;
-    for (i, c) in define[open..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(open + i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let close = close?;
-    let list = &define[open + 1..close];
-    let mut out = Vec::new();
-    if !list.trim().is_empty() {
-        let mut depth = 0usize;
-        let mut start = 0;
-        let mut pieces = Vec::new();
-        for (i, c) in list.char_indices() {
-            match c {
-                '(' | '[' | '{' | '<' => depth += 1,
-                ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    pieces.push(&list[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        pieces.push(&list[start..]);
-        for (n, piece) in pieces.iter().enumerate() {
-            match piece.trim().rsplit(' ').next() {
-                Some(named) if named.starts_with('%') => out.push(named.to_string()),
-                _ => out.push(format!("%{n}")),
-            }
-        }
-    }
-    Some((out, close))
-}
-
 pub fn from_ir(ir: &str) -> Reach {
-    struct Function<'a> {
-        params: Vec<String>,
-        calls: Vec<(&'a str, &'a str)>,
-    }
-    let mut aliases: HashMap<&str, &str> = HashMap::new();
-    let mut functions: BTreeMap<&str, Function> = BTreeMap::new();
-    let mut current: Option<&str> = None;
-    for line in ir.lines() {
-        if let Some(rest) = line.strip_prefix('@') {
-            if let Some((name, value)) = rest.split_once(" = ") {
-                if value.contains(" alias ") {
-                    if let Some(target) = value.rsplit(" @").next() {
-                        aliases.insert(name, target.trim());
-                    }
-                }
-            }
-        } else if line.starts_with("define ") {
-            let Some(at) = line.find(" @") else { continue };
-            let Some(open) = line[at..].find('(').map(|i| at + i) else { continue };
-            let name = &line[at + 2..open];
-            let Some((params, _)) = params(line, open) else { continue };
-            functions.insert(name, Function { params, calls: Vec::new() });
-            current = Some(name);
-        } else if line == "}" {
-            current = None;
-        } else if let (Some(name), Some(call)) = (current, callee_and_first(line)) {
-            if let Some(function) = functions.get_mut(name) {
-                function.calls.push(call);
-            }
-        }
-    }
-    let resolve = |name: &str| -> String {
-        let mut name = name.to_string();
-        for _ in 0..8 {
-            match aliases.get(name.as_str()) {
-                Some(target) => name = target.to_string(),
-                None => break,
-            }
-        }
-        name
-    };
-    // Functions that pass a parameter of their own on as the number.
-    let mut forward: HashSet<String> = HashSet::new();
-    forward.insert("nxm_sys".to_string());
-    loop {
-        let mut grew = false;
-        for (name, function) in &functions {
-            if forward.contains(*name) {
-                continue;
-            }
-            if function.calls.iter().any(|(callee, arg)| {
-                forward.contains(&resolve(callee)) && function.params.iter().any(|p| p == arg)
-            }) {
-                forward.insert(name.to_string());
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
+    let module = Module::parse(ir);
+    let found = ir::reach(&[&module], "nxm_sys", 0);
     let mut reach = Reach::default();
-    let mut relayed: HashSet<&str> = HashSet::new();
-    for (name, function) in &functions {
-        for (callee, arg) in &function.calls {
-            let target = resolve(callee);
-            // A call site's own entry carries the number in its name.
-            if let Some((number, _)) = crate::ir_program::parse_site(&target) {
-                reach.numbers.insert(number);
-                continue;
+    // The first argument of each call of a function named like `suffix`.
+    let calls_of = |suffix: &str| -> Vec<(&str, &str, Option<&str>)> {
+        let mut out = Vec::new();
+        for (name, function) in &module.functions {
+            for call in &function.calls {
+                if written(&module.resolve(&call.callee)).ends_with(suffix) {
+                    out.push((name.as_str(), call.callee.as_str(), call.args.first().map(String::as_str)));
+                }
             }
-            if !forward.contains(&target) {
-                continue;
-            }
-            if let Ok(number) = arg.parse::<u64>() {
+        }
+        out
+    };
+    // A call site's own entry carries the number in its name.
+    for function in module.functions.values() {
+        for call in &function.calls {
+            if let Some((number, _)) = crate::ir_program::parse_site(&module.resolve(&call.callee)) {
                 reach.numbers.insert(number);
-            } else if forward.contains(*name) && function.params.iter().any(|p| p == arg) {
-                // Accounted for at this function's own callers.
-            } else if let Some((_, source)) = RELAYS.iter().find(|(relay, _)| written(name).ends_with(relay)) {
-                relayed.insert(source);
-            } else {
-                reach.open.push(format!("{name} passes a number computed at run time to {target}"));
             }
         }
     }
+    let mut arrivals: Vec<(&str, &str, Option<&str>)> =
+        found.arrivals.iter().map(|a| (a.caller.as_str(), a.callee.as_str(), a.arg.as_deref())).collect();
     // A relay makes the call some other function was given the number for.
+    let relayed: BTreeSet<&str> = arrivals
+        .iter()
+        .filter(|(_, _, arg)| arg.and_then(|a| a.parse::<u64>().ok()).is_none())
+        .filter_map(|(caller, _, _)| RELAYS.iter().find(|(relay, _)| written(caller).ends_with(relay)).map(|(_, source)| *source))
+        .collect();
+    arrivals.retain(|(caller, _, _)| !RELAYS.iter().any(|(relay, _)| written(caller).ends_with(relay)));
     for source in relayed {
-        for (name, function) in &functions {
-            for (callee, arg) in &function.calls {
-                if !written(&resolve(callee)).ends_with(source) {
-                    continue;
-                }
-                match arg.parse::<u64>() {
-                    Ok(number) => {
-                        reach.numbers.insert(number);
-                    }
-                    Err(_) => reach.open.push(format!("{name} passes a number computed at run time to {callee}")),
-                }
+        arrivals.extend(calls_of(source));
+    }
+    for (caller, callee, arg) in arrivals {
+        match arg.and_then(|a| a.parse::<u64>().ok()) {
+            Some(number) => {
+                reach.numbers.insert(number);
             }
+            None => reach.open.push(format!("{caller} passes a number computed at run time to {callee}")),
         }
     }
-    // A forwarder whose address escapes can be called with any number.
-    for line in ir.lines() {
-        if line.starts_with("define ") || line.starts_with("declare ") || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('@') && line.contains(" alias ") {
-            continue;
-        }
-        let mut rest = line;
-        while let Some(at) = rest.find('@') {
-            let name_end = rest[at + 1..].bytes().position(|b| !ident_byte(b)).map_or(rest.len(), |i| at + 1 + i);
-            let name = &rest[at + 1..name_end];
-            let called = rest[name_end..].starts_with('(');
-            if !called && !name.is_empty() && name != "nxm_sys" && forward.contains(&resolve(name)) {
-                reach.open.push(format!("the address of {name}, which passes a system call number on, is taken"));
-            }
-            rest = &rest[name_end..];
-        }
+    // A function that passes a number on can be called with any number
+    // once its address is taken.
+    for name in &found.escaped {
+        reach.open.push(format!("the address of {name}, which passes a system call number on, is taken"));
     }
+    let functions = &module.functions;
     if functions.is_empty() || !ir.contains("@nxm_sys(") && ir.contains("asm sideeffect \"syscall\"") {
         reach.open.push("the module still has inline syscall instructions".to_string());
     }

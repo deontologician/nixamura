@@ -30,7 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
-use crate::source_dlopen;
+use crate::{ir, source_dlopen};
 
 #[derive(Default)]
 struct Unit {
@@ -156,7 +156,7 @@ struct Binder {
     sigs: Vec<Sig>,
     sig_ids: HashMap<Sig, usize>,
     scopes: HashMap<Vec<usize>, std::rc::Rc<Scope>>,
-    modules: HashMap<usize, std::rc::Rc<source_dlopen::Module>>,
+    modules: HashMap<usize, std::rc::Rc<ir::Module>>,
     targets: HashMap<Vec<usize>, std::rc::Rc<source_dlopen::Targets>>,
     special: HashSet<u32>,
     /// (program, library) where the order of dlopen calls would decide
@@ -316,12 +316,12 @@ impl Binder {
         format!("{}: nothing it is linked against exports {}{more}", self.units[unit].path, names[..shown].join(" "))
     }
 
-    fn module(&mut self, unit: usize) -> Result<std::rc::Rc<source_dlopen::Module>, String> {
+    fn module(&mut self, unit: usize) -> Result<std::rc::Rc<ir::Module>, String> {
         if let Some(module) = self.modules.get(&unit) {
             return Ok(module.clone());
         }
         let module = if self.units[unit].opaque {
-            source_dlopen::Module::default()
+            ir::Module::default()
         } else {
             let file = format!("{}/module.bc", self.units[unit].dir);
             let out = std::process::Command::new("llvm-dis")
@@ -331,7 +331,7 @@ impl Binder {
             if !out.status.success() {
                 return Err(format!("llvm-dis {file}: {}", String::from_utf8_lossy(&out.stderr)));
             }
-            source_dlopen::parse(&String::from_utf8_lossy(&out.stdout))
+            ir::Module::parse(&String::from_utf8_lossy(&out.stdout))
         };
         let module = std::rc::Rc::new(module);
         self.modules.insert(unit, module.clone());
@@ -345,10 +345,10 @@ impl Binder {
         if let Some(targets) = self.targets.get(&units) {
             return Ok(targets.clone());
         }
-        let modules: Vec<std::rc::Rc<source_dlopen::Module>> =
+        let modules: Vec<std::rc::Rc<ir::Module>> =
             units.iter().map(|u| self.module(*u)).collect::<Result<_, _>>()?;
-        let refs: Vec<&source_dlopen::Module> = modules.iter().map(|m| &**m).collect();
-        let targets = std::rc::Rc::new(source_dlopen::analyze_parsed(&refs));
+        let refs: Vec<&ir::Module> = modules.iter().map(|m| &**m).collect();
+        let targets = std::rc::Rc::new(source_dlopen::analyze(&refs));
         self.targets.insert(units, targets.clone());
         Ok(targets)
     }

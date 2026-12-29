@@ -27,69 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 
-fn ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'$' | b'.' | b'_')
-}
-
-/// Rewrite `@name`, `@"name"`, `$name` and `$"name"` to the new name `to`
-/// gives for each (None: unchanged). Quoted strings and comments are copied
-/// through untouched. `to` is told whether the name is a symbol (`@`) or a
-/// comdat (`$`).
-pub fn rename_by(ir: &[u8], to: &dyn Fn(u8, &[u8]) -> Option<Vec<u8>>) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(ir.len() + ir.len() / 8);
-    let mut i = 0;
-    while i < ir.len() {
-        let b = ir[i];
-        match b {
-            b';' => {
-                let end = ir[i..].iter().position(|&c| c == b'\n').map_or(ir.len(), |n| i + n);
-                out.extend_from_slice(&ir[i..end]);
-                i = end;
-            }
-            b'"' => {
-                // LLVM escapes a quote inside a string as \22, so the next
-                // quote always closes it.
-                let close = ir[i + 1..]
-                    .iter()
-                    .position(|&c| c == b'"')
-                    .ok_or("unterminated string in the module")?;
-                out.extend_from_slice(&ir[i..=i + 1 + close]);
-                i += close + 2;
-            }
-            b'@' | b'$' => {
-                out.push(b);
-                i += 1;
-                let quoted = ir.get(i) == Some(&b'"');
-                let (name, next) = if quoted {
-                    let close = ir[i + 1..]
-                        .iter()
-                        .position(|&c| c == b'"')
-                        .ok_or("unterminated quoted name in the module")?;
-                    (&ir[i + 1..i + 1 + close], i + close + 2)
-                } else {
-                    let len = ir[i..].iter().take_while(|&&c| ident_byte(c)).count();
-                    (&ir[i..i + len], i + len)
-                };
-                if quoted {
-                    out.push(b'"');
-                }
-                match to(b, name) {
-                    Some(new) => out.extend_from_slice(&new),
-                    None => out.extend_from_slice(name),
-                }
-                if quoted {
-                    out.push(b'"');
-                }
-                i = next;
-            }
-            _ => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    Ok(out)
-}
+use crate::ir::{self, defined, ident_byte, Kind, Module};
 
 /// The text of the assembly on a line: `module asm "TEXT"` or
 /// `... asm [flags] "TEXT", "constraints"`. (start, end) of TEXT.
@@ -830,29 +768,13 @@ pub fn default_versions(ir: &str) -> Vec<(String, String)> {
 /// The names a module defines, each with what it is: `func`, `glob` or
 /// `alias`.
 pub fn definitions(ir: &str) -> HashMap<Vec<u8>, &'static str> {
-    let mut out = HashMap::new();
-    for line in ir.lines() {
-        let (at, kind) = if line.starts_with("define ") {
-            (line.find(" @").map(|i| i + 1), "func")
-        } else if line.starts_with('@') && !line.contains(" = external ") && !line.contains(" = extern_weak ") {
-            let alias = line.split(" = ").nth(1).is_some_and(|rest| {
-                rest.split(' ').take_while(|w| *w != "global" && *w != "constant").any(|w| w == "alias" || w == "ifunc")
-            });
-            (Some(0), if alias { "alias" } else { "glob" })
-        } else {
-            (None, "")
-        };
-        let Some(at) = at else { continue };
-        let rest = &line[at + 1..];
-        let name = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next().unwrap_or(""),
-            None => &rest[..rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len())],
-        };
-        if !name.is_empty() {
-            out.insert(name.as_bytes().to_vec(), kind);
-        }
-    }
-    out
+    let kind = |d: &ir::Defined| match d.kind {
+        Kind::Function => Some("func"),
+        Kind::Variable => Some("glob"),
+        Kind::Alias => Some("alias"),
+        Kind::Declared => None,
+    };
+    ir.lines().filter_map(defined).filter_map(|d| Some((d.name.as_bytes().to_vec(), kind(&d)?))).collect()
 }
 
 /// The names a module defines.
@@ -890,23 +812,7 @@ fn dl_descriptor(ir: &str, path: &str, exports: &[String]) -> String {
         }
         (format!("c\"{out}\\00\""), text.len() + 1)
     };
-    let mut known: HashSet<&str> = HashSet::new();
-    for line in ir.lines() {
-        let at = if line.starts_with("define ") || line.starts_with("declare ") {
-            line.find(" @").map(|i| i + 1)
-        } else if line.starts_with('@') {
-            Some(0)
-        } else {
-            None
-        };
-        let Some(at) = at else { continue };
-        let rest = &line[at + 1..];
-        let name = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next().unwrap_or(""),
-            None => &rest[..rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len())],
-        };
-        known.insert(name);
-    }
+    let known: HashSet<&str> = ir.lines().filter_map(defined).map(|d| d.name).collect();
     let mut out = String::with_capacity(ir.len() + exports.len() * 160);
     out.push_str(ir);
     let mut rows = Vec::new();
@@ -982,19 +888,10 @@ pub fn symbol_versions(ir: &str) -> Result<String, String> {
         let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| ident_byte(b));
         (plain(name) && plain(value.trim())).then(|| name.to_string())
     };
-    let is_named = |line: &str, name: &str| {
-        line.find('@').is_some_and(|at| {
-            let rest = &line[at + 1..];
-            rest.strip_prefix(name).is_some_and(|after| !after.bytes().next().is_some_and(ident_byte))
-        })
-    };
-    for (name, implementation) in &defaults {
-        for line in ir.lines() {
-            let defines = (line.starts_with("define ") && is_named(line, name))
-                || (line.starts_with('@') && is_named(line, name) && !line.contains(" = external ") && !line.contains(" = extern_weak "));
-            if defines {
-                return Err(format!("{name} is defined, and is also the default version of {implementation}"));
-            }
+    let default_of = |name: &str| defaults.iter().find(|(n, _)| n == name).map(|(_, implementation)| implementation);
+    for d in ir.lines().filter_map(defined).filter(|d| d.kind != Kind::Declared) {
+        if let Some(implementation) = default_of(d.name) {
+            return Err(format!("{} is defined, and is also the default version of {implementation}", d.name));
         }
     }
     let mut out = String::with_capacity(ir.len());
@@ -1008,39 +905,19 @@ pub fn symbol_versions(ir: &str) -> Result<String, String> {
             }
         }
         // The declaration of a name that is now another function's.
-        let declares = line.starts_with("declare ") || (line.starts_with('@') && line.contains(" = external "));
-        if declares && defaults.iter().any(|(name, _)| is_named(line, name)) {
+        if defined(line).is_some_and(|d| d.kind == Kind::Declared && default_of(d.name).is_some()) {
             continue;
         }
-        if defaults.is_empty() {
-            out.push_str(line);
-            continue;
-        }
-        let mut rest = line;
-        let mut quoted = false;
-        while let Some(at) = rest.find(|c| c == '@' || c == '"') {
-            out.push_str(&rest[..at]);
-            rest = &rest[at..];
-            if rest.starts_with('"') {
-                quoted = !quoted;
-                out.push('"');
-                rest = &rest[1..];
-                continue;
-            }
-            let len = rest[1..].bytes().take_while(|&b| ident_byte(b)).count();
-            let name = &rest[1..1 + len];
-            match defaults.iter().find(|(n, _)| !quoted && n == name) {
-                Some((_, implementation)) => {
-                    out.push('@');
-                    out.push_str(implementation);
-                }
-                None => out.push_str(&rest[..1 + len]),
-            }
-            rest = &rest[1 + len..];
-        }
-        out.push_str(rest);
+        out.push_str(line);
     }
-    Ok(out)
+    if defaults.is_empty() {
+        return Ok(out);
+    }
+    let out = ir::rename(out.as_bytes(), &|sigil, name| {
+        let name = std::str::from_utf8(name).ok().filter(|_| sigil == b'@')?;
+        default_of(name).map(|implementation| implementation.clone().into_bytes())
+    })?;
+    String::from_utf8(out).map_err(|e| e.to_string())
 }
 
 /// A weak reference to a name that nothing in the program defines is null,
@@ -1048,70 +925,20 @@ pub fn symbol_versions(ir: &str) -> Result<String, String> {
 /// and in the kernel's link that either finds an unrelated symbol or, since
 /// the compiler loads the address of a possibly missing symbol from a table,
 /// needs a table the kernel does not have. Such references become null here.
-pub fn weak_undefined(ir: &str, defined: &HashSet<Vec<u8>>) -> String {
-    fn name_at(text: &str) -> Option<&str> {
-        let rest = text.strip_prefix('@')?;
-        if let Some(quoted) = rest.strip_prefix('"') {
-            return quoted.find('"').map(|end| &text[..end + 3]);
-        }
-        let end = rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len());
-        (end > 0).then(|| &text[..end + 1])
+pub fn weak_undefined(ir: &str, bound: &HashSet<Vec<u8>>) -> String {
+    fn unbound<'a>(line: &'a str, bound: &HashSet<Vec<u8>>) -> Option<&'a str> {
+        defined(line).filter(|d| d.weak_reference() && !bound.contains(d.name.as_bytes())).map(|d| d.name)
     }
-    let mut missing: HashSet<&str> = HashSet::new();
-    for line in ir.lines() {
-        let name = if line.starts_with('@') && line.contains(" = extern_weak ") {
-            name_at(line)
-        } else if line.starts_with("declare extern_weak ") {
-            line.find('@').and_then(|at| name_at(&line[at..]))
-        } else {
-            None
-        };
-        if let Some(name) = name {
-            let bare = name[1..].trim_matches('"');
-            if !defined.contains(bare.as_bytes()) {
-                missing.insert(name);
-            }
-        }
-    }
+    let missing: HashSet<&str> = ir.lines().filter_map(|line| unbound(line, bound)).collect();
     if missing.is_empty() {
         return ir.to_string();
     }
-    let mut out = String::with_capacity(ir.len());
-    for line in ir.split_inclusive('\n') {
-        let declares = (line.starts_with('@') && line.contains(" = extern_weak "))
-            || line.starts_with("declare extern_weak ");
-        if declares && line.find('@').and_then(|at| name_at(&line[at..])).is_some_and(|n| missing.contains(n)) {
-            continue;
-        }
-        let mut rest = line;
-        let mut quoted = false;
-        while let Some(at) = rest.find(|c| c == '@' || c == '"') {
-            out.push_str(&rest[..at]);
-            rest = &rest[at..];
-            if rest.starts_with('"') {
-                quoted = !quoted;
-                out.push('"');
-                rest = &rest[1..];
-                continue;
-            }
-            match name_at(rest) {
-                Some(name) if !quoted && missing.contains(name) => {
-                    out.push_str("null");
-                    rest = &rest[name.len()..];
-                }
-                Some(name) if !quoted => {
-                    out.push_str(name);
-                    rest = &rest[name.len()..];
-                }
-                _ => {
-                    out.push('@');
-                    rest = &rest[1..];
-                }
-            }
-        }
-        out.push_str(rest);
+    let kept: String = ir.split_inclusive('\n').filter(|line| unbound(line, bound).is_none()).collect();
+    let null = |name: &[u8]| std::str::from_utf8(name).ok().filter(|n| missing.contains(n)).map(|_| b"null".to_vec());
+    match ir::replace(kept.as_bytes(), &null) {
+        Ok(out) => String::from_utf8(out).unwrap_or(kept),
+        Err(_) => kept,
     }
-    out
 }
 
 /// A function that passes one of its own parameters on as the system call
@@ -1123,252 +950,128 @@ pub fn weak_undefined(ir: &str, defined: &HashSet<Vec<u8>>) -> String {
 /// caller, where the number is known; a call through an internal alias is
 /// sent to the function itself so that the inliner sees it.
 pub fn forwarders(ir: &str) -> String {
-    use std::collections::HashMap;
-    fn callee_and_first(line: &str) -> Option<(&str, &str)> {
-        // `... call <ty> @NAME(<ty> [noundef] %ARG, ...`
-        let call = line.find(" call ").or_else(|| line.strip_prefix("call ").map(|_| 0))?;
-        let at = call + line[call..].find(" @")? + 2;
-        let open = at + line[at..].find('(')?;
-        let name = &line[at..open];
-        if name.is_empty() || !name.bytes().all(ident_byte) {
-            return None;
-        }
-        let first = line[open + 1..].split(',').next()?.trim_end_matches(')');
-        let arg = first.rsplit(' ').next()?;
-        arg.starts_with('%').then_some((name, arg))
-    }
-    struct Function<'a> {
-        params: Vec<String>,
-        calls: Vec<(&'a str, &'a str)>,
-        blocked: bool,
-    }
-    let mut aliases: HashMap<&str, &str> = HashMap::new();
-    let mut blocked_groups: HashSet<&str> = HashSet::new();
-    let mut functions: HashMap<&str, Function> = HashMap::new();
-    let mut current: Option<&str> = None;
-    // Attribute groups come after the functions that name them.
-    for line in ir.lines() {
-        if let Some((group, body)) = line.strip_prefix("attributes ").and_then(|rest| rest.split_once(" = ")) {
-            if [" noinline ", " optnone ", " naked "].iter().any(|a| body.contains(a)) {
-                blocked_groups.insert(group);
-            }
-        }
-    }
-    for line in ir.lines() {
-        if let Some(rest) = line.strip_prefix('@') {
-            if let Some((name, value)) = rest.split_once(" = ") {
-                if value.contains(" alias ") && value.starts_with("internal ") {
-                    if let Some(target) = value.rsplit(" @").next() {
-                        aliases.insert(name, target.trim());
-                    }
-                }
-            }
-        } else if line.starts_with("define ") {
-            let Some(at) = line.find(" @") else { continue };
-            let Some(open) = line[at..].find('(').map(|i| at + i) else { continue };
-            let name = &line[at + 2..open];
-            let mut depth = 0usize;
-            let mut close = None;
-            for (i, c) in line[open..].char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(open + i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(close) = close else { continue };
-            let list = &line[open + 1..close];
-            let mut params = Vec::new();
-            if !list.trim().is_empty() {
-                let mut depth = 0usize;
-                let mut start = 0;
-                let mut pieces = Vec::new();
-                for (i, c) in list.char_indices() {
-                    match c {
-                        '(' | '[' | '{' | '<' => depth += 1,
-                        ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
-                        ',' if depth == 0 => {
-                            pieces.push(&list[start..i]);
-                            start = i + 1;
-                        }
-                        _ => {}
-                    }
-                }
-                pieces.push(&list[start..]);
-                for (n, piece) in pieces.iter().enumerate() {
-                    match piece.trim().rsplit(' ').next() {
-                        Some(named) if named.starts_with('%') => params.push(named.to_string()),
-                        _ => params.push(format!("%{n}")),
-                    }
-                }
-            }
-            let tail = &line[close..];
-            let blocked = list.contains("...")
-                || tail.split(' ').any(|w| w.starts_with('#') && blocked_groups.contains(w))
-                || [" noinline", " optnone", " naked"].iter().any(|a| tail.contains(a));
-            functions.insert(name, Function { params, calls: Vec::new(), blocked });
-            current = Some(name);
-        } else if line == "}" {
-            current = None;
-        } else if let (Some(name), Some(call)) = (current, callee_and_first(line)) {
-            if let Some(function) = functions.get_mut(name) {
-                function.calls.push(call);
-            }
-        }
-    }
-    let resolve = |name: &'_ str| -> String {
-        let mut name = name.to_string();
-        for _ in 0..8 {
-            match aliases.get(name.as_str()) {
-                Some(target) => name = target.to_string(),
-                None => break,
-            }
-        }
-        name
-    };
-    let mut forward: HashSet<String> = HashSet::new();
-    forward.insert("nxm_sys".to_string());
-    loop {
-        let mut grew = false;
-        for (name, function) in &functions {
-            if function.blocked || forward.contains(*name) {
-                continue;
-            }
-            if function.calls.iter().any(|(callee, arg)| {
-                forward.contains(&resolve(callee)) && function.params.iter().any(|p| p == arg)
-            }) {
-                forward.insert(name.to_string());
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    forward.remove("nxm_sys");
+    let module = Module::parse(ir);
+    let found = ir::reach(&[&module], "nxm_sys", 0);
+    let forward: HashSet<&str> = found
+        .sinks
+        .iter()
+        .map(|(id, _)| match id {
+            ir::Id::Global(name) | ir::Id::Local(_, name) => name.as_str(),
+        })
+        .filter(|name| *name != "nxm_sys")
+        .collect();
     if forward.is_empty() {
         return ir.to_string();
     }
+    // What cannot be inlined, or was asked not to be. Attribute groups
+    // come after the functions that name them.
+    const BLOCKING: [&str; 3] = [" noinline", " optnone", " naked"];
+    let blocked_groups: HashSet<&str> = ir
+        .lines()
+        .filter_map(|line| line.strip_prefix("attributes ")?.split_once(" = "))
+        .filter(|(_, body)| BLOCKING.iter().any(|a| body.contains(&format!("{a} "))))
+        .map(|(group, _)| group)
+        .collect();
     let mut out = String::with_capacity(ir.len() + 64);
     for line in ir.split_inclusive('\n') {
-        if line.starts_with("define ") {
-            let name = line.find(" @").and_then(|at| line[at + 2..].find('(').map(|open| &line[at + 2..at + 2 + open]));
-            if name.is_some_and(|n| forward.contains(n)) && !line.contains(" alwaysinline") {
-                if let Some(brace) = line.rfind(" {") {
-                    // Function attributes go before any metadata attachment.
-                    let cut = line[..brace].find(" !").unwrap_or(brace);
-                    out.push_str(&line[..cut]);
-                    out.push_str(" alwaysinline");
-                    out.push_str(&line[cut..]);
-                    continue;
-                }
+        let function = defined(line).filter(|d| d.kind == Kind::Function && forward.contains(d.name));
+        if let Some((d, (_, close))) = function.and_then(|d| Some((ir::params(line)?, d)).map(|(p, d)| (d, p))) {
+            let tail = &line[close..];
+            let blocked = line[d.at..close].contains("...")
+                || tail.split(' ').any(|w| w.starts_with('#') && blocked_groups.contains(w.trim_end()))
+                || BLOCKING.iter().any(|a| tail.contains(a));
+            if let (false, false, Some(brace)) = (blocked, line.contains(" alwaysinline"), line.rfind(" {")) {
+                // Function attributes go before any metadata attachment.
+                let cut = line[..brace].find(" !").unwrap_or(brace);
+                out.push_str(&line[..cut]);
+                out.push_str(" alwaysinline");
+                out.push_str(&line[cut..]);
+                continue;
             }
-            out.push_str(line);
-        } else if let Some((callee, _)) = callee_and_first(line) {
-            let target = resolve(callee);
-            if target != callee && forward.contains(&target) {
-                out.push_str(&line.replacen(&format!(" @{callee}("), &format!(" @{target}("), 1));
-            } else {
-                out.push_str(line);
+        } else if let Some(((start, end), _)) = ir::call(line) {
+            let callee = &line[start..end];
+            let target = module.resolve(callee);
+            if target != callee && module.internal.contains(callee) && forward.contains(target.as_str()) {
+                out.push_str(&line[..start]);
+                out.push_str(&target);
+                out.push_str(&line[end..]);
+                continue;
             }
-        } else {
-            out.push_str(line);
         }
+        out.push_str(line);
     }
     out
 }
 
+/// How the functions of a program are compiled is said in attributes, on
+/// the function or in a group it names, and four things are different in
+/// the kernel's link.
+///
 /// Stack protectors are compiled out. The check they add compares a value
 /// on the stack with one in the thread's control block, found through a
 /// segment register that the kernel's code model takes to be the kernel's
 /// own; and a failed check calls `__stack_chk_fail` by its plain name.
 /// This is one of the protections a ring-0 image states it gives up.
-pub fn no_stack_protector(ir: &str) -> String {
-    let mut out = String::with_capacity(ir.len());
-    for line in ir.split_inclusive('\n') {
-        if line.starts_with("attributes #") || line.starts_with("define ") {
-            let mut line = line.to_string();
-            for attribute in [" sspstrong ", " sspreq ", " ssp "] {
-                while line.contains(attribute) {
-                    line = line.replace(attribute, " ");
-                }
-            }
-            out.push_str(&line);
-        } else {
-            out.push_str(line);
-        }
-    }
-    out
-}
-
-/// A package may ask for retpolines (OpenSSH's configure does, where the
-/// compiler has them). The compiler then emits its thunks next to the
-/// program's code, in the kernel's text, where the kernel's own check of
-/// its code (objtool) refuses them; the kernel brings its own thunks and
-/// decides at boot whether to use them. The programs' indirect calls are
-/// compiled as plain ones: a speculation mitigation a ring-0 image gives
-/// up along with the boundary it guarded.
-pub fn no_retpolines(ir: &str) -> String {
-    const FEATURES: [&str; 3] = ["+retpoline-indirect-calls", "+retpoline-indirect-branches", "+retpoline-external-thunk"];
-    let mut out = String::with_capacity(ir.len());
-    for line in ir.split_inclusive('\n') {
-        if (line.starts_with("attributes #") || line.starts_with("define ")) && line.contains("+retpoline-") {
-            let mut line = line.to_string();
-            for feature in FEATURES {
-                line = line.replace(&format!("{feature},"), "").replace(&format!(",{feature}"), "").replace(feature, "");
-            }
-            out.push_str(&line);
-        } else {
-            out.push_str(line);
-        }
-    }
-    out
-}
-
+///
+/// So are retpolines, which a package may ask for (OpenSSH's configure
+/// does, where the compiler has them). The compiler then emits its thunks
+/// next to the program's code, in the kernel's text, where the kernel's
+/// own check of its code (objtool) refuses them; the kernel brings its own
+/// thunks and decides at boot whether to use them. The programs' indirect
+/// calls are compiled as plain ones: a speculation mitigation a ring-0
+/// image gives up along with the boundary it guarded.
+///
 /// The optimizer turns a loop that measures a wide string into a call to
 /// `wcslen`, by that plain name, which nothing in the image defines: each
 /// copy of the C library has its own under its prefix. It takes the width
 /// of a wide character from the module's flag, which says two bytes here
 /// (see the wchar_t flag above), so the loops it finds are over 16-bit
 /// strings. The kernel's own code is built with this substitution off; so
-/// is the programs', through every attribute group.
-pub fn no_wide_strlen(ir: &str) -> String {
-    let mut out = String::with_capacity(ir.len());
+/// is the programs'.
+///
+/// And with `stack16`: the kernel keeps its stack aligned to 8 bytes, and
+/// in its link that is how every function is compiled, a program's
+/// included. That is sound where everything a program calls is compiled
+/// the same way. Where the C library is machine code (glibc) it is not:
+/// GCC compiled it for the usual 16 bytes, and it stores to its stack with
+/// instructions that fault on anything less (redis ended in
+/// `__pthread_attr_copy`). So there every function of a program aligns its
+/// own frame to 16 bytes, which also aligns the calls it makes.
+///
+/// What is added is added to every group; a function with no group at all
+/// is not covered.
+pub fn compiled_for_the_kernel(ir: &str, stack16: bool) -> String {
+    const DROPPED: [&str; 3] = [" sspstrong ", " sspreq ", " ssp "];
+    const RETPOLINES: [&str; 3] = ["+retpoline-indirect-calls", "+retpoline-indirect-branches", "+retpoline-external-thunk"];
+    let mut out = String::with_capacity(ir.len() + 4096);
     for line in ir.split_inclusive('\n') {
-        match line.strip_prefix("attributes #").and_then(|rest| rest.split_once(" = { ")) {
-            Some((n, rest)) if !rest.contains("\"no-builtin-wcslen\"") => {
-                out.push_str(&format!("attributes #{n} = {{ \"no-builtin-wcslen\" {rest}"));
-            }
-            _ => out.push_str(line),
+        let group = line.starts_with("attributes #");
+        if !group && !line.starts_with("define ") {
+            out.push_str(line);
+            continue;
         }
-    }
-    out
-}
-
-/// The kernel keeps its stack aligned to 8 bytes, and in its link that is
-/// how every function is compiled, a program's included. That is sound
-/// where everything a program calls is compiled the same way. On glibc it
-/// is not: the C library is machine code that GCC compiled for the usual
-/// 16 bytes, and it stores to its stack with instructions that fault on
-/// anything less (redis ended in `__pthread_attr_copy`). So there every
-/// function of a program aligns its own frame to 16 bytes, which also
-/// aligns the calls it makes. The attribute is added to every attribute
-/// group; a function with no group at all is not covered.
-pub fn stack16(ir: &str) -> String {
-    let mut out = String::with_capacity(ir.len());
-    for line in ir.split_inclusive('\n') {
-        match line.strip_prefix("attributes #").and_then(|rest| rest.split_once(" = { ")) {
-            Some((n, rest)) if !rest.contains("alignstack") => {
-                out.push_str(&format!("attributes #{n} = {{ alignstack=16 {rest}"));
+        let mut line = line.to_string();
+        if line.contains("+retpoline-") {
+            for feature in RETPOLINES {
+                line = line.replace(&format!("{feature},"), "").replace(&format!(",{feature}"), "").replace(feature, "");
             }
-            _ => out.push_str(line),
         }
+        for attribute in DROPPED {
+            while line.contains(attribute) {
+                line = line.replace(attribute, " ");
+            }
+        }
+        if let Some((head, rest)) = line.split_once(" = { ").filter(|_| group) {
+            let mut added = String::new();
+            if stack16 && !rest.contains("alignstack") {
+                added.push_str("alignstack=16 ");
+            }
+            if !rest.contains("\"no-builtin-wcslen\"") {
+                added.push_str("\"no-builtin-wcslen\" ");
+            }
+            line = format!("{head} = {{ {added}{rest}");
+        }
+        out.push_str(&line);
     }
     out
 }
@@ -1448,10 +1151,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let ir = no_dependent_libraries(&ir);
             let (ir, _) = section_bounds(&ir)?;
             let ir = code_in_the_text(&ir);
-            let ir = no_retpolines(&ir);
-            let ir = no_wide_strlen(&no_stack_protector(&fixed_address(&place_data(&symbol_versions(&ir)?)?)));
+            let ir = fixed_address(&place_data(&symbol_versions(&ir)?)?);
             // LIBC_LINK is set where the C library is machine code (glibc).
-            let ir = if std::env::var_os("LIBC_LINK").is_some() { stack16(&ir) } else { ir };
+            let ir = compiled_for_the_kernel(&ir, std::env::var_os("LIBC_LINK").is_some());
             let ir = libcalls(&ir, &defined_names(&ir))?;
             let ir = dso_handle(&ir);
             if let Some(file) = opt.get("--kinds") {
@@ -1532,7 +1234,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
 pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec<u8>, String> {
     let own = format!("{with}own.");
     let ir = named_comdats(ir);
-    rename_by(ir.as_bytes(), &|sigil, name| {
+    ir::rename(ir.as_bytes(), &|sigil, name| {
         if sigil == b'$' {
             (!name.is_empty() && !name.starts_with(own.as_bytes())).then(|| [with.as_bytes(), name].concat())
         } else {
@@ -1549,22 +1251,6 @@ pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec
 fn named_comdats(ir: &str) -> String {
     let mut out = String::with_capacity(ir.len() + 1024);
     for line in ir.split_inclusive('\n') {
-        let name_at = if line.starts_with('@') {
-            Some(1)
-        } else if line.starts_with("define ") {
-            line.find(" @").map(|at| at + 2)
-        } else {
-            None
-        };
-        let Some(name_at) = name_at else {
-            out.push_str(line);
-            continue;
-        };
-        let rest = &line[name_at..];
-        let len = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.find('"').map(|end| end + 2),
-            None => Some(rest.bytes().position(|b| !ident_byte(b)).unwrap_or(rest.len())),
-        };
         // The last ` comdat` of the line that is a word of its own and has
         // no name: what follows a definition's type and initializer.
         let at = line.rfind(" comdat").filter(|at| {
@@ -1572,11 +1258,11 @@ fn named_comdats(ir: &str) -> String {
             // Not inside a string (a quote in one is written \22).
             matches!(after, Some(b',' | b' ' | b'{' | b'\n') | None) && line[..*at].bytes().filter(|b| *b == b'"').count() % 2 == 0
         });
-        match (len, at) {
-            (Some(len), Some(at)) if at > name_at + len => {
+        match (defined(line).filter(|d| d.kind != Kind::Declared), at) {
+            (Some(d), Some(at)) if at > d.at + d.name.len() => {
                 out.push_str(&line[..at + 7]);
                 out.push_str("($");
-                out.push_str(&rest[..len]);
+                out.push_str(d.token(line));
                 out.push(')');
                 out.push_str(&line[at + 7..]);
             }
@@ -1599,77 +1285,39 @@ pub fn undefine(ir: &str, names: &HashSet<String>, with: &str) -> String {
     if names.is_empty() {
         return ir.to_string();
     }
-    // The name at `at` (after its sigil), with its quotes, if it is one of them.
-    let token = |text: &str| -> Option<(usize, String)> {
-        let (name, len) = match text.strip_prefix('"') {
-            Some(rest) => {
-                let end = rest.find('"')?;
-                (&rest[..end], end + 2)
-            }
-            None => {
-                let end = text.bytes().position(|b| !ident_byte(b)).unwrap_or(text.len());
-                (&text[..end], end)
-            }
-        };
-        names.contains(name).then(|| (len, format!("\"{with}own.{name}\"")))
-    };
     let mut out = String::with_capacity(ir.len() + 1024);
     let mut declarations = String::new();
-    let mut declare = |line: &str, name: &str, function: bool| {
-        let name = name.trim_matches('"');
-        if function {
-            declarations.push_str(&format!("declare void @\"{name}\"()\n"));
-        } else {
-            let tls = line.split(' ').find(|w| w.starts_with("thread_local")).map(|w| format!("{w} ")).unwrap_or_default();
-            declarations.push_str(&format!("@\"{name}\" = external {tls}global i8\n"));
-        }
-    };
     for line in ir.split_inclusive('\n') {
-        let mut line = line.to_string();
-        // Its comdat, wherever it is named.
-        if line.starts_with('$') || line.contains("comdat($") {
-            let mut rebuilt = String::with_capacity(line.len() + 32);
-            let mut rest = line.as_str();
-            while let Some(at) = rest.find('$') {
-                rebuilt.push_str(&rest[..=at]);
-                rest = &rest[at + 1..];
-                if let Some((len, new)) = token(rest) {
-                    rebuilt.push_str(&new);
-                    rest = &rest[len..];
+        let own = defined(line).filter(|d| d.kind != Kind::Declared);
+        let alias = own.as_ref().is_some_and(|d| d.kind == Kind::Alias);
+        // An alias says what it is an alias of: `alias <type>, ptr @x`.
+        let target = line.rfind("ptr @").filter(|_| alias).map(|at| at + 5);
+        let mut done = 0;
+        for name in ir::names(line.as_bytes()).unwrap_or_default() {
+            let (text, start, end) = (&line[name.start..name.end], name.span().0 + 1, name.span().1);
+            let defines = own.as_ref().is_some_and(|d| d.at == name.start);
+            // The definition, its comdat wherever that is named, and what
+            // an alias stands for.
+            if !names.contains(text) || !(defines || name.sigil == b'$' || Some(start) == target) {
+                continue;
+            }
+            if defines {
+                let function = match target {
+                    None => !line.starts_with('@'),
+                    Some(at) => [" alias ", " ifunc "].iter().find_map(|k| line[..at].split_once(k)).is_some_and(|(_, ty)| ty.contains('(')),
+                };
+                if function {
+                    declarations.push_str(&format!("declare void @\"{text}\"()\n"));
+                } else {
+                    let tls = line.split(' ').find(|w| w.starts_with("thread_local")).map(|w| format!("{w} ")).unwrap_or_default();
+                    declarations.push_str(&format!("@\"{text}\" = external {tls}global i8\n"));
                 }
             }
-            rebuilt.push_str(rest);
-            line = rebuilt;
+            out.push_str(&line[done..start]);
+            out.push_str(&format!("\"{with}own.{text}\""));
+            done = end;
         }
-        if line.starts_with("define ") {
-            if let Some(at) = line.find(" @") {
-                if let Some((len, new)) = token(&line[at + 2..]) {
-                    declare(&line, &line[at + 2..at + 2 + len], true);
-                    line.replace_range(at + 2..at + 2 + len, &new);
-                }
-            }
-        } else if line.starts_with('@') {
-            let alias = line.split(" = ").nth(1).is_some_and(|rest| {
-                rest.split(' ').take_while(|w| *w != "global" && *w != "constant").any(|w| w == "alias" || w == "ifunc")
-            });
-            if let Some((len, new)) = token(&line[1..]) {
-                // An alias says what it is an alias of: `alias <type>, ptr @x`.
-                let function = alias
-                    && line.split(" alias ").nth(1).or(line.split(" ifunc ").nth(1)).is_some_and(|t| {
-                        t.split(", ptr @").next().is_some_and(|ty| ty.contains('('))
-                    });
-                declare(&line, &line[1..1 + len], function);
-                line.replace_range(1..1 + len, &new);
-            }
-            if alias {
-                if let Some(at) = line.rfind("ptr @") {
-                    if let Some((len, new)) = token(&line[at + 5..]) {
-                        line.replace_range(at + 5..at + 5 + len, &new);
-                    }
-                }
-            }
-        }
-        out.push_str(&line);
+        out.push_str(&line[done..]);
     }
     out.push_str(&declarations);
     out
@@ -1881,12 +1529,23 @@ mod tests {
     }
 
     #[test]
-    fn stack_protectors_are_removed() {
+    fn functions_are_compiled_as_the_kernel_link_needs() {
         let ir = "attributes #0 = { nounwind sspstrong uwtable \"x\"=\"ssp \" }\ndefine void @f() ssp {\n  ; sspstrong stays here\n";
-        let out = no_stack_protector(ir);
-        assert!(out.contains("attributes #0 = { nounwind uwtable \"x\"=\"ssp \" }\n"));
+        let out = compiled_for_the_kernel(ir, false);
+        assert!(out.contains("attributes #0 = { \"no-builtin-wcslen\" nounwind uwtable \"x\"=\"ssp \" }\n"));
         assert!(out.contains("define void @f() {\n"));
         assert!(out.contains("; sspstrong stays here"));
+
+        let ir = "attributes #0 = { \"target-features\"=\"+cx8,+retpoline-indirect-branches,+retpoline-indirect-calls,+sse2\" }\nattributes #1 = { \"no-builtin-wcslen\" \"target-features\"=\"+retpoline-indirect-calls\" }\n";
+        let out = compiled_for_the_kernel(ir, false);
+        assert!(out.contains("attributes #0 = { \"no-builtin-wcslen\" \"target-features\"=\"+cx8,+sse2\" }\n"));
+        assert!(out.contains("attributes #1 = { \"no-builtin-wcslen\" \"target-features\"=\"\" }\n"));
+
+        let ir = "define void @f() #0 {\n}\nattributes #0 = { nounwind }\nattributes #1 = { alignstack=32 cold }\n";
+        let out = compiled_for_the_kernel(ir, true);
+        assert!(out.contains("attributes #0 = { alignstack=16 \"no-builtin-wcslen\" nounwind }"));
+        assert!(out.contains("attributes #1 = { \"no-builtin-wcslen\" alignstack=32 cold }"));
+        assert_eq!(compiled_for_the_kernel(&out, true), out);
     }
 
     #[test]
@@ -1936,31 +1595,6 @@ mod tests {
     }
 
     #[test]
-    fn retpolines_are_not_asked_for() {
-        let ir = "attributes #0 = { \"target-features\"=\"+cx8,+retpoline-indirect-branches,+retpoline-indirect-calls,+sse2\" }\nattributes #1 = { \"target-features\"=\"+retpoline-indirect-calls\" }\n";
-        let out = no_retpolines(ir);
-        assert!(out.contains("attributes #0 = { \"target-features\"=\"+cx8,+sse2\" }\n"));
-        assert!(out.contains("attributes #1 = { \"target-features\"=\"\" }\n"));
-    }
-
-    #[test]
-    fn stack16_adds_to_every_group_once() {
-        let ir = "define void @f() #0 {\n}\nattributes #0 = { nounwind }\nattributes #1 = { alignstack=32 cold }\n";
-        let out = stack16(ir);
-        assert!(out.contains("attributes #0 = { alignstack=16 nounwind }"));
-        assert!(out.contains("attributes #1 = { alignstack=32 cold }"));
-        assert_eq!(stack16(&out), out);
-    }
-
-    #[test]
-    fn wide_string_loops_stay_loops() {
-        let ir = "define void @f() #0 {\n  ret void\n}\nattributes #0 = { nounwind }\nattributes #1 = { \"no-builtin-wcslen\" }\n";
-        let out = no_wide_strlen(ir);
-        assert!(out.contains("attributes #0 = { \"no-builtin-wcslen\" nounwind }\n"));
-        assert!(out.contains("attributes #1 = { \"no-builtin-wcslen\" }\n"));
-    }
-
-    #[test]
     fn renames_defined_names_only() {
         let ir = br#"; a comment with @memset and a " quote
 $memset = comdat any
@@ -1976,7 +1610,7 @@ define internal ptr @memset(ptr %d) comdat {
         let names: HashSet<Vec<u8>> =
             [&b"memset"[..], b".str", b"odd name"].iter().map(|n| n.to_vec()).collect();
         let to = |_: u8, name: &[u8]| names.contains(name).then(|| [&b"p1_"[..], name].concat());
-        let out = String::from_utf8(rename_by(ir, &to).unwrap()).unwrap();
+        let out = String::from_utf8(ir::rename(ir, &to).unwrap()).unwrap();
         assert!(out.contains("; a comment with @memset and a \" quote\n"));
         assert!(out.contains("$p1_memset = comdat any"));
         assert!(out.contains("@p1_.str = private constant [9 x i8] c\"@memset\\22\\00\""));
