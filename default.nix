@@ -83,13 +83,8 @@ let
   benchSource = (evalNixos [ ./tests/bench-source.nix ]).config.system.build.nixamura;
   procsTest = (evalNixos [ ./tests/procs.nix ]).config.system.build.nixamura;
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
+  # The same in the glibc set.
   sourceShellGnu = (evalNixos [ ./tests/source-shell-gnu.nix ]).config.system.build.nixamura;
-  # The same in the native glibc set (nixamura.sourceNative).
-  sourceShellNative =
-    (evalNixos [
-      ./tests/source-shell-gnu.nix
-      { nixamura.sourceNative = true; }
-    ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
   # A linked-in program with store checks compiled in (nixamura.enforce).
   sourceEnforce = (evalNixos [ ./tests/source-enforce.nix ]).config.system.build.nixamura;
@@ -173,23 +168,6 @@ let
     nixamura.sourceLibc = "gnu";
     nixamura.separatePlugins = true;
   };
-  onNative = {
-    nixamura.sourceLibc = "gnu";
-    nixamura.sourceNative = true;
-    nixamura.separatePlugins = true;
-  };
-  redisSourceNative =
-    (evalNixos [
-      ./tests/redis.nix
-      inSourceForm
-      onNative
-    ]).config.system.build.nixamura;
-  postgresqlSourceNative =
-    (evalNixos [
-      ./tests/postgresql.nix
-      inSourceForm
-      onNative
-    ]).config.system.build.nixamura;
   redisSourceGnu =
     (evalNixos [
       ./tests/redis.nix
@@ -306,14 +284,6 @@ let
       nixamura.separatePlugins = true;
     }
   ];
-  # And in the native glibc set (nixamura.sourceNative).
-  smoke-source-native = smokeWith [
-    {
-      nixamura.sourceLibc = "gnu";
-      nixamura.sourceNative = true;
-      nixamura.separatePlugins = true;
-    }
-  ];
   # And with the corrections to nixpkgs, for the modules whose packages do
   # not build in the source-form set without them (vsftpd, mariadb).
   smoke-source-fixed = smokeWith [
@@ -424,8 +394,6 @@ in
   source-shell-image = sourceShell.image;
   source-shell-gnu-image = sourceShellGnu.image;
   source-shell-gnu-projected = sourceShellGnu.projected;
-  source-shell-native-image = sourceShellNative.image;
-  source-shell-native-projected = sourceShellNative.projected;
   source-tls-image = sourceTls.image;
   source-enforce-image = sourceEnforce.image;
   source-stress-image = sourceStress.image;
@@ -460,7 +428,6 @@ in
     smoke-source-separate
     smoke-source-fixed
     smoke-source-gnu
-    smoke-source-native
     smoke-source-linked
     smoke-source-carried
     smoke-source-carried-separate
@@ -481,31 +448,17 @@ in
       ];
     } "bash ${./tests/postgresql-test.sh} ${postgresqlSource.image}/bzImage | tee $out";
   };
-  source-tests-native = {
-    redis = pkgs.runCommand "nixamura-redis-source-native-test" {
-      nativeBuildInputs = [
-        pkgs.qemu_kvm
-        pkgs.redis
-      ];
-    }
-      # (Natively redis is linked against systemd's library, and all of
-      # systemd's programs come into the closure with it: a 210 MB image,
-      # more than a 1 GB machine can unpack.)
-      "MEM=4096 bash ${./tests/redis-test.sh} ${redisSourceNative.image}/bzImage | tee $out";
-    postgresql = pkgs.runCommand "nixamura-postgresql-source-native-test" {
-      nativeBuildInputs = [
-        pkgs.qemu_kvm
-        pkgs.postgresql
-      ];
-    } "bash ${./tests/postgresql-test.sh} ${postgresqlSourceNative.image}/bzImage | tee $out";
-  };
   source-tests-gnu = {
     redis = pkgs.runCommand "nixamura-redis-source-gnu-test" {
       nativeBuildInputs = [
         pkgs.qemu_kvm
         pkgs.redis
       ];
-    } "bash ${./tests/redis-test.sh} ${redisSourceGnu.image}/bzImage | tee $out";
+    }
+      # (On glibc redis is linked against systemd's library, and all of
+      # systemd's programs come into the closure with it: a 210 MB image,
+      # more than a 1 GB machine can unpack.)
+      "MEM=4096 bash ${./tests/redis-test.sh} ${redisSourceGnu.image}/bzImage | tee $out";
     postgresql = pkgs.runCommand "nixamura-postgresql-source-gnu-test" {
       nativeBuildInputs = [
         pkgs.qemu_kvm
@@ -522,9 +475,6 @@ in
     # Stock bash and coreutils, linked into the kernel, run a script.
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
     source-shell-gnu = qemuTest "source-shell-gnu" ./tests/source-shell-test.sh "${sourceShellGnu.image}";
-    source-shell-native =
-      qemuTest "source-shell-native" ./tests/source-shell-test.sh
-        "${sourceShellNative.image}";
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
     # The Firecracker platform on QEMU's microvm machine, which has the same

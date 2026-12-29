@@ -1,8 +1,20 @@
-# The source-form package set: nixpkgs, built from source by clang against
-# musl (a configuration nixpkgs itself defines), with one change. Every
-# object also carries its LLVM bitcode, and every executable and shared
-# library carries the bitcode of its whole link (see ld.sh). Packages are
-# otherwise compiled, linked and installed exactly as nixpkgs says.
+# The source-form package set: nixpkgs, built from source by clang, with one
+# change. Every object also carries its LLVM bitcode, and every executable
+# and shared library carries the bitcode of its whole link (see ld.sh).
+# Packages are otherwise compiled, linked and installed exactly as nixpkgs
+# says.
+#
+# There are two, by C library:
+#
+#   musl   nixpkgs' musl-and-clang cross set. The C library is compiled to
+#          bitcode like everything else.
+#   gnu    nixpkgs' ordinary package set with its compiler and linker
+#          replaced by this one's. Compilers have their plain names (`cc`,
+#          `ar`), build and host platform are the same, and package
+#          definitions take the paths nixpkgs itself builds and tests; the
+#          price is that the tools packages are built with (perl, cmake,
+#          python) are built by this set's compiler too. glibc is built by
+#          GCC, as nixpkgs builds it, and carries no bitcode.
 #
 # Nothing here is per package. The set-wide decisions:
 #
@@ -17,24 +29,11 @@
   nixpkgs,
   system ? "x86_64-linux",
   config ? { },
-  # The C library of the set: "musl", or "gnu" for glibc (nixpkgs' own
-  # glibc-and-clang cross set, in which glibc itself is built by GCC and so
-  # carries no bitcode).
   libc ? "musl",
-  # Whether the set is a native one (glibc only): nixpkgs' ordinary package
-  # set with its standard environment replaced, where the cross sets above
-  # are nixpkgs' LLVM cross sets. In a native set compilers have their
-  # plain names (`cc`, `ar`), build and host platform are the same, and
-  # package definitions take the paths nixpkgs itself builds and tests;
-  # the price is that the tools packages are built with (perl, cmake,
-  # python) are built by this set's compiler too.
-  native ? false,
 }:
-assert native -> libc == "gnu";
+assert libc == "musl" || libc == "gnu";
 let
-  nativeSet = native;
-in
-let
+  nativeSet = libc == "gnu";
   # The linker every link of the set goes through (ld.sh): `lld` with the
   # bitcode of the link kept beside its result.
   sourceLd =
@@ -56,7 +55,7 @@ let
       # Not in the musl set only so that the set is not rebuilt for it:
       # there, the one package met that needs it (redis) has the
       # directory from nix/nixpkgs-fixes.nix.
-      + native.lib.optionalString (libc == "gnu") (builtins.readFile ./ld-libcxx-rpath.sh)
+      + native.lib.optionalString nativeSet (builtins.readFile ./ld-libcxx-rpath.sh)
       + builtins.readFile ./ld.sh;
     };
   # The compiler every compile of the set goes through (cc.sh): clang, with
@@ -199,7 +198,7 @@ let
                 if [ -f "$w" ] && [ ! -L "$w" ]; then
                   sed -i 's|${old.cc}/bin/clang|${
                     sourceCc native baseStdenv.hostPlatform.parsed.cpu.name old.cc (
-                      if libc == "gnu" && (old.libc or null) != null then "${lib.getDev old.libc}/include" else null
+                      if nativeSet && (old.libc or null) != null then "${lib.getDev old.libc}/include" else null
                     )
                   }/bin/clang|g' "$w"
                 fi
@@ -672,7 +671,7 @@ else
 import nixpkgs {
   localSystem = system;
   crossSystem = {
-    config = "x86_64-unknown-linux-${libc}";
+    config = "x86_64-unknown-linux-musl";
     useLLVM = true;
     linker = "lld";
   };

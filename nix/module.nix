@@ -63,12 +63,15 @@
       description = ''
         The C library of the source-form package set. "musl" is nixpkgs'
         musl-and-clang set, in which the C library is compiled to bitcode
-        like everything else. "gnu" is nixpkgs' glibc-and-clang set, for
-        packages that do not build against musl: programs and libraries
-        carry bitcode as before, but glibc is built by GCC, as nixpkgs
-        builds it, and is linked into the image as machine code. Its system
-        calls stay `syscall` instructions, so they are not specialized by
-        call site and kernel code is not inlined into them.
+        like everything else. "gnu" is nixpkgs' ordinary package set with
+        its compiler and linker replaced, for packages that do not build
+        against musl or in a cross set: programs and libraries carry
+        bitcode as before, but glibc is built by GCC, as nixpkgs builds
+        it, and is linked into the image as machine code. Its system calls
+        stay `syscall` instructions, so they are not specialized by call
+        site and kernel code is not inlined into them. The tools packages
+        are built with (perl, python, cmake) are compiled by this set as
+        well.
       '';
     };
 
@@ -247,21 +250,6 @@
       '';
     };
 
-    sourceNative = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = ''
-        With `sourceLibc = "gnu"`: build the source-form package set as a
-        native one, nixpkgs' ordinary package set with its compiler and
-        linker replaced, where the default is nixpkgs' LLVM cross set. A
-        cross set has no plain `cc`, `gcc` or `ar`, and package definitions
-        take their cross-compilation paths in it, which nixpkgs builds
-        less often than the native ones; packages that stop on either
-        build here. The price is that the tools packages are built with
-        (perl, python, cmake) are compiled by this set as well.
-      '';
-    };
-
     allocator = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default =
@@ -342,7 +330,6 @@
         nixpkgs = modulesPath + "/../..";
         inherit (config.nixpkgs) config;
         libc = config.nixamura.sourceLibc;
-        native = config.nixamura.sourceNative;
       }
     );
 
