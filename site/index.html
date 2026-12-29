@@ -302,8 +302,8 @@ curl http://127.0.0.1:8080/        # hello from one file
 #   nixamura.assume = [ ];   # the first build lists what to acknowledge</code></pre>
     <div class="prose" style="display:flex;flex-direction:column;gap:1rem">
       <p>Set <code>nixamura.platform = "firecracker-x86_64"</code> for Firecracker's devices, and declare a disk with an ordinary <code>fileSystems</code> entry on <code>/dev/vda</code>. The launcher takes the guest's address when it starts the machine, and can turn a directory of secrets into a read-only disk the services read at boot.</p>
-      <p>That example is a 20 MB image and builds in minutes once the kernel tree is built. Inside an existing NixOS setup, import <code>nix/module.nix</code> and build <code>config.system.build.nixamura.image</code>. Flakes are optional; the same module is exported as <code>nixosModules.default</code>.</p>
-      <p>The README in the repository has the full list of supported settings, the specialization levels, and every known gap.</p>
+      <p>The first build takes hours: lighttpd and everything it links against are compiled from source with the project's toolchain, and so is the kernel. Later builds reuse both. Inside an existing NixOS setup, import <code>nix/module.nix</code> and build <code>config.system.build.nixamura.image</code>. Flakes are optional; the same module is exported as <code>nixosModules.default</code>.</p>
+      <p>The README in the repository explains the one idea the compiler is built on (a running system is a stack of name lookups, and a fixed configuration makes each table a constant), and lists the options and the known gaps.</p>
     </div>
   </div>
 </section>
