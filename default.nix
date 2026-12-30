@@ -305,6 +305,18 @@ let
       }
     )
   ];
+  # The same on glibc, where the package needs no corrections.
+  smoke-source-gnu-linked = smokeWith [
+    {
+      nixamura.sourceLibc = "gnu";
+    }
+    (
+      { config, ... }:
+      {
+        nixamura.linkedPrograms = [ "${config.services.mysql.package}/bin/mariadbd" ];
+      }
+    )
+  ];
   # And with the programs that have no bitcode (Go's, static ones) kept as
   # ordinary executables next to the linked-in ones.
   smoke-source-carried = smokeWith [
@@ -429,6 +441,7 @@ in
     smoke-source-fixed
     smoke-source-gnu
     smoke-source-linked
+    smoke-source-gnu-linked
     smoke-source-carried
     smoke-source-carried-separate
     ;

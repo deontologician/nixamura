@@ -247,9 +247,12 @@ at a time, finishing on 2026-12-30:
   (`separatePlugins`); redis, PostgreSQL, vsftpd and mariadb with the fixes
   overlay; and the Go services coredns, caddy, etcd, minio, nats,
   prometheus, gitea, grafana and ntfy-sh.
-- **Stock modules on glibc**, 11, as nixpkgs ships them: vsftpd, dnsmasq,
-  lighttpd, openssh, unbound, mosquitto, tor, haproxy, chrony, knot and
-  redis.
+- **Stock modules on glibc**, 12, as nixpkgs ships them: vsftpd, dnsmasq,
+  lighttpd, openssh, unbound, mosquitto, tor, haproxy, chrony, knot,
+  redis and mariadb. mariadb's closure has 315 programs, more than the
+  15 GB build machine can put through one link, so only the server is
+  linked into the kernel (`nixamura.linkedPrograms`) and the other 1,587
+  copies are compiled apart from it.
 
 What went wrong on the way, and what is still open:
 
