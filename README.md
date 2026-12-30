@@ -276,6 +276,13 @@ What went wrong on the way, and what is still open:
   (one table for what becomes of a unit setting). The derivations of all
   57 checks and modules compared are identical before and after, so the
   results hold for it.
+- **The glibc results above predate a change to that set** made on
+  2026-12-30. FRR's closure was refused because `pcre2-config`, a script
+  from a library the set's standard environment hands down, named the
+  stock bash: those few packages were built while the stock shell was
+  still in use. The set now builds them a second time with its own shell
+  before using them, which changes every glibc package, so the twelve
+  modules and the shell check are being run again, with FRR first.
 - Not rerun on this tree: the compiled-script variants (`compileScripts`
   and the options that build on it), and the 27 further modules that were
   only compiled and projected on glibc.
