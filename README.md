@@ -283,6 +283,15 @@ What went wrong on the way, and what is still open:
   still in use. The set now builds them a second time with its own shell
   before using them, which changes every glibc package, so the twelve
   modules and the shell check are being run again, with FRR first.
+- **FRR then failed a second way, and the fix is in the tools.** Each of
+  its programs and libraries carries the same assembly, which defines a
+  label (`_frr_xref_note`) that only the assembly uses. Such a label was
+  not made unique to its file, and two files linked into one module
+  collided. It now is. The tools are part of every image's build, so the
+  musl results above are on the tools as they were before this; a scan of
+  every file the musl set has built (5,580) found none with such a label,
+  so their projections should be unchanged, but they have not been
+  rebuilt.
 - Not rerun on this tree: the compiled-script variants (`compileScripts`
   and the options that build on it), and the 27 further modules that were
   only compiled and projected on glibc.
