@@ -158,14 +158,20 @@ pub fn asm_own(ir: &str, with: &str) -> (String, Vec<String>) {
     (out, names)
 }
 
-/// Names a module refers to that only its assembly defines, as a label
-/// (libpsx's signal restorer is one). The compiler does not know such a
-/// name is defined, so nothing lists it as the module's own and nothing
-/// would make it unique to the program. Here the label and every mention
-/// of it in assembly get the prefix; the names are returned so that the
-/// references from code get it too.
+/// Names only a module's assembly defines, as a label. The compiler does
+/// not know such a name is defined, so nothing lists it as the module's own
+/// and nothing would make it unique to the program. Two kinds need that:
+/// one the code refers to (libpsx's signal restorer), and one the assembly
+/// keeps to itself, which is a local symbol of its file and meets its
+/// namesake when two files that carry the same assembly are linked into
+/// one module (FRR's note, in every one of its programs and libraries).
+/// A label the assembly exports and the code does not mention is left
+/// alone. Here the label and every mention of it in assembly get the
+/// prefix; the names are returned so that the references from code get it
+/// too.
 pub fn asm_labels(ir: &str, with: &str) -> (String, Vec<String>) {
     let mut labels: BTreeSet<&str> = BTreeSet::new();
+    let mut exported: BTreeSet<&str> = BTreeSet::new();
     for line in ir.lines() {
         let Some((start, end)) = asm_text(line) else { continue };
         for statement in line[start..end].split("\\0A").flat_map(|l| l.split(';')) {
@@ -174,14 +180,18 @@ pub fn asm_labels(ir: &str, with: &str) -> (String, Vec<String>) {
             let name = &statement[..len];
             if len > 0 && statement[len..].starts_with(':') && !name.as_bytes()[0].is_ascii_digit() {
                 labels.insert(name);
+            } else if [".globl", ".global", ".weak"].contains(&name) {
+                let names = statement[len..].split(',').map(|name| name.trim_start_matches("\\09").trim());
+                exported.extend(names.filter(|name| !name.is_empty()));
             }
         }
     }
-    // Only those the code refers to; any other label is the assembly's own
-    // business.
     labels.retain(|name| {
         let needle = format!("@{name}");
-        ir.match_indices(&needle).any(|(at, _)| !ir.as_bytes().get(at + needle.len()).copied().is_some_and(ident_byte))
+        let code_refers = ir.match_indices(&needle).any(|(at, _)| !ir.as_bytes().get(at + needle.len()).copied().is_some_and(ident_byte));
+        // A name that starts with a dot is the assembler's own kind of
+        // local (`.L1`), gone before any link.
+        code_refers || !(exported.contains(name) || name.starts_with('.'))
     });
     if labels.is_empty() {
         return (ir.to_string(), Vec::new());
@@ -1351,6 +1361,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_label_the_assembly_keeps_to_itself_is_the_units_own() {
+        let ir = "module asm \"\\09.type _note,@object\"\n\
+                  module asm \"_note:\"\n\
+                  module asm \"\\09.size _note, .-_note\"\n\
+                  module asm \"\\09.globl shared\"\n\
+                  module asm \"shared:\"\n\
+                  module asm \".Llocal:\"\n";
+        let (out, names) = asm_labels(ir, "p1_");
+        assert_eq!(names, ["_note"]);
+        assert!(out.contains("module asm \"p1__note:\"\n"));
+        assert!(out.contains("module asm \"\\09.size p1__note, .-p1__note\"\n"));
+        assert!(out.contains("module asm \"shared:\"\n"));
+        assert!(out.contains("module asm \".Llocal:\"\n"));
+    }
+
+    #[test]
     fn a_comdat_of_a_name_the_file_keeps_follows_its_prefix() {
         let ir = "$_ZN1AE = comdat any\n$f = comdat any\n@_ZN1AE = internal global i8 0, comdat, align 1 #0\ndefine internal void @f() comdat {\n  ret void\n}\n@s = constant [8 x i8] c\" comdat,\"\n";
         let out = String::from_utf8(bind(ir, &HashMap::new(), "nxu3_").unwrap()).unwrap();
@@ -1397,8 +1423,8 @@ mod tests {
                   }\n\
                   declare hidden void @restorer()\n";
         let (out, labels) = asm_labels(ir, "p1_");
-        assert_eq!(labels, ["restorer"]);
-        assert!(out.contains("asm sideeffect \"\\0Ap1_restorer:\\0A\\09mov $$15,%rax\\0A\\09syscall\\0A1:\\09jmp 1b\\0Aother:\\0A\", \"~{dirflag}\"()"));
+        assert_eq!(labels, ["other", "restorer"]);
+        assert!(out.contains("asm sideeffect \"\\0Ap1_restorer:\\0A\\09mov $$15,%rax\\0A\\09syscall\\0A1:\\09jmp 1b\\0Ap1_other:\\0A\", \"~{dirflag}\"()"));
         assert!(out.contains("store ptr @restorer, ptr %p"));
         assert_eq!(asm_labels("define void @f() {\n  ret void\n}\n", "p1_").1, Vec::<String>::new());
     }
