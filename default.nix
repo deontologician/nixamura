@@ -294,28 +294,25 @@ let
   ];
   # And with only the server linked into the kernel, for a closure whose
   # programs are more than the build machine can merge at once (mariadb).
+  # The corpus says which programs those are (`linked`).
+  linkedOnly =
+    {
+      smoke,
+      config,
+      pkgs,
+      ...
+    }:
+    {
+      nixamura.linkedPrograms = smoke.linked { inherit config pkgs; };
+    };
   smoke-source-linked = smokeWith [
-    {
-    }
     withFixes
-    (
-      { config, ... }:
-      {
-        nixamura.linkedPrograms = [ "${config.services.mysql.package}/bin/mariadbd" ];
-      }
-    )
+    linkedOnly
   ];
-  # The same on glibc, where the package needs no corrections.
+  # The same on glibc, where the packages need no corrections.
   smoke-source-gnu-linked = smokeWith [
-    {
-      nixamura.sourceLibc = "gnu";
-    }
-    (
-      { config, ... }:
-      {
-        nixamura.linkedPrograms = [ "${config.services.mysql.package}/bin/mariadbd" ];
-      }
-    )
+    { nixamura.sourceLibc = "gnu"; }
+    linkedOnly
   ];
   # And with the programs that have no bitcode (Go's, static ones) kept as
   # ordinary executables next to the linked-in ones.
@@ -339,6 +336,7 @@ let
         {
           networking.hostName = "smoke-${name}";
           nixamura.services = spec.roots or [ name ];
+          _module.args.smoke = spec;
         }
       ] ++ extra;
       needed = (evalNixos modules).config.system.build.nixamura.assumptionIds;

@@ -6,6 +6,8 @@
 #   probe  what tests/probe.py sends and expects
 #   udp    forward UDP instead of TCP
 #   memory guest memory in MiB, where the default 2048 is not enough
+#   linked the programs to link into the kernel, where the closure has more
+#          than a build machine can put through one link
 {
   openssh = {
     roots = [ "sshd" ];
@@ -113,6 +115,18 @@
     port = 53;
     probe = "dns:example.org";
   };
+  frr = {
+    linked = { pkgs, ... }: [ "${pkgs.frr}/libexec/frr/zebra" ];
+    module = {
+      services.frr.bgpd.enable = true;
+      services.frr.zebra.options = [
+        "-A 0.0.0.0"
+        "-s 90000000"
+      ];
+    };
+    port = 2601;
+    probe = "banner:FRRouting";
+  };
   knot = {
     module = {
       services.knot.enable = true;
@@ -173,6 +187,7 @@
   };
   mariadb = {
     roots = [ "mysql" ];
+    linked = { config, ... }: [ "${config.services.mysql.package}/bin/mariadbd" ];
     module =
       { pkgs, ... }:
       {
