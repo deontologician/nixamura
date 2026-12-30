@@ -589,21 +589,26 @@ let
             libllvm = toolsOnly stock.llvmPackages.libllvm;
           };
       };
-  # The native set is made in two steps, as nixpkgs makes its own. The
+  # The native set is made in steps, as nixpkgs makes its own. The
   # standard environment above still runs builds with the stock shell and
   # tools, and a script a package installs gets its `#!` line from them
   # (jemalloc's jemalloc.sh), which would bring the stock bash, without
-  # bitcode, into a closure. The first step builds the shell and the
-  # basic tools; the second step's standard environment runs builds with
-  # those, and they are the set's own.
-  firstStep = import nixpkgs {
-    localSystem = system;
-    overlays = [ nativeOverlay ];
-    config = config // {
-      inherit replaceStdenv;
+  # bitcode, into a closure. So the first step builds the shell and the
+  # basic tools with the stock ones; the second builds them again with the
+  # first's, so that their own scripts (pcre2-config, zgrep) name a shell
+  # with bitcode too; and the set proper runs every build with the
+  # second's and has them as its own packages.
+  step =
+    stdenvFor:
+    import nixpkgs {
+      localSystem = system;
+      overlays = [ nativeOverlay ];
+      config = config // {
+        replaceStdenv = stdenvFor;
+      };
     };
-  };
-  ownTools = (import "${nixpkgs}/lib").genAttrs [
+  firstStep = step replaceStdenv;
+  toolsOf = set: (import "${nixpkgs}/lib").genAttrs [
     "bash"
     "bashNonInteractive"
     "coreutils"
@@ -625,8 +630,11 @@ let
     "libunistring"
     "libidn2"
     "pcre2"
-  ] (name: firstStep.${name});
-  replaceStdenvAgain =
+  ] (name: set.${name});
+  # A standard environment that runs builds with `ownTools`; with `own`,
+  # they are also the set's packages of those names.
+  stdenvWith =
+    ownTools: own:
     { pkgs }:
     (firstStep.stdenv.override (old: {
       shell = "${ownTools.bashNonInteractive}/bin/bash";
@@ -653,20 +661,15 @@ let
         xz
         file
       ];
-      overrides = self: super: (old.overrides self super) // ownTools;
+      overrides = self: super: (old.overrides self super) // (if own then ownTools else { });
     }))
     // {
       nixamuraStock = pkgs;
     };
+  secondStep = step (stdenvWith (toolsOf firstStep) false);
 in
 if nativeSet then
-  import nixpkgs {
-    localSystem = system;
-    overlays = [ nativeOverlay ];
-    config = config // {
-      replaceStdenv = replaceStdenvAgain;
-    };
-  }
+  step (stdenvWith (toolsOf secondStep) true)
 else
 import nixpkgs {
   localSystem = system;
