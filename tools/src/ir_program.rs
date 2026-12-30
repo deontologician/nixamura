@@ -100,8 +100,11 @@ fn asm_words(line: &str) -> Vec<(usize, &str)> {
 /// assembly's text would not follow (FRR's note about its `xref_array`
 /// section names the section's two bounds, which `section_bounds` defines).
 /// Here the definition becomes a hidden one under the copy's prefix, and
-/// every mention of it, in code and in assembly, is of that name. With an
-/// empty prefix nothing is changed and the names are only listed.
+/// every mention of it, in code and in assembly, is of that name. It is
+/// also listed as used: no optimizer sees the assembly's mention, and one
+/// that finds an alias nothing else uses folds it into what it names,
+/// leaving the assembly with a name nothing defines. With an empty prefix
+/// nothing is changed and the names are only listed.
 pub fn asm_own(ir: &str, with: &str) -> (String, Vec<String>) {
     let mut mentioned: BTreeSet<&str> = BTreeSet::new();
     for line in ir.lines() {
@@ -155,7 +158,9 @@ pub fn asm_own(ir: &str, with: &str) -> (String, Vec<String>) {
             }
         }
     }
-    (out, names)
+    let used: Vec<String> = names.iter().map(|name| format!("{with}{name}")).collect();
+    let used: Vec<&str> = used.iter().map(String::as_str).collect();
+    (compiler_used(&out, &used), names)
 }
 
 /// Names only a module's assembly defines, as a label. The compiler does
@@ -398,6 +403,36 @@ pub fn section_bounds(ir: &str) -> Result<(String, Vec<String>), String> {
         defined.extend([whole, format!("__start_{section}"), format!("__stop_{section}")]);
     }
     Ok((out, defined))
+}
+
+/// The module with `names` added to `llvm.compiler.used`, the list of what
+/// the compiler may not drop though it sees no use of it.
+fn compiler_used(ir: &str, names: &[&str]) -> String {
+    const LIST: &str = "@llvm.compiler.used = appending global [";
+    if names.is_empty() {
+        return ir.to_string();
+    }
+    let added: Vec<String> = names.iter().map(|name| format!("ptr @{name}")).collect();
+    let mut out = String::with_capacity(ir.len() + 128);
+    let mut found = false;
+    for line in ir.split_inclusive('\n') {
+        let parts = line.strip_prefix(LIST).and_then(|rest| {
+            let (count, rest) = rest.split_once(" x ptr] [")?;
+            let (items, tail) = rest.split_once(']')?;
+            Some((count.parse::<usize>().ok()?, items, tail))
+        });
+        match parts {
+            Some((count, items, tail)) => {
+                found = true;
+                out.push_str(&format!("{LIST}{} x ptr] [{items}, {}]{tail}", count + names.len(), added.join(", ")));
+            }
+            None => out.push_str(line),
+        }
+    }
+    if !found {
+        out.push_str(&format!("{LIST}{} x ptr] [{}], section \"llvm.metadata\"\n", names.len(), added.join(", ")));
+    }
+    out
 }
 
 /// Replace `@llvm.global_ctors` and `@llvm.global_dtors` by `@nxm_ctors`
@@ -1452,6 +1487,11 @@ mod tests {
         assert!(out.contains("@b = internal global { ptr } { ptr @p1___start_X }\n"));
         assert!(out.contains("@p1___start_X = hidden alias i8, ptr @w\n"));
         assert!(out.contains("@p1___stop_X = hidden alias i8, getelementptr (i8, ptr @w, i32 1)\n"));
+        assert!(out.ends_with("@llvm.compiler.used = appending global [2 x ptr] [ptr @p1___start_X, ptr @p1___stop_X], section \"llvm.metadata\"\n"));
+        let listed = format!("{ir}@llvm.compiler.used = appending global [1 x ptr] [ptr @other], section \"llvm.metadata\"\n");
+        assert!(asm_own(&listed, "p1_").0.ends_with(
+            "@llvm.compiler.used = appending global [3 x ptr] [ptr @other, ptr @p1___start_X, ptr @p1___stop_X], section \"llvm.metadata\"\n"
+        ));
         assert!(out.contains("@other = internal global i8 0\n"));
         assert_eq!(asm_own("@x = internal global i8 0\n", "p1_").1, Vec::<String>::new());
         // An operand's modifier is not a mention of the module's `k`.
