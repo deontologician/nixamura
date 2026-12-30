@@ -233,43 +233,52 @@ Read this before running one anywhere that matters.
 The tree was cut down to one form on 2026-12-29: the earlier ELF form
 (programs carried as rewritten executables) and a glibc cross set were
 removed, and the projection's tools were restructured around the four ideas
-above. What has been checked on the tree as it is now:
+above. Everything below was then built and booted on that tree, one build
+at a time, finishing on 2026-12-30:
 
-- The tools' unit tests pass.
-- The restructuring was checked against the tree before it, step by step:
-  the projections of the shell, C++, Python and TLS tests are byte-identical
-  in every intermediate file, the derivations of both package sets are
-  unchanged, the generator's outputs are byte-identical on 19 real
-  closures, and the machine-code analysis reports the same sites and
-  numbers on two closures.
-- Sixteen checks built and booted on the tree of that morning, kernel
-  changes included: `source-shell`, `sealed`, `firewall`, `source-cxx`,
-  `source-python`, `source-tls`, `source`, `appliance-source`, `restart`,
-  `forking`, `stop`, `secret`, `volume`, `firecracker`, `procs` and
-  `socket-source`.
-- `socket-accept-source` failed there, on a fault in a pass from the day
-  before the cut (a letter in an inline-assembly operand was taken for a
-  name). That is fixed, and since the fix changes the tools every image is
-  built with, all of the checks and the module corpus are being run again
-  on the fixed tree, one build at a time.
-- On the fixed tree so far: the checks `socket-accept-source`,
-  `smp-source`, `smp-stress-source`, `source-enforce` and `tools`; the
-  stock modules dnsmasq, chrony, haproxy, lighttpd and memcached; openssh,
-  unbound, mosquitto, tor and knot in two parts (`separatePlugins`); redis,
-  PostgreSQL, vsftpd and mariadb with the fixes overlay; the Go services
-  coredns, caddy, etcd, minio, nats, prometheus, gitea and ntfy-sh; and
-  on the glibc set the shell check (`source-shell-gnu`), vsftpd, dnsmasq,
-  lighttpd, openssh, unbound, mosquitto, tor, haproxy, chrony and knot,
-  and redis with no overlay.
-- gitea's first build there died in the kernel's final link when the disk
-  filled, and passed when rebuilt with room. grafana has not been built
-  there: its package has to be compiled again, and that ran out of disk
-  twice; it is retried last.
-- Still to run there: grafana, and the sixteen checks above again.
+- **Checks**, all 21 plus the tools' unit tests: `source-shell`, `sealed`,
+  `firewall`, `source-cxx`, `source-python`, `source-tls`, `source`,
+  `appliance-source`, `restart`, `forking`, `stop`, `secret`, `volume`,
+  `firecracker`, `procs`, `socket-source`, `socket-accept-source`,
+  `smp-source`, `smp-stress-source`, `source-enforce`, and on glibc
+  `source-shell-gnu`.
+- **Stock modules on musl**, 22: dnsmasq, chrony, haproxy, lighttpd and
+  memcached; openssh, unbound, mosquitto, tor and knot in two parts
+  (`separatePlugins`); redis, PostgreSQL, vsftpd and mariadb with the fixes
+  overlay; and the Go services coredns, caddy, etcd, minio, nats,
+  prometheus, gitea and ntfy-sh.
+- **Stock modules on glibc**, 11, as nixpkgs ships them: vsftpd, dnsmasq,
+  lighttpd, openssh, unbound, mosquitto, tor, haproxy, chrony, knot and
+  redis.
+
+What went wrong on the way, and what is still open:
+
+- `socket-accept-source` failed on the first pass, on a fault in a pass
+  from the day before the cut: a letter in an inline-assembly operand
+  (`${1:k}`) was taken for a name. That is fixed with a test, and since the
+  fix changes the tools every image is built with, everything above was
+  run after it.
+- gitea's first build died in the kernel's final link when the disk
+  filled, and passed when rebuilt with room.
+- **grafana has not been built on this tree.** Its package has to be
+  compiled from source again, and that ran out of disk twice on this
+  machine. It is being retried alone with more room; it passed on the tree
+  of 2026-12-28.
+- mariadb passes only with the fixes overlay, as before: its own source
+  does not compile on musl without it.
+- The restructuring itself was also checked against the tree before it,
+  step by step: the projections of the shell, C++, Python and TLS tests
+  are byte-identical in every intermediate file, the derivations of both
+  package sets are unchanged, the generator's outputs are byte-identical
+  on 19 real closures, and the machine-code analysis reports the same
+  sites and numbers on two closures.
 - `nix/facts.nix` was rewritten after the tree was frozen for these runs
   (one table for what becomes of a unit setting). The derivations of all
   57 checks and modules compared are identical before and after, so the
   results hold for it.
+- Not rerun on this tree: the compiled-script variants (`compileScripts`
+  and the options that build on it), and the 27 further modules that were
+  only compiled and projected on glibc.
 
 Before the cut, on the tree of 2026-12-28 and earlier: 21 stock service
 modules booted and answered in source form on musl (openssh, dnsmasq,
