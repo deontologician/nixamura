@@ -256,13 +256,19 @@ above. What has been checked on the tree as it is now:
   `smp-source`, `smp-stress-source`, `source-enforce` and `tools`; the
   stock modules dnsmasq, chrony, haproxy, lighttpd and memcached; openssh,
   unbound, mosquitto, tor and knot in two parts (`separatePlugins`); redis,
-  PostgreSQL and vsftpd with the fixes overlay; and the Go services
-  coredns, caddy, etcd, minio, nats, prometheus, gitea and ntfy-sh.
-  gitea's first build there died in the kernel's final link when the disk
+  PostgreSQL, vsftpd and mariadb with the fixes overlay; the Go services
+  coredns, caddy, etcd, minio, nats, prometheus, gitea and ntfy-sh; and
+  the glibc set's shell check (`source-shell-gnu`).
+- gitea's first build there died in the kernel's final link when the disk
   filled, and passed when rebuilt with room. grafana has not been built
   there: its package has to be compiled again, and that ran out of disk
-  twice; it is retried last. Still to run there: grafana, mariadb, the
-  glibc set, and the sixteen checks above again.
+  twice; it is retried last.
+- Still to run there: grafana, the glibc set's modules, and the sixteen
+  checks above again.
+- `nix/facts.nix` was rewritten after the tree was frozen for these runs
+  (one table for what becomes of a unit setting). The derivations of all
+  57 checks and modules compared are identical before and after, so the
+  results hold for it.
 
 Before the cut, on the tree of 2026-12-28 and earlier: 21 stock service
 modules booted and answered in source form on musl (openssh, dnsmasq,
