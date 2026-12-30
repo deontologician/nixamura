@@ -53,7 +53,10 @@ let
     else
       v;
 
-  # serviceConfig keys the generator compiles into the residual init.
+  # What becomes of a serviceConfig key. Each key is looked up here once and
+  # is carried into the image, covered by an assumption the author must
+  # acknowledge (service/<name>/<class>), or read elsewhere; a key in no
+  # class is an error. The first class that names a key has it.
   carriedKeys = [
     "ExecStart"
     "ExecStartPre"
@@ -102,72 +105,106 @@ let
         "Logs"
         "Configuration"
       ];
-  isCarriedKey = k: elem k carriedKeys || hasPrefix "Limit" k;
-
-  # Sandboxing settings. They only restrict what a service may do; a service
-  # that stays inside its sandbox behaves the same without it. Not enforced,
-  # so the author must acknowledge service/<name>/sandboxing.
-  isSandboxKey =
-    k:
-    hasPrefix "Protect" k
-    || hasPrefix "Private" k
-    || hasPrefix "Restrict" k
-    || hasPrefix "IPAddress" k
-    || hasPrefix "Device" k
-    || elem k [
-      "SystemCallFilter"
-      "SystemCallArchitectures"
-      "SystemCallErrorNumber"
-      "LockPersonality"
-      "MemoryDenyWriteExecute"
-      "RemoveIPC"
-      "ProcSubset"
-      "ReadWritePaths"
-      "ReadOnlyPaths"
-      "InaccessiblePaths"
-      "NoExecPaths"
-      "ExecPaths"
-      "KeyringMode"
-    ];
-
-  # Reload hooks: meaningless when configuration cannot change after the build.
-  isReloadKey = k: elem k [ "ExecReload" ];
-
-  # How systemd stops a service. Nothing stops services in the image; when a
-  # main process exits, any processes it left behind keep running.
-  isStopKey =
-    k:
-    hasPrefix "Kill" k
-    || hasPrefix "ExecStop" k
-    || elem k [
-      "TimeoutSec"
-      "TimeoutStartSec"
-      "TimeoutStopSec"
-      "FinalKillSignal"
-      "SendSIGKILL"
-      "SendSIGHUP"
-      "WatchdogSec"
-      "WatchdogSignal"
-    ];
-
-  # Resource control. cgroup limits are not applied.
-  isResourceKey =
-    k:
-    k != "MemoryDenyWriteExecute"
-    && (
-      hasPrefix "Memory" k
-      || hasPrefix "CPU" k
-      || hasPrefix "IO" k
-      || hasPrefix "Tasks" k
-      || elem k [
+  keyClasses = [
+    # Compiled into the residual init.
+    {
+      class = "carried";
+      keys = carriedKeys;
+      prefixes = [ "Limit" ];
+    }
+    # Sandboxing only restricts what a service may do; a service that stays
+    # inside its sandbox behaves the same without it. Not enforced.
+    {
+      class = "sandboxing";
+      keys = [
+        "SystemCallFilter"
+        "SystemCallArchitectures"
+        "SystemCallErrorNumber"
+        "LockPersonality"
+        "MemoryDenyWriteExecute"
+        "RemoveIPC"
+        "ProcSubset"
+        "ReadWritePaths"
+        "ReadOnlyPaths"
+        "InaccessiblePaths"
+        "NoExecPaths"
+        "ExecPaths"
+        "KeyringMode"
+      ];
+      prefixes = [
+        "Protect"
+        "Private"
+        "Restrict"
+        "IPAddress"
+        "Device"
+      ];
+    }
+    # Meaningless when configuration cannot change after the build.
+    {
+      class = "reload";
+      keys = [ "ExecReload" ];
+      prefixes = [ ];
+    }
+    # Read where they apply: how the image stops the unit, where its output
+    # goes (the system-wide `logging` assumption), its account, its socket.
+    {
+      class = "elsewhere";
+      keys = [
+        "KillSignal"
+        "TimeoutStopSec"
+        "StandardInput"
+        "StandardOutput"
+        "StandardError"
+        "DynamicUser"
+        # Only acts on descriptors a socket unit passes in.
+        "NonBlocking"
+      ];
+      prefixes = [
+        "Syslog"
+        "LogLevel"
+        "LogRateLimit"
+      ];
+    }
+    # How systemd stops a service. The image stops one only when the whole
+    # machine is asked to stop.
+    {
+      class = "stop";
+      keys = [
+        "TimeoutSec"
+        "TimeoutStartSec"
+        "FinalKillSignal"
+        "SendSIGKILL"
+        "SendSIGHUP"
+        "WatchdogSec"
+        "WatchdogSignal"
+      ];
+      prefixes = [
+        "Kill"
+        "ExecStop"
+      ];
+    }
+    # cgroup limits are not applied.
+    {
+      class = "resource-control";
+      keys = [
         "Slice"
         "Delegate"
         "OOMPolicy"
-      ]
-    );
+      ];
+      prefixes = [
+        "Memory"
+        "CPU"
+        "IO"
+        "Tasks"
+      ];
+    }
+  ];
+  keyClass =
+    k:
+    (lib.findFirst (c: elem k c.keys || lib.any (prefix: hasPrefix prefix k) c.prefixes) {
+      class = "unknown";
+    } keyClasses).class;
 
-  # Where output goes. Covered by the system-wide `logging` assumption.
-  isLoggingKey = k: hasPrefix "Syslog" k || hasPrefix "LogLevel" k || hasPrefix "LogRateLimit" k;
   consoleLike = [
     "journal"
     "journal+console"
@@ -335,7 +372,7 @@ let
     if files == [ ] then
       { }
     else
-      parseUnitFile (builtins.unsafeDiscardStringContext (builtins.readFile (builtins.head files)));
+      parseUnitFile (strip (builtins.readFile (builtins.head files)));
   # Values as the module system holds them: one value, or a list where
   # there are several.
   afterReset =
@@ -352,7 +389,7 @@ let
           above = if module ? ${key} then list module.${key} else [ ];
           all =
             if accumulates key then
-              afterReset (below ++ map (v: if builtins.isString v then v else v) above)
+              afterReset (below ++ above)
             else if module ? ${key} then
               above
             else
@@ -366,6 +403,13 @@ let
           all;
     in
     lib.genAttrs keys one;
+  # A unit's lists of other units, by NixOS option and by systemd key.
+  dependencyKeys = {
+    after = "After";
+    before = "Before";
+    wants = "Wants";
+    requires = "Requires";
+  };
   words = values: concatMap (v: builtins.filter (w: w != "") (lib.splitString " " v)) values;
   withPackaged =
     name: u:
@@ -379,19 +423,15 @@ let
       u
       // {
         serviceConfig = mergeSection (p.Service or { }) u.serviceConfig;
-        unitConfig = mergeSection (removeAttrs unit [
-          "Description"
-          "Documentation"
-          "After"
-          "Before"
-          "Wants"
-          "Requires"
-        ]) u.unitConfig;
-        after = unique (words (unit.After or [ ]) ++ u.after);
-        before = unique (words (unit.Before or [ ]) ++ u.before);
-        wants = unique (words (unit.Wants or [ ]) ++ u.wants);
-        requires = unique (words (unit.Requires or [ ]) ++ u.requires);
-      };
+        unitConfig = mergeSection (removeAttrs unit (
+          [
+            "Description"
+            "Documentation"
+          ]
+          ++ builtins.attrValues dependencyKeys
+        )) u.unitConfig;
+      }
+      // mapAttrs (field: key: unique (words (unit.${key} or [ ]) ++ u.${field})) dependencyKeys;
   # A socket unit stands for the service it starts: the image starts that
   # service at boot with the sockets open (see `listen` below), so what
   # orders itself after the socket, or needs it, gets the service.
@@ -408,15 +448,7 @@ let
       "${n}.service"
     else
       u;
-  socketServices =
-    u:
-    u
-    // {
-      after = unique (map socketService u.after);
-      before = unique (map socketService u.before);
-      wants = unique (map socketService u.wants);
-      requires = unique (map socketService u.requires);
-    };
+  socketServices = u: u // mapAttrs (field: _: unique (map socketService u.${field})) dependencyKeys;
   svcs = lib.mapAttrs (n: u: socketServices (withPackaged n u)) (
     filterAttrs (_: u: u.enable) config.systemd.services
   );
@@ -567,23 +599,8 @@ let
         "StandardOutput"
         "StandardError"
       ];
-      unknownKeys = builtins.filter (
-        k:
-        !(
-          isCarriedKey k
-          || isSandboxKey k
-          || isReloadKey k
-          || isStopKey k
-          || isResourceKey k
-          || isLoggingKey k
-          || elem k stdio
-          || k == "StandardInput"
-          || k == "DynamicUser"
-          # Only acts on descriptors a socket unit passes in, and a
-          # service with a socket unit is refused below.
-          || k == "NonBlocking"
-        )
-      ) (attrNames sc);
+      ofClass = class: filterAttrs (k: _: keyClass k == class) sc;
+      unknownKeys = attrNames (ofClass "unknown");
       unknownUnitKeys = builtins.filter (
         k: !(elem k unitConfigKeys || hasPrefix "StartLimit" k || hasPrefix "X-" k)
       ) (attrNames unit.unitConfig);
@@ -678,11 +695,10 @@ let
           builtins.filter (g: !(gids ? ${g})) extraGroups
         );
 
-      sandboxing = filterAttrs (k: _: isSandboxKey k) sc;
-      reload = filterAttrs (k: _: isReloadKey k) sc;
-      # KillSignal and TimeoutStopSec are carried: the image stops by them.
-      stop = filterAttrs (k: _: isStopKey k && k != "KillSignal" && k != "TimeoutStopSec") sc // lib.optionalAttrs (unit.partOf != [ ]) { PartOf = 1; };
-      resources = filterAttrs (k: _: isResourceKey k) sc;
+      sandboxing = ofClass "sandboxing";
+      reload = ofClass "reload";
+      stop = ofClass "stop" // lib.optionalAttrs (unit.partOf != [ ]) { PartOf = 1; };
+      resources = ofClass "resource-control";
       startLimit = filterAttrs (k: _: hasPrefix "StartLimit" k) unit.unitConfig;
       runtimeDir =
         sc ? RuntimeDirectory
@@ -702,7 +718,6 @@ let
       socketUnit = config.systemd.sockets.${lib.removeSuffix "@" name} or null;
       socket = if socketUnit != null && socketUnit.enable then socketUnit else null;
       socketCfg = if socket == null then { } else socket.socketConfig;
-      listOf = v: if builtins.isList v then v else [ v ];
       listen =
         if socket == null then
           [ ]
@@ -710,11 +725,11 @@ let
           map (address: {
             type = "stream";
             address = toString address;
-          }) (socket.listenStreams ++ listOf (socketCfg.ListenStream or [ ]))
+          }) (socket.listenStreams ++ list (socketCfg.ListenStream or [ ]))
           ++ map (address: {
             type = "datagram";
             address = toString address;
-          }) (socket.listenDatagrams ++ listOf (socketCfg.ListenDatagram or [ ]));
+          }) (socket.listenDatagrams ++ list (socketCfg.ListenDatagram or [ ]));
       acceptEach = elem (socketCfg.Accept or false) [
         true
         "true"
@@ -834,7 +849,7 @@ let
             PATH = "${lib.makeBinPath path}:${lib.makeSearchPathOutput "bin" "sbin" path}";
           };
         serviceConfig =
-          filterAttrs (k: _: isCarriedKey k) sc // lib.optionalAttrs dynamic { NoNewPrivileges = true; };
+          ofClass "carried" // lib.optionalAttrs dynamic { NoNewPrivileges = true; };
       };
     };
 
@@ -852,7 +867,7 @@ let
 
   # What the carried services say, as text without string context: used to
   # find the /etc files and directories they name.
-  mentionText = builtins.unsafeDiscardStringContext (
+  mentionText = strip (
     builtins.toJSON (
       map (s: s.carried.serviceConfig) services
       # and the scripts NixOS wraps for them, which are files by the time the
@@ -912,7 +927,7 @@ let
       uid = uids.${n};
       gid = gids.${u.group} or 65534;
       home = u.home;
-      shell = builtins.unsafeDiscardStringContext (toString (u.shell or "/bin/sh"));
+      shell = strip (toString (u.shell or "/bin/sh"));
     }) config.users.users;
     groups = lib.mapAttrsToList (n: g: {
       name = n;
@@ -963,7 +978,7 @@ let
       )
       {
         # tmpfiles.d allows the path to be quoted.
-        path = builtins.unsafeDiscardStringContext (
+        path = strip (
           lib.removeSuffix "\"" (lib.removePrefix "\"" (lib.removeSuffix "'" (lib.removePrefix "'" (at 1))))
         );
         mode = if at 2 == "-" then "0755" else lib.removePrefix "~" (at 2);
