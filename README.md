@@ -257,10 +257,12 @@ above. What has been checked on the tree as it is now:
   stock modules dnsmasq, chrony, haproxy, lighttpd and memcached; openssh,
   unbound, mosquitto, tor and knot in two parts (`separatePlugins`); redis,
   PostgreSQL and vsftpd with the fixes overlay; and the Go services
-  coredns, caddy, etcd, minio, nats, prometheus and gitea. gitea's first
-  build there died in the kernel's final link when the disk filled, and
-  passed when rebuilt with room. Still to run there: grafana, ntfy-sh,
-  mariadb, the glibc set, and the sixteen checks above again.
+  coredns, caddy, etcd, minio, nats, prometheus, gitea and ntfy-sh.
+  gitea's first build there died in the kernel's final link when the disk
+  filled, and passed when rebuilt with room. grafana has not been built
+  there: its package has to be compiled again, and that ran out of disk
+  twice; it is retried last. Still to run there: grafana, mariadb, the
+  glibc set, and the sixteen checks above again.
 
 Before the cut, on the tree of 2026-12-28 and earlier: 21 stock service
 modules booted and answered in source form on musl (openssh, dnsmasq,
