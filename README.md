@@ -258,13 +258,14 @@ above. What has been checked on the tree as it is now:
   unbound, mosquitto, tor and knot in two parts (`separatePlugins`); redis,
   PostgreSQL, vsftpd and mariadb with the fixes overlay; the Go services
   coredns, caddy, etcd, minio, nats, prometheus, gitea and ntfy-sh; and
-  the glibc set's shell check (`source-shell-gnu`).
+  on the glibc set the shell check (`source-shell-gnu`), vsftpd, dnsmasq,
+  lighttpd, openssh, unbound, mosquitto, tor, haproxy, chrony and knot,
+  and redis with no overlay.
 - gitea's first build there died in the kernel's final link when the disk
   filled, and passed when rebuilt with room. grafana has not been built
   there: its package has to be compiled again, and that ran out of disk
   twice; it is retried last.
-- Still to run there: grafana, the glibc set's modules, and the sixteen
-  checks above again.
+- Still to run there: grafana, and the sixteen checks above again.
 - `nix/facts.nix` was rewritten after the tree was frozen for these runs
   (one table for what becomes of a unit setting). The derivations of all
   57 checks and modules compared are identical before and after, so the
