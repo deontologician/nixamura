@@ -252,13 +252,15 @@ above. What has been checked on the tree as it is now:
   name). That is fixed, and since the fix changes the tools every image is
   built with, all of the checks and the module corpus are being run again
   on the fixed tree, one build at a time.
-- On the fixed tree so far, with no failure: the checks
-  `socket-accept-source`, `smp-source`, `smp-stress-source`,
-  `source-enforce` and `tools`; the stock modules dnsmasq, chrony, haproxy,
-  lighttpd and memcached; openssh, unbound, mosquitto, tor and knot in two
-  parts (`separatePlugins`); and redis with the fixes overlay. Still to run
-  there: PostgreSQL, vsftpd, mariadb, the Go services, the glibc set, and
-  the sixteen checks above again.
+- On the fixed tree so far: the checks `socket-accept-source`,
+  `smp-source`, `smp-stress-source`, `source-enforce` and `tools`; the
+  stock modules dnsmasq, chrony, haproxy, lighttpd and memcached; openssh,
+  unbound, mosquitto, tor and knot in two parts (`separatePlugins`); redis,
+  PostgreSQL and vsftpd with the fixes overlay; and the Go services
+  coredns, caddy, etcd, minio, nats, prometheus and gitea. gitea's first
+  build there died in the kernel's final link when the disk filled, and
+  passed when rebuilt with room. Still to run there: grafana, ntfy-sh,
+  mariadb, the glibc set, and the sixteen checks above again.
 
 Before the cut, on the tree of 2026-12-28 and earlier: 21 stock service
 modules booted and answered in source form on musl (openssh, dnsmasq,
