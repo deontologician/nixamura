@@ -242,11 +242,11 @@ at a time, finishing on 2026-12-30:
   `firecracker`, `procs`, `socket-source`, `socket-accept-source`,
   `smp-source`, `smp-stress-source`, `source-enforce`, and on glibc
   `source-shell-gnu`.
-- **Stock modules on musl**, 22: dnsmasq, chrony, haproxy, lighttpd and
+- **Stock modules on musl**, 23: dnsmasq, chrony, haproxy, lighttpd and
   memcached; openssh, unbound, mosquitto, tor and knot in two parts
   (`separatePlugins`); redis, PostgreSQL, vsftpd and mariadb with the fixes
   overlay; and the Go services coredns, caddy, etcd, minio, nats,
-  prometheus, gitea and ntfy-sh.
+  prometheus, gitea, grafana and ntfy-sh.
 - **Stock modules on glibc**, 11, as nixpkgs ships them: vsftpd, dnsmasq,
   lighttpd, openssh, unbound, mosquitto, tor, haproxy, chrony, knot and
   redis.
@@ -258,12 +258,9 @@ What went wrong on the way, and what is still open:
   (`${1:k}`) was taken for a name. That is fixed with a test, and since the
   fix changes the tools every image is built with, everything above was
   run after it.
-- gitea's first build died in the kernel's final link when the disk
-  filled, and passed when rebuilt with room.
-- **grafana has not been built on this tree.** Its package has to be
-  compiled from source again, and that ran out of disk twice on this
-  machine. It is being retried alone with more room; it passed on the tree
-  of 2026-12-28.
+- Two builds failed for want of disk and passed when rebuilt with room:
+  gitea's kernel link, and grafana's package, whose own compile needs
+  about 13 GB of scratch space.
 - mariadb passes only with the fixes overlay, as before: its own source
   does not compile on musl without it.
 - The restructuring itself was also checked against the tree before it,
