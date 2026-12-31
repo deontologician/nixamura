@@ -89,7 +89,11 @@ In the code this is four ideas, each in one place:
   in the loader's search order. A unit appears in the image once for each
   different way its names are bound, under a prefix of its own, so two
   programs with different allocators each get their own copy of the C
-  library and programs that agree share one.
+  library and programs that agree share one. A name that binds differently
+  from program to program is, for the files they share, a key that is not
+  constant, and step 2 applies to it too: with `nixamura.lateBinding` it
+  goes through a table of one pointer per such name, which each process
+  fills in when it starts, and the files are not copied for it.
 - **Reach** answers "which values can arrive at this argument of this
   function", across modules and through any function that passes a
   parameter along (`tools/src/ir.rs`). System call numbers are what reaches
@@ -185,6 +189,7 @@ derived from the configuration or the code, or acknowledged in
 | `cpus` | `1` | With 1 the kernel has no multiprocessor support. |
 | `separatePlugins` | `false` | Compile apart what programs only reach through `dlopen`. |
 | `linkedPrograms` | `null` | Link only these programs into the kernel; compile the rest apart. |
+| `lateBinding` | `false` | Bind the names that differ between programs when a process starts, not by a copy of each file per way. |
 | `machineCodePrograms` | `false` | Carry programs without bitcode (Go, Rust) as executables. |
 | `enforce` | `[ ]` | Checks compiled into programs in place of the hardware boundary. |
 | `compileScripts` | `false` | Specialize the shell to each unit script. |
@@ -306,11 +311,25 @@ What went wrong on the way, and what is still open:
     (`argp_program_version_hook`, `obstack_alloc_failed_handler`: one
     libc per program that sets one). The set's middle step adds to it:
     FRR's closure has two builds each of bash, readline and ncurses.
-  - So FRR does not boot, and neither would any closure with many
-    programs that interpose differently. The remedy is to stop copying a
-    file for a name that varies and bind that name through a small table
-    each process fills in when it starts, which is what a dynamic loader
-    does for every name. That is not built.
+  - That is what `nixamura.lateBinding` is for. With it the binder
+    first binds every program as before, to find the names some file
+    takes from different files in different programs. Those that are a
+    plain function, or an object of known size and one name, wherever
+    they are defined are then taken by every file from one file made
+    for the image: a function there is `jmpq *slot(%rip)`, an object is
+    its storage, both in the data each process has its own copy of.
+    Every definition of such a name stays under a name of its own, and
+    each program's start code points the slots at the definitions its
+    own files find first and copies in what those objects start as. FRR's
+    closure then has 667 copies (13 such names). The shell check's
+    closure has 37 copies of 36 files with it (67 names; the same closure
+    on glibc had 67 copies of 34 files without).
+  - What it costs: a call of such a name is a jump through memory that
+    the kernel's link cannot inline, and where two definitions of an
+    object differ in size the storage is the larger. A name is left as
+    it was, with a copy per way, where some program leaves it unbound,
+    where a definition is chosen when the program starts (glibc's
+    `memcpy`), or where an object has two names.
 - **The two tools fixes change the tools every image is built with**, so
   the musl results above are on the tools as they were before. A scan of
   every file the musl set has built (5,580) found none with a label of
