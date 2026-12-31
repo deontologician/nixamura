@@ -204,6 +204,31 @@
     probe = "http:/";
   };
 
+  # Its test framework and a library stop on -Werror with clang.
+  rspamd = {
+    stock = [ "rspamd" ];
+    module = {
+      services.rspamd.enable = true;
+      services.rspamd.workers.controller.bindSockets = [ "*:11334" ];
+    };
+    port = 11334;
+    probe = "http:/";
+  };
+
+  transmission = {
+    stock = [ "transmission_4" ];
+    module =
+      { pkgs, ... }:
+      {
+        services.transmission.enable = true;
+        services.transmission.package = pkgs.transmission_4;
+        services.transmission.settings.rpc-bind-address = "0.0.0.0";
+        services.transmission.settings.rpc-whitelist-enabled = false;
+      };
+    port = 9091;
+    probe = "http:/transmission/web/";
+  };
+
   samba = {
     roots = [ "samba-smbd" ];
     linked = { config, ... }: [ "${config.services.samba.package}/bin/smbd" ];
