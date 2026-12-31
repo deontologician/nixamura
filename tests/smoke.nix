@@ -188,6 +188,21 @@
     port = 9000;
     probe = "http:/minio/health/live";
   };
+  samba = {
+    roots = [ "samba-smbd" ];
+    linked = { config, ... }: [ "${config.services.samba.package}/bin/smbd" ];
+    module = {
+      # 381 programs.
+      nixamura.lateBinding = true;
+      services.samba.enable = true;
+      services.samba.nmbd.enable = false;
+      services.samba.winbindd.enable = false;
+    };
+    port = 445;
+    probe = "smb";
+    memory = 4096;
+  };
+
   mariadb = {
     roots = [ "mysql" ];
     linked = { config, ... }: [ "${config.services.mysql.package}/bin/mariadbd" ];

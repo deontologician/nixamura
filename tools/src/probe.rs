@@ -14,6 +14,7 @@
 //!   dns:<name>          a DNS reply over TCP, any rcode
 //!   mqtt                MQTT CONNECT, expect CONNACK
 //!   ntp                 an NTP reply over UDP
+//!   smb                 SMB2 NEGOTIATE, expect the server's dialect
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
@@ -91,6 +92,22 @@ fn run(host: &str, port: u16, probe: &str) -> std::io::Result<Result<String, Str
             let data = tcp(host, port, &connect, 4)?;
             let shown: String = data.iter().take(4).map(|b| format!("{b:02x}")).collect();
             verdict(data.starts_with(&[0x20, 0x02]), shown)
+        }
+        "smb" => {
+            // The header, then a NEGOTIATE that offers SMB 2.0.2 and 2.1.
+            let mut request = vec![0, 0, 0, 104, 0xfe, b'S', b'M', b'B', 64, 0];
+            request.resize(4 + 64, 0);
+            request[4 + 14] = 1; // credits asked for
+            request.extend_from_slice(&[36, 0, 2, 0, 1, 0]);
+            request.resize(4 + 64 + 36, 0);
+            request.extend_from_slice(&[0x02, 0x02, 0x10, 0x02]);
+            let data = tcp(host, port, &request, 4 + 64 + 6)?;
+            // The same header back, status 0, and the dialect it chose.
+            if data.len() >= 74 && data[4..8] == [0xfe, b'S', b'M', b'B'] && data[12..16] == [0; 4] {
+                Ok(format!("SMB dialect {:x}.{:x}.{:x}", data[73], data[72] >> 4, data[72] & 15))
+            } else {
+                Err(format!("{:02x?}", &data[..data.len().min(20)]))
+            }
         }
         "ntp" => {
             let sock = UdpSocket::bind("0.0.0.0:0")?;
