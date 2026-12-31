@@ -58,9 +58,11 @@ pub fn flip(data: &mut [u8]) -> Result<usize, String> {
 }
 
 /// Makes the named symbols undefined: every reference to one then binds to
-/// whatever the link finds under that name. The bytes of the definition
-/// stay in their section, unnamed and unused. Returns how many were found.
-pub fn undefine(data: &mut [u8], names: &std::collections::HashSet<String>) -> Result<usize, String> {
+/// whatever the link finds under that name. The definition stays where it
+/// is, under the name `<own><name>` (what `ir-program bind --undefine`
+/// leaves of a definition in bitcode), for whoever still means this one.
+/// Returns how many were found.
+pub fn undefine(data: &mut Vec<u8>, names: &std::collections::HashSet<String>, own: &str) -> Result<usize, String> {
     if data.len() < 64 || &data[..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
         return Err("not a 64-bit little-endian ELF file".into());
     }
@@ -82,6 +84,14 @@ pub fn undefine(data: &mut [u8], names: &std::collections::HashSet<String>) -> R
             return Err("unexpected symbol table".into());
         }
         let (str_offset, str_size) = (u64_at(data, strtab + 0x18), u64_at(data, strtab + 0x20));
+        if str_offset + str_size > data.len() {
+            return Err("unexpected string table".into());
+        }
+        // The table and its strings, each with room for the kept names
+        // after what it has: global symbols come last in a table, so more
+        // of them go at its end, and no index a relocation uses moves.
+        let mut symbols = data[offset..offset + size].to_vec();
+        let mut strings = data[str_offset..str_offset + str_size].to_vec();
         for sym in (offset..offset + size).step_by(24) {
             let at = str_offset + u32_at(data, sym) as usize;
             if at >= str_offset + str_size || u16_at(data, sym + 6) == 0 {
@@ -93,20 +103,33 @@ pub fn undefine(data: &mut [u8], names: &std::collections::HashSet<String>) -> R
             if data[sym + 4] >> 4 == 0 || !names.contains(name) {
                 continue;
             }
+            let mut kept = data[sym..sym + 24].to_vec();
+            kept[..4].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+            kept[4] = (1 << 4) | (kept[4] & 0xf);
+            strings.extend(own.bytes().chain(name.bytes()).chain([0]));
+            symbols.extend(kept);
             // Binding global, no type; no section, value or size.
-            data[sym + 4] = 1 << 4;
-            data[sym + 6..sym + 8].fill(0);
-            data[sym + 8..sym + 24].fill(0);
+            let entry = sym - offset;
+            symbols[entry + 4] = 1 << 4;
+            symbols[entry + 6..entry + 8].fill(0);
+            symbols[entry + 8..entry + 24].fill(0);
             found += 1;
+        }
+        for (header, table) in [(strtab, strings), (sh, symbols)] {
+            data.resize(data.len().next_multiple_of(8), 0);
+            let at = data.len() as u64;
+            data[header + 0x18..header + 0x20].copy_from_slice(&at.to_le_bytes());
+            data[header + 0x20..header + 0x28].copy_from_slice(&(table.len() as u64).to_le_bytes());
+            data.extend(table);
         }
     }
     Ok(found)
 }
 
-/// `nixamura native-undefine <object> <file of names>`: see undefine().
+/// `nixamura native-undefine <object> <file of names> <own>`: see undefine().
 pub fn undefine_main(args: &[String]) -> Result<(), String> {
-    let [path, list] = args else {
-        return Err("usage: nixamura native-undefine <object> <file of names>".into());
+    let [path, list, own] = args else {
+        return Err("usage: nixamura native-undefine <object> <file of names> <prefix of the names the definitions keep>".into());
     };
     let names: std::collections::HashSet<String> = fs::read_to_string(list)
         .map_err(|e| format!("{list}: {e}"))?
@@ -115,7 +138,7 @@ pub fn undefine_main(args: &[String]) -> Result<(), String> {
         .filter(|l| !l.is_empty())
         .collect();
     let mut data = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let found = undefine(&mut data, &names).map_err(|e| format!("{path}: {e}"))?;
+    let found = undefine(&mut data, &names, own).map_err(|e| format!("{path}: {e}"))?;
     if found != names.len() {
         return Err(format!("{path}: {found} of {} names are defined in it", names.len()));
     }

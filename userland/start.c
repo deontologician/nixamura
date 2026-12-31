@@ -109,6 +109,34 @@ static const struct nxm_dl_table nxm_dl_table = {
 };
 #endif
 
+#ifdef NXM_LATE
+/*
+ * The names that bind differently from program to program (source-bind).
+ * Every file calls such a function through a pointer in one file made for
+ * the image, and uses such an object there; both are in the data each
+ * process has its own copy of. This program's are set here, before any
+ * other code of it runs: the pointers to the definitions its own files
+ * would find first, the objects to what those definitions start as.
+ */
+extern void *NXM_LATE[];
+#define C(slot, name) extern const char nxm_c##slot[] __asm__(name);
+#define D(slot, to, from, size) \
+	extern char nxm_to##slot[] __asm__(to); \
+	extern const char nxm_from##slot[] __asm__(from);
+NXM_LATE_CODE NXM_LATE_DATA
+#undef C
+#undef D
+
+static void nxm_late(void)
+{
+#define C(slot, name) NXM_LATE[slot] = (void *)nxm_c##slot;
+#define D(slot, to, from, size) __builtin_memcpy(nxm_to##slot, nxm_from##slot, size);
+	NXM_LATE_CODE NXM_LATE_DATA
+#undef C
+#undef D
+}
+#endif
+
 /* Lowest priority number first, in list order within one number. */
 static void nxm_run(const struct nxm_ctor *list, unsigned long count)
 {
@@ -166,6 +194,9 @@ static int nxm_main(int argc, char **argv, char **envp)
 
 __attribute__((used)) static void nxm_start_c(long *p)
 {
+#ifdef NXM_LATE
+	nxm_late();
+#endif
 	NXM_LIBC_START_MAIN(nxm_main, (int)p[0], (char **)(p + 1), 0, 0, 0, p);
 }
 

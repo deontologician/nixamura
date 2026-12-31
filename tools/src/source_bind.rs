@@ -14,8 +14,18 @@
 //! reference is weak.
 //!
 //! One copy of a file serves every program in which all its names bind the
-//! same way. Where they do not (one program replaces the allocator, another
-//! does not), the file has a variant per way. Out come
+//! same way. A name that binds one way in one program and another way in
+//! the next is not known when the image is built, only when a process
+//! starts, and that is when it is bound: every file takes it from one
+//! file made here (`late`), which has a jump through a pointer for a
+//! function and the storage for an object, and each program's start code
+//! fills in the pointers and the objects' first contents from the
+//! definition its search order finds first. What a loader does for every
+//! name is done here for these. Where a name cannot be bound that way (it
+//! is neither a plain function nor an object of known size wherever it is
+//! defined, or some program leaves it unbound), the files that take it
+//! have a variant for each way it binds, as a file does for each set of
+//! libraries it is used with. Out come
 //!
 //!   v/<n>/unit       the directory of the file variant <n> is of
 //!   v/<n>/map        `<name> <new name>` for every name it defines or needs:
@@ -24,6 +34,7 @@
 //!   v/<n>/undefine   `<kind> <name>` for definitions of its own that another
 //!                    file's takes the place of
 //!   p/<n>/program.h  what userland/start.c is compiled with for a program
+//!   late/late.c      the file of names bound when a process starts, if any
 //!   index.tsv        `<path>\t<entry>`
 //!   starts.tsv       `<entry>\t<n>` for each distinct program
 
@@ -47,6 +58,17 @@ struct Unit {
     needed: Vec<String>,
     runpath: Vec<String>,
     entry: Option<String>,
+    /// What its exported names are, for a file with a table that says.
+    types: Option<HashMap<u32, What>>,
+}
+
+/// What an exported name is (source/unit.sh, `types`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum What {
+    Function,
+    /// Its size, the most its alignment can be (as a power of two), and
+    /// where in its file it is: two names at one place are one object.
+    Object { size: u64, align: u32, at: u32 },
 }
 
 #[derive(Default)]
@@ -101,6 +123,25 @@ fn read_unit(dir: &str, names: &mut Names) -> Result<Unit, String> {
     for line in lines(dir, "preempt")? {
         unit.preempt.push(names.id(&line));
     }
+    if std::path::Path::new(&format!("{dir}/types")).exists() {
+        let mut types = HashMap::new();
+        let mut twice = HashSet::new();
+        for line in lines(dir, "types")? {
+            let words: Vec<&str> = line.split(' ').collect();
+            let number = |text: &str| text.parse::<u64>().map_err(|_| format!("{dir}/types: bad line {line:?}"));
+            let what = match words[..] {
+                [_, "F"] => What::Function,
+                [_, "O", size, align, at] => What::Object { size: number(size)?, align: number(align)? as u32, at: names.id(at) },
+                _ => return Err(format!("{dir}/types: bad line {line:?}")),
+            };
+            let name = names.id(words[0]);
+            if types.insert(name, what).is_some_and(|before| before != what) {
+                twice.insert(name);
+            }
+        }
+        types.retain(|name, _| !twice.contains(name));
+        unit.types = Some(types);
+    }
     unit.needed = lines(dir, "needed")?;
     unit.runpath = lines(dir, "runpath")?;
     unit.entry = lines(dir, "entry")?.into_iter().next();
@@ -149,6 +190,9 @@ struct Binder {
     by_path: HashMap<String, usize>,
     libc: usize,
     dl: usize,
+    /// The file of names bound when a process starts: first in every
+    /// search order, once it is known which names those are.
+    late: Option<usize>,
     allocator: Option<usize>,
     /// The unwinder a program gets that was not linked against one, where
     /// the C library itself needs one (glibc).
@@ -293,9 +337,106 @@ impl Binder {
                 }
             }
         }
+        // An object bound when the process starts lives in the late file,
+        // for every file alike. The file whose definition starts it off
+        // may use its own without asking the loader (a program always
+        // does): it is given the late file's too, or what it wrote there
+        // would be seen by nobody else.
+        if let Some(late) = self.late.filter(|late| *late != unit && !u.opaque) {
+            for (name, kind) in &self.units[late].defs {
+                if kind != "glob" || !u.exports.contains(name) || !u.defs.contains_key(name) || undefine.contains(name) {
+                    continue;
+                }
+                let first = scope.order.iter().chain(local).find(|x| **x != late && self.units[**x].exports.contains(name));
+                if first == Some(&unit) {
+                    binds.push((*name, Some(target(late, *name)?)));
+                    undefine.push(*name);
+                }
+            }
+        }
         binds.sort();
         undefine.sort();
         Ok(Bound::Sig(Sig { unit, binds, undefine }))
+    }
+
+    /// What a name is in a file that exports it. A file without a table
+    /// of that (one made for the image) says so for the functions its
+    /// module defines.
+    fn what(&self, unit: usize, name: u32) -> Option<What> {
+        let u = &self.units[unit];
+        match &u.types {
+            Some(types) => types.get(&name).copied(),
+            None => {
+                let implementation = u.aliases.get(&name).unwrap_or(&name);
+                (u.defs.get(implementation).map(String::as_str) == Some("func")).then_some(What::Function)
+            }
+        }
+    }
+
+    /// The names to bind when a process starts, with what each is: those
+    /// some file finds in one file in one program and in another file in
+    /// the next. Such a name is left out, and bound here as before, where
+    /// a file that takes it finds it nowhere in some program's own files,
+    /// or where one of the files it is found in does not have it as a
+    /// plain function or as an object of its own: an object as large as
+    /// its largest definition can hold any of them, and two names for one
+    /// object would get two.
+    fn late_names(&self, programs: &[Program]) -> Vec<(u32, What)> {
+        let mut found: HashMap<(usize, u32), usize> = HashMap::new();
+        let mut definers: HashMap<u32, BTreeSet<usize>> = HashMap::new();
+        let mut varies: HashSet<u32> = HashSet::new();
+        let mut unbound: HashSet<u32> = HashSet::new();
+        for program in programs {
+            for unit in program.sigs.keys() {
+                let u = &self.units[*unit];
+                let needs = u.undef.iter().map(|(name, _)| *name);
+                let gives = u.preempt.iter().copied().filter(|name| u.exports.contains(name) && u.defs.contains_key(name));
+                for name in needs.chain(gives).filter(|name| !self.special.contains(name)) {
+                    match self.find(&program.scope, &[], name) {
+                        Some((definer, _)) => {
+                            definers.entry(name).or_default().insert(definer);
+                            if *found.entry((*unit, name)).or_insert(definer) != definer {
+                                varies.insert(name);
+                            }
+                        }
+                        None => {
+                            unbound.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        let own_object = |unit: usize, name: u32| match self.what(unit, name)? {
+            What::Function => Some(What::Function),
+            What::Object { at, .. } if self.units[unit].types.as_ref()?.values().filter(|w| matches!(w, What::Object { at: other, .. } if *other == at)).count() > 1 => None,
+            object => Some(object),
+        };
+        let mut late: Vec<(u32, What)> = varies
+            .difference(&unbound)
+            .filter_map(|name| {
+                let mut all = definers[name].iter().map(|unit| if self.units[*unit].opaque { None } else { own_object(*unit, *name) });
+                let first = all.next()??;
+                all.try_fold(first, |a, b| match (a, b?) {
+                    (What::Function, What::Function) => Some(What::Function),
+                    (What::Object { size: s, align: n, at }, What::Object { size: t, align: m, .. }) => Some(What::Object { size: s.max(t), align: n.max(m), at }),
+                    _ => None,
+                })
+                .map(|what| (*name, what))
+            })
+            .collect();
+        late.sort_by(|a, b| self.names.text[a.0 as usize].cmp(&self.names.text[b.0 as usize]));
+        late
+    }
+
+    /// The symbol of the definition a program's own files find first for a
+    /// name bound when it starts, and the file it is in. A definition that
+    /// gave way to the late file's is still there, under the name
+    /// `ir-program bind --undefine` and `native-undefine` leave it.
+    fn first_definition(&self, program: &Program, name: u32, variant: &dyn Fn(usize) -> usize) -> Option<(usize, String)> {
+        let unit = *program.scope.order.iter().find(|unit| Some(**unit) != self.late && self.units[**unit].exports.contains(&name))?;
+        let implementation = self.units[unit].aliases.get(&name).copied().unwrap_or(name);
+        let own = if self.sigs[program.sigs[&unit]].undefine.contains(&implementation) { "own." } else { "" };
+        Some((unit, format!("nxu{}_{own}{}", variant(unit), self.names.text[implementation as usize])))
     }
 
     fn sig(&mut self, sig: Sig) -> usize {
@@ -320,7 +461,7 @@ impl Binder {
         if let Some(module) = self.modules.get(&unit) {
             return Ok(module.clone());
         }
-        let module = if self.units[unit].opaque {
+        let module = if self.units[unit].opaque || Some(unit) == self.late {
             ir::Module::default()
         } else {
             ir::Module::parse(&ir::disassemble(&format!("{}/module.bc", self.units[unit].dir))?)
@@ -347,7 +488,7 @@ impl Binder {
 
     fn program(&mut self, exe: usize, candidates: &[usize]) -> Result<Program, String> {
         let libraries = self.libraries(exe, &HashSet::new())?;
-        let mut order = vec![exe];
+        let mut order: Vec<usize> = self.late.into_iter().chain([exe]).collect();
         order.extend(&libraries);
         let dlopen = self.names.id("dlopen");
         let dl = order.iter().any(|u| self.units[*u].undef.iter().any(|(n, _)| *n == dlopen));
@@ -587,6 +728,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         by_path,
         libc,
         dl,
+        late: None,
         allocator,
         unwinder,
         sigs: Vec::new(),
@@ -603,25 +745,47 @@ pub fn main(args: &[String]) -> Result<(), String> {
     executables.sort_by(|a, b| binder.units[*a].path.cmp(&binder.units[*b].path));
     let mut index = String::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut programs = Vec::new();
     let mut errors = Vec::new();
-    for exe in executables {
-        let entry = binder.units[exe].entry.clone().unwrap();
-        writeln!(index, "{}\t{entry}", binder.units[exe].path).unwrap();
-        if binder.units[exe].opaque {
-            errors.push(format!("{} carries no bitcode", binder.units[exe].path));
-            continue;
+    executables.retain(|exe| {
+        let entry = binder.units[*exe].entry.clone().unwrap();
+        writeln!(index, "{}\t{entry}", binder.units[*exe].path).unwrap();
+        if binder.units[*exe].opaque {
+            errors.push(format!("{} carries no bitcode", binder.units[*exe].path));
+            return false;
         }
-        if !seen.insert(entry) {
-            continue;
+        seen.insert(entry)
+    });
+    let bind_all = |binder: &mut Binder, errors: &mut Vec<String>| -> Vec<Program> {
+        (binder.sigs, binder.sig_ids, binder.order_dependent) = Default::default();
+        let mut programs = Vec::new();
+        for exe in &executables {
+            match binder.program(*exe, &candidates) {
+                Ok(program) => programs.push(program),
+                Err(e) => errors.push(e),
+            }
         }
-        match binder.program(exe, &candidates) {
-            Ok(program) => programs.push(program),
-            Err(e) => errors.push(e),
-        }
-    }
+        programs
+    };
+    let mut programs = bind_all(&mut binder, &mut errors);
     if !errors.is_empty() {
         return Err(format!("these cannot be linked into the image:\n  {}", errors.join("\n  ")));
+    }
+    // Bound once to see which names bind differently from program to
+    // program; then again with the file that holds those in front.
+    let late = binder.late_names(&programs);
+    if !late.is_empty() {
+        let mut unit = Unit { dir: format!("{out}/late"), path: "the names bound when a process starts".to_string(), ..Unit::default() };
+        for (name, what) in &late {
+            unit.defs.insert(*name, if *what == What::Function { "func" } else { "glob" }.to_string());
+            unit.exports.insert(*name);
+        }
+        unit.defs.insert(binder.names.id("nxm_late"), "glob".to_string());
+        binder.late = Some(binder.units.len());
+        binder.units.push(unit);
+        programs = bind_all(&mut binder, &mut errors);
+        if !errors.is_empty() {
+            return Err(format!("these cannot be linked into the image:\n  {}", errors.join("\n  ")));
+        }
     }
 
     // Variants. Two uses of a file are the same variant when its names
@@ -863,8 +1027,47 @@ pub fn main(args: &[String]) -> Result<(), String> {
             writeln!(h, "#define NXM_DL_NAMES{table}").unwrap();
             plugins += program.plugins.len();
         }
+        // The names bound now: for each, the definition this program's
+        // own files find first.
+        if let Some(unit) = binder.late {
+            let (mut code, mut data) = (String::new(), String::new());
+            for (slot, (name, what)) in late.iter().enumerate() {
+                let Some((definer, symbol)) = binder.first_definition(program, *name, &v) else { continue };
+                match what {
+                    What::Function => write!(code, " C({slot}, \"{symbol}\")").unwrap(),
+                    What::Object { .. } => {
+                        let Some(What::Object { size, .. }) = binder.what(definer, *name) else { unreachable!() };
+                        write!(data, " D({slot}, \"nxu{}_{}\", \"{symbol}\", {size})", v(unit), binder.names.text[*name as usize]).unwrap()
+                    }
+                }
+            }
+            writeln!(h, "#define NXM_LATE nxu{}_nxm_late", v(unit)).unwrap();
+            writeln!(h, "#define NXM_LATE_CODE{code}").unwrap();
+            writeln!(h, "#define NXM_LATE_DATA{data}").unwrap();
+        }
         write(format!("{dir}/program.h"), &h)?;
         writeln!(starts, "{entry}\t{p}").unwrap();
+    }
+    if let Some(unit) = binder.late {
+        let dir = &binder.units[unit].dir;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+        // A function is a jump through its pointer, which leaves the
+        // arguments where the caller put them; an object is the room for
+        // it. (Each under a name of C's own: the real one may be none.)
+        let mut c = format!("/* The names bound when a process starts (nixamura source-bind). */\nvoid *nxm_late[{}];\n", late.len());
+        c.push_str("#define C(slot, name) \\\n\t__attribute__((naked)) void nxm_c##slot(void) __asm__(name); \\\n\tvoid nxm_c##slot(void) { __asm__(\"jmpq *%P0(%%rip)\" : : \"i\"(&nxm_late[slot])); }\n");
+        c.push_str("#define D(slot, name, size, align) \\\n\tchar nxm_d##slot[size] __asm__(name) __attribute__((aligned(align)));\n");
+        for (slot, (name, what)) in late.iter().enumerate() {
+            let name = &binder.names.text[*name as usize];
+            match what {
+                What::Function => writeln!(c, "C({slot}, \"{name}\")").unwrap(),
+                What::Object { size, align, .. } => writeln!(c, "D({slot}, \"{name}\", {size}, {})", 1u64 << align).unwrap(),
+            }
+        }
+        write(format!("{dir}/late.c"), &c)?;
+        write(format!("{dir}/path"), &format!("{}\n", binder.units[unit].path))?;
+        let functions = late.iter().filter(|(_, what)| *what == What::Function).count();
+        eprintln!("source-bind: {} names are bound when a process starts: {functions} functions, {} objects", late.len(), late.len() - functions);
     }
     let libraries: BTreeSet<usize> = binder.order_dependent.iter().map(|(_, library)| *library).collect();
     for library in libraries {
@@ -914,4 +1117,91 @@ pub fn main(args: &[String]) -> Result<(), String> {
         plugins
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(root: &std::path::Path, dir: &str, files: &[(&str, &str)]) -> String {
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir.to_str().unwrap().to_string()
+    }
+
+    /// Two programs use one library. The first has a getenv and a hook of
+    /// its own, which the library and the C library then use; the second
+    /// leaves both to the C library.
+    #[test]
+    fn a_name_that_binds_differently_in_two_programs_is_bound_when_a_process_starts() {
+        let root = std::env::temp_dir().join(format!("nixamura-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let libc = unit(&root, "libc", &[
+            ("path", "libc\n"),
+            ("defs", "__cxa_atexit N native\n__libc_start_main N native\ngetenv N native\nhook N native\n"),
+            ("exports", "__cxa_atexit\n__libc_start_main\ngetenv\nhook\n"),
+            ("preempt", "hook\n"),
+            ("types", "__cxa_atexit F\n__libc_start_main F\ngetenv F\nhook O 8 3 10/libc\n"),
+        ]);
+        let dl = unit(&root, "dl", &[("path", "dl\n"), ("defs", "dlopen M func\n"), ("exports", "dlopen\n")]);
+        let library = unit(&root, "a", &[
+            ("path", "/lib/liba.so\n"),
+            ("defs", "a M func\n"),
+            ("exports", "a\n"),
+            ("undef", "U getenv\nU hook\n"),
+            ("types", "a F\n"),
+        ]);
+        let one = unit(&root, "one", &[
+            ("path", "/bin/one\n"),
+            ("entry", "nxm_e1\n"),
+            ("needed", "/lib/liba.so\n"),
+            ("defs", "getenv M func\nhook M glob\nmain M func\n"),
+            ("exports", "getenv\nhook\nmain\n"),
+            ("undef", "U a\n"),
+            ("types", "getenv F\nhook O 8 4 20\nmain F\n"),
+        ]);
+        let two = unit(&root, "two", &[
+            ("path", "/bin/two\n"),
+            ("entry", "nxm_e2\n"),
+            ("needed", "/lib/liba.so\n"),
+            ("defs", "main M func\n"),
+            ("exports", "main\n"),
+            ("undef", "U a\n"),
+            ("types", "main F\n"),
+        ]);
+        let file = |name: &str, text: String| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let out = root.join("out").to_str().unwrap().to_string();
+        let args: Vec<String> = ["--units", &file("units", format!("{library}\n{one}\n{two}\n")), "--libc", &libc, "--dl", &dl, "--plugins", &file("plugins", String::new()), "--out", &out]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        main(&args).unwrap();
+        let read = |path: &str| std::fs::read_to_string(format!("{out}/{path}")).unwrap();
+        // One copy of each file: the late file, the first program, the
+        // library, the C library, the second program.
+        assert_eq!(std::fs::read_dir(format!("{out}/v")).unwrap().count(), 5);
+        let late = read("late/late.c");
+        assert!(late.contains("C(0, \"getenv\")\n") && late.contains("D(1, \"hook\", 8, 16)\n"), "{late}");
+        // Everyone takes both from the late file, the first program its
+        // own hook included, and the C library's hook gives way for good.
+        assert!(read("v/2/map").contains("getenv nxu0_getenv\n") && read("v/2/map").contains("hook nxu0_hook\n"));
+        assert_eq!(read("v/1/undefine"), "glob hook\n");
+        assert!(read("v/1/map").contains("getenv nxu1_getenv\n") && read("v/1/map").contains("hook nxu0_hook\n"));
+        assert_eq!(read("v/3/undefine"), "native hook\n");
+        // And each program says where they come from in it.
+        let (first, second) = (read("p/0/program.h"), read("p/1/program.h"));
+        assert!(first.contains("#define NXM_LATE nxu0_nxm_late\n"));
+        assert!(first.contains("#define NXM_LATE_CODE C(0, \"nxu1_getenv\")\n"), "{first}");
+        assert!(first.contains("#define NXM_LATE_DATA D(1, \"nxu0_hook\", \"nxu1_own.hook\", 8)\n"), "{first}");
+        assert!(second.contains("#define NXM_LATE_CODE C(0, \"nxu3_getenv\")\n"), "{second}");
+        assert!(second.contains("#define NXM_LATE_DATA D(1, \"nxu0_hook\", \"nxu3_own.hook\", 8)\n"), "{second}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

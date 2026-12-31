@@ -173,12 +173,13 @@ variant_one() {
     grep -v ' 0$' "$v/map" > "$v/redefine" || true
     # A definition in machine code that another file's takes the place of
     # (glibc's error_message_count, where a program brings its own error())
-    # becomes a reference, which the new name then binds.
+    # becomes a reference, which the new name then binds; the definition
+    # keeps the name bitcode's would.
     awk '$1 == "native" { print $2 }' "$v/undefine" > "$v/undefine.native"
     if [ -s "$v/undefine.native" ]; then
       cp "$unit/native.o" "$v/native.own.o"
       chmod u+w "$v/native.own.o"
-      nixamura native-undefine "$v/native.own.o" "$v/undefine.native"
+      nixamura native-undefine "$v/native.own.o" "$v/undefine.native" "nxu${n}_own."
       llvm-objcopy --redefine-syms="$v/redefine" "$v/native.own.o" "$v/native.o"
     else
       llvm-objcopy --redefine-syms="$v/redefine" "$unit/native.o" "$v/native.o"
@@ -194,6 +195,12 @@ start_one() {
   llvm-dis -o - "$1/start.raw.bc" | nixamura ir-program prepare 2> /dev/null | llvm-as -o "$1/start.bc"
 }
 export -f variant_one start_one
+# The file of names bound when a process starts, where the binder made one,
+# is compiled as the start code is.
+if [ -e "$work/bind/late/late.c" ]; then
+  clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -c "$work/bind/late/late.c" -o "$work/bind/late/late.raw.bc"
+  llvm-dis -o - "$work/bind/late/late.raw.bc" | nixamura ir-program prepare 2> /dev/null | llvm-as -o "$work/bind/late/module.bc"
+fi
 ls -d "$work"/bind/v/* | xargs -P "$jobs" -n 1 bash -c 'set -euo pipefail; variant_one "$0"' || die "some files could not be given their names"
 ls -d "$work"/bind/p/* | xargs -P "$jobs" -n 1 bash -c 'set -euo pipefail; start_one "$0"' || die "some start modules could not be compiled"
 

@@ -28,6 +28,8 @@
 #   aliases   "name function" where a default symbol version stands for one
 #   preempt   exported names it reaches through the loader itself, so that
 #             another file's definition can take their place
+#   types     what each exported name is (typed, below), for a file that
+#             has a dynamic symbol table
 #   needed    the libraries it names, as files; runpath, where it looks
 #   entry     for an executable, the symbol its start code gets
 #   sites     the call-site entries its module names (nixamura ir-sites)
@@ -111,6 +113,30 @@ printf '%s\n' "$name" > "$out/path"
 
 names() { awk '{ print $NF }' | sed 's/@.*//' | sort -u; }
 dynamic() { llvm-readelf -d "$1" | sed -n "s/.*($2).*\[\(.*\)\]/\1/p"; }
+# What each name a file exports is, as its dynamic symbol table has it:
+# `<name> F`, a function, or `<name> O <size> <n> <where>`, an object of
+# that many bytes at an address (<where>, with $2 after it to tell files
+# apart) that is a multiple of 2^n (n at most 12), so that its alignment
+# is no more than that. A name the table has as anything
+# else, or as two things (glibc's memcpy: a function in an old version and
+# chosen when the program starts in the current one), is left out.
+typed() {
+  llvm-readelf --dyn-syms --wide "$1" 2> /dev/null | awk -v tag="${2:-}" '
+    $7 == "UND" || NF < 8 || $1 !~ /^[0-9]+:$/ { next }
+    {
+      name = $8; sub(/@.*/, "", name); is = "?"
+      if ($4 == "FUNC") is = "F"
+      if ($4 == "OBJECT" && $3 ~ /^[1-9][0-9]*$/) {
+        n = 0; at = $2
+        while (n < 12 && at ~ /0$/) { n += 4; at = substr(at, 1, length(at) - 1) }
+        if (n < 12 && at != "") n += substr("010201030102010", index("123456789abcdef", tolower(substr(at, length(at)))), 1)
+        is = "O " $3 " " n " " $2 tag
+      }
+      if (name in what && what[name] != is) is = "?"
+      what[name] = is
+    }
+    END { for (name in what) if (what[name] != "?") print name, what[name] }' | sort
+}
 # The names a shared object's own code reaches through the loader.
 preemptible() {
   llvm-readelf -r --wide "$1" 2> /dev/null | awk 'NF >= 5 && $3 ~ /^R_/ { print $5 }' | sed 's/@.*//' | sort -u \
@@ -178,6 +204,7 @@ case "$kind" in
       printf '%s\n' "$found" >> "$out/needed"
     done < <(dynamic "$file" NEEDED)
     llvm-nm -D --defined-only "$file" 2> /dev/null | names > "$work/dynsym"
+    typed "$file" > "$out/types"
     text=$(llvm-readelf -S --wide "$file" | awk '$2 == ".text" { print $6 }' | sed 's/^0*//')
     if ! llvm-objcopy --dump-section ".nxm_bitcode=$work/unit.bc" "$file" /dev/null 2> /dev/null || [ ! -s "$work/unit.bc" ]; then
       :
@@ -357,6 +384,9 @@ case "$kind" in
     while IFS= read -r one; do
       preemptible "$one"
     done < <(tr ':' '\n' <<< "$shared") > "$out/preempt"
+    while IFS= read -r one; do
+      typed "$one" "/${one##*/}"
+    done < <(tr ':' '\n' <<< "$shared") | sort -u > "$out/types"
     ;;
   module)
     cp "$module" "$work/unit.bc"
