@@ -51,4 +51,13 @@ ready=$(grep -n 'nixamura: postgresql ready' "$console" | cut -d: -f1)
 perl=$(sql residual "create extension plperl; create function nxm_join(text, int) returns text as 'return join(q{-}, (\$_[0]) x \$_[1]);' language plperl; select nxm_join('ab', 3)" | tail -1)
 [ "$perl" = ab-ab-ab ] || fail "PL/Perl: expected ab-ab-ab, got '$perl'"
 
+# With JIT set: the server compiles a query with LLVM, which it loads as a
+# plugin.
+if [ -n "${JIT:-}" ]; then
+  [ "$(sql residual 'select pg_jit_available()' | tail -1)" = t ] || fail "JIT is not available"
+  plan=$(sql residual "set jit_above_cost = 0; explain (analyze) select sum(x) from generate_series(1, 1000) as g(x)")
+  grep -q '^JIT:' <<< "$plan" || fail "the query was not compiled: $plan"
+  echo "PASS: a query was compiled by the JIT ($(grep -A1 '^JIT:' <<< "$plan" | tail -1 | xargs))"
+fi
+
 echo "PASS: stock PostgreSQL module answered after ${took}s (notify readiness, then postgresql-setup created the database; PL/Perl ran a function)"

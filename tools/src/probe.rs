@@ -15,6 +15,7 @@
 //!   mqtt                MQTT CONNECT, expect CONNACK
 //!   ntp                 an NTP reply over UDP
 //!   smb                 SMB2 NEGOTIATE, expect the server's dialect
+//!   tls                 a TLS ClientHello, expect a TLS record back
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
@@ -105,6 +106,26 @@ fn run(host: &str, port: u16, probe: &str) -> std::io::Result<Result<String, Str
             // The same header back, status 0, and the dialect it chose.
             if data.len() >= 74 && data[4..8] == [0xfe, b'S', b'M', b'B'] && data[12..16] == [0; 4] {
                 Ok(format!("SMB dialect {:x}.{:x}.{:x}", data[73], data[72] >> 4, data[72] & 15))
+            } else {
+                Err(format!("{:02x?}", &data[..data.len().min(20)]))
+            }
+        }
+        "tls" => {
+            // TLS 1.2, four common suites, no extensions. A server that
+            // wants more answers with an alert, which is a TLS record too.
+            let mut hello = vec![3, 3];
+            hello.extend_from_slice(&[0x4e; 32]);
+            hello.extend_from_slice(&[0, 0, 8, 0xc0, 0x2f, 0xc0, 0x30, 0x00, 0x9c, 0x00, 0x2f, 1, 0]);
+            let mut record = vec![0x16, 3, 1, 0, hello.len() as u8 + 4, 1, 0, 0, hello.len() as u8];
+            record.extend_from_slice(&hello);
+            let data = tcp(host, port, &record, 5)?;
+            let kind = match data.first() {
+                Some(0x16) => "handshake",
+                Some(0x15) => "alert",
+                _ => "",
+            };
+            if !kind.is_empty() && data.len() >= 5 && data[1] == 3 {
+                Ok(format!("TLS {kind} record, version 3.{}", data[2]))
             } else {
                 Err(format!("{:02x?}", &data[..data.len().min(20)]))
             }

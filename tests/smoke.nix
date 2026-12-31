@@ -215,6 +215,15 @@
     probe = "http:/";
   };
 
+  murmur = {
+    stock = [ "murmur" ];
+    module = {
+      services.murmur.enable = true;
+    };
+    port = 64738;
+    probe = "tls";
+  };
+
   transmission = {
     stock = [ "transmission_4" ];
     module =

@@ -181,6 +181,26 @@ let
       inSourceForm
       onGlibc
     ]).config.system.build.nixamura;
+  # With its JIT, which is LLVM: nixpkgs' own build of the server, carried.
+  postgresqlStockJit =
+    (evalNixos [
+      ./tests/postgresql.nix
+      {
+        nixamura.sourceLibc = "gnu";
+        nixamura.machineCodePrograms = true;
+        nixamura.stockPackages = [
+          "postgresql"
+          "postgresql_17"
+        ];
+        nixamura.assume = [
+          "ring0"
+          "build-platform-paths"
+          "machine-code-programs"
+          "dlopen-order"
+        ];
+        services.postgresql.enableJIT = true;
+      }
+    ]).config.system.build.nixamura;
 
   # Stock modules for the smoke corpus. Each is evaluated twice: once to
   # learn which assumptions it needs, then with all of them acknowledged.
@@ -490,6 +510,12 @@ in
         pkgs.postgresql
       ];
     } "bash ${./tests/postgresql-test.sh} ${postgresqlSourceGnu.image}/bzImage | tee $out";
+    postgresql-jit = pkgs.runCommand "nixamura-postgresql-stock-jit-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.postgresql
+      ];
+    } "JIT=1 bash ${./tests/postgresql-test.sh} ${postgresqlStockJit.image}/bzImage | tee $out";
   };
 
   checks = {
