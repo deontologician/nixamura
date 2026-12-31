@@ -288,8 +288,7 @@ What went wrong on the way, and what is still open:
   still in use. The set now builds them a second time with its own shell
   before using them, which changes every glibc package, so the twelve
   modules and the shell check are being run again, with FRR first.
-- **FRR then failed three more ways. Two are fixed; the third is a limit
-  of the design.**
+- **FRR then failed three more ways, each fixed, and now boots.**
   - Each of its programs and libraries carries the same assembly, which
     defines a label (`_frr_xref_note`) only the assembly uses. Such a
     label was not made unique to its file, and two files linked into one
@@ -321,9 +320,13 @@ What went wrong on the way, and what is still open:
     Every definition of such a name stays under a name of its own, and
     each program's start code points the slots at the definitions its
     own files find first and copies in what those objects start as. FRR's
-    closure then has 667 copies (13 such names). The shell check's
-    closure has 37 copies of 36 files with it (67 names; the same closure
-    on glibc had 67 copies of 34 files without).
+    closure then has 667 copies (13 such names), links, and boots:
+    watchfrr starts zebra, mgmtd, bgpd and staticd, and zebra answers on
+    its terminal port 14 seconds after QEMU starts (`smoke-source-gnu-linked.frr`,
+    zebra linked into the kernel, the other 651 copies compiled apart).
+    The shell check's closure has 37 copies of 36 files with it (67
+    names; the same closure on glibc had 67 copies of 34 files without),
+    and passes as `checks.source-shell-late`.
   - What it costs: a call of such a name is a jump through memory that
     the kernel's link cannot inline, and where two definitions of an
     object differ in size the storage is the larger. A name is left as

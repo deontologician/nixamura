@@ -127,7 +127,8 @@
       ];
     };
     port = 2601;
-    probe = "banner:FRRouting";
+    # With no password set zebra says so on its terminal port and hangs up.
+    probe = "banner:Vty password is not set";
   };
   knot = {
     module = {
