@@ -333,11 +333,17 @@ What went wrong on the way, and what is still open:
     it was, with a copy per way, where some program leaves it unbound,
     where a definition is chosen when the program starts (glibc's
     `memcpy`), or where an object has two names.
-- **The two tools fixes change the tools every image is built with**, so
-  the musl results above are on the tools as they were before. A scan of
-  every file the musl set has built (5,580) found none with a label of
-  the first kind and none whose assembly mentions an internal name, so
-  their projections should be unchanged; they have not been rebuilt.
+- **These changes are to the tools every image is built with**, so the
+  musl results above are on the tools as they were before. What the
+  changes do to an image that does not set `lateBinding` was checked
+  two ways. A scan of every file the musl set has built (5,580) found
+  none that either label fix touches. And the shell check's closure,
+  projected with the tools before and after late binding, comes out the
+  same in every file but for one source-line number in the start code's
+  metadata; without the option the binder writes the same bytes as
+  before for FRR's closure. `checks.source-shell-late` and FRR are built
+  and booted on the current tools; the other musl images have not been
+  rebuilt.
 - Not rerun on this tree: the compiled-script variants (`compileScripts`
   and the options that build on it), and the 27 further modules that were
   only compiled and projected on glibc.
