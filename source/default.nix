@@ -80,7 +80,7 @@ let
         cat >> $out/bin/${name} <<'NXM_EOF'
         libc_include=${libcInclude}
         NXM_EOF
-        cat ${./cc-libc-first.sh} >> $out/bin/${name}
+        cat ${./cc-libc-first.sh} ${./cc-werror.sh} >> $out/bin/${name}
       ''
       + ''
         cat ${./cc.sh} >> $out/bin/${name}
@@ -332,6 +332,10 @@ let
               # yes: unbound then called pthread_set_name_np, which glibc
               # does not have.
               ++ lib.optionals nativeSet [
+                # libc++ refuses a program's own specialization of a
+                # standard trait, which libstdc++ lets pass in silence
+                # (fmt 9's tests specialize std::is_floating_point).
+                "-Wno-error=invalid-specialization"
                 # Not std::unexpected(), the function: C++23 has a class
                 # template of that name and libstdc++ drops the function
                 # there, where libc++ would keep both (ngtcp2's examples

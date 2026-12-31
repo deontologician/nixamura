@@ -224,8 +224,9 @@
     probe = "tls";
   };
 
+  # (From source on glibc since the set's rule for -Werror; on musl it has
+  # not been tried.)
   transmission = {
-    stock = [ "transmission_4" ];
     module =
       { pkgs, ... }:
       {

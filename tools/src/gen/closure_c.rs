@@ -51,6 +51,12 @@ pub fn emit_closure_c(facts: &Facts, services: &[Service]) -> String {
     w!(out, "\tnxm_mount(\"devtmpfs\", \"/dev\", \"devtmpfs\", MS_NOSUID);");
     w!(out, "\tnxm_mount(\"proc\", \"/proc\", \"proc\", MS_NOSUID | MS_NODEV | MS_NOEXEC);");
     w!(out, "\tnxm_mount(\"sysfs\", \"/sys\", \"sysfs\", MS_NOSUID | MS_NODEV | MS_NOEXEC);");
+    // The links systemd makes in /dev on NixOS: a script's /dev/stdin
+    // (transmission's pre-start pipes its settings to `install /dev/stdin`).
+    w!(out, "\tnxm_symlink(\"/proc/self/fd\", \"/dev/fd\");");
+    w!(out, "\tnxm_symlink(\"/proc/self/fd/0\", \"/dev/stdin\");");
+    w!(out, "\tnxm_symlink(\"/proc/self/fd/1\", \"/dev/stdout\");");
+    w!(out, "\tnxm_symlink(\"/proc/self/fd/2\", \"/dev/stderr\");");
     w!(out, "\tnxm_mkdir(\"/dev/pts\", 0755);");
     w!(out, "\tnxm_mount(\"devpts\", \"/dev/pts\", \"devpts\", MS_NOSUID | MS_NOEXEC);");
     w!(out, "\tnxm_mkdir(\"/dev/shm\", 01777);");

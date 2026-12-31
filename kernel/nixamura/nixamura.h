@@ -86,6 +86,14 @@ static inline void __init nxm_mkdir(const char *path, umode_t mode)
 	init_chmod(path, mode);
 }
 
+static inline void __init nxm_symlink(const char *target, const char *path)
+{
+	int err = init_symlink(target, path);
+
+	if (err)
+		panic("nixamura: link %s failed (%d)", path, err);
+}
+
 /*
  * Mount a disk on a directory of the image. The filesystem's root takes the
  * owner and mode of the directory it covers, so a disk formatted by anyone

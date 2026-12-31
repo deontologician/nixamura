@@ -9,6 +9,10 @@
 # silence. -Wno-error after the package's flags takes the plain -Werror
 # back and leaves every -Werror=<name> the package gave as it is.
 #
+# (With the rule libutp and zeroc-ice build, and transmission with them.
+# rspamd and murmur then stop elsewhere, in code this compiler refuses
+# whatever the flags.)
+#
 # What stays an error is what a build's probes use -Werror to ask: whether
 # this compiler knows a flag, an option or an attribute at all.
 werror_back=(
