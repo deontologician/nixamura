@@ -196,6 +196,25 @@
       '';
     };
 
+    lateBinding = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        A file of the closure is in the image once for each way its
+        names are bound: where one program has a getenv of its own and
+        another uses the C library's, every library both use is there
+        twice, each bound for its program. In a closure of many programs
+        that multiplies (FRR's 514 files come to 5,482 copies). With this
+        set, a name that binds differently from program to program is
+        bound when a process starts instead: a function is called
+        through a pointer, an object lives in one place, and each
+        program's start code fills them in from the definition its own
+        files would find first. Files then differ only where a name
+        cannot be bound that way. The calls of those names are no longer
+        direct, and the kernel's link cannot inline them.
+      '';
+    };
+
     linkedPrograms = lib.mkOption {
       type = lib.types.nullOr (lib.types.listOf lib.types.str);
       default = null;

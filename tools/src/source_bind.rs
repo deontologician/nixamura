@@ -1,7 +1,7 @@
 //! source-bind: the dynamic loader's work, done once when the image is built.
 //!
 //!   nixamura source-bind --units <file> --libc <dir> --dl <dir>
-//!       [--allocator <file>] --plugins <file> --out <dir>
+//!       [--allocator <file>] [--late 1] --plugins <file> --out <dir>
 //!
 //! Each file of a source-form closure was projected once (source/unit.sh):
 //! `--units` lists the directories. A program is such a file with an entry.
@@ -14,18 +14,23 @@
 //! reference is weak.
 //!
 //! One copy of a file serves every program in which all its names bind the
-//! same way. A name that binds one way in one program and another way in
-//! the next is not known when the image is built, only when a process
-//! starts, and that is when it is bound: every file takes it from one
-//! file made here (`late`), which has a jump through a pointer for a
-//! function and the storage for an object, and each program's start code
-//! fills in the pointers and the objects' first contents from the
-//! definition its search order finds first. What a loader does for every
-//! name is done here for these. Where a name cannot be bound that way (it
-//! is neither a plain function nor an object of known size wherever it is
-//! defined, or some program leaves it unbound), the files that take it
-//! have a variant for each way it binds, as a file does for each set of
-//! libraries it is used with. Out come
+//! same way. Where they do not (one program has a getenv of its own,
+//! another does not), the file has a variant per way: each program's code
+//! is then bound for that program alone, and the image holds a copy of the
+//! file for each. That multiplies in a closure of many programs.
+//!
+//! With `--late` a name that binds one way in one program and another way
+//! in the next is taken for what it is, not known when the image is built,
+//! only when a process starts, and that is when it is bound: every file
+//! takes it from one file made here (`late`), which has a jump through a
+//! pointer for a function and the storage for an object, and each
+//! program's start code fills in the pointers and the objects' first
+//! contents from the definition its search order finds first. What a
+//! loader does for every name is done here for these. Where a name cannot
+//! be bound that way (it is neither a plain function nor an object of
+//! known size wherever it is defined, or some program leaves it unbound),
+//! the files that take it still have a variant for each way it binds. Out
+//! come
 //!
 //!   v/<n>/unit       the directory of the file variant <n> is of
 //!   v/<n>/map        `<name> <new name>` for every name it defines or needs:
@@ -658,7 +663,7 @@ impl Binder {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] [--unwinder <file>] [--linked <file>] --plugins <file> --out <dir>";
+    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] [--unwinder <file>] [--linked <file>] [--late 1] --plugins <file> --out <dir>";
     let mut opt: HashMap<&str, &str> = HashMap::new();
     for pair in args.chunks(2) {
         match pair {
@@ -772,7 +777,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     // Bound once to see which names bind differently from program to
     // program; then again with the file that holds those in front.
-    let late = binder.late_names(&programs);
+    let late = if opt.contains_key("--late") { binder.late_names(&programs) } else { Vec::new() };
     if !late.is_empty() {
         let mut unit = Unit { dir: format!("{out}/late"), path: "the names bound when a process starts".to_string(), ..Unit::default() };
         for (name, what) in &late {
@@ -1178,7 +1183,7 @@ mod tests {
             path.to_str().unwrap().to_string()
         };
         let out = root.join("out").to_str().unwrap().to_string();
-        let args: Vec<String> = ["--units", &file("units", format!("{library}\n{one}\n{two}\n")), "--libc", &libc, "--dl", &dl, "--plugins", &file("plugins", String::new()), "--out", &out]
+        let args: Vec<String> = ["--units", &file("units", format!("{library}\n{one}\n{two}\n")), "--libc", &libc, "--dl", &dl, "--late", "1", "--plugins", &file("plugins", String::new()), "--out", &out]
             .iter()
             .map(|s| s.to_string())
             .collect();

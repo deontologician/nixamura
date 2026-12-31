@@ -118,6 +118,8 @@
   frr = {
     linked = { pkgs, ... }: [ "${pkgs.frr}/libexec/frr/zebra" ];
     module = {
+      # 137 programs, which bind the C library 27 ways.
+      nixamura.lateBinding = true;
       services.frr.bgpd.enable = true;
       services.frr.zebra.options = [
         "-A 0.0.0.0"

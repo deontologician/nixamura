@@ -194,6 +194,7 @@ rec {
         export JOBS=$NIX_BUILD_CORES
         ${lib.optionalString config.nixamura.separatePlugins "export SEPARATE=1"}
         ${lib.optionalString config.nixamura.machineCodePrograms "export CARRY=1"}
+        ${lib.optionalString config.nixamura.lateBinding "export LATE=1"}
         ${lib.optionalString (config.nixamura.linkedPrograms != null) "export LINKED=${pkgs.writeText "nixamura-linked-programs" (lib.concatLines config.nixamura.linkedPrograms)}"}
         bash ${../source/project.sh} ${closure}/store-paths $out
       '';

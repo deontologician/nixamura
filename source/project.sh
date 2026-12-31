@@ -157,7 +157,7 @@ if [ -n "${LINKED:-}" ]; then
   xargs -r realpath < "$LINKED" | sort -u > "$work/linked"
 fi
 nixamura source-bind --units "$work/units" --libc "$work/libc" --dl "$work/dl" \
-  ${ALLOCATOR:+--allocator "$(realpath "$ALLOCATOR")"} ${LINKED:+--linked "$work/linked"} --plugins "$work/plugins" --out "$work/bind"
+  ${ALLOCATOR:+--allocator "$(realpath "$ALLOCATOR")"} ${LINKED:+--linked "$work/linked"} ${LATE:+--late 1} --plugins "$work/plugins" --out "$work/bind"
 
 # 3. Each copy of a file with its names; each program's start module.
 variant_one() {
@@ -195,8 +195,8 @@ start_one() {
   llvm-dis -o - "$1/start.raw.bc" | nixamura ir-program prepare 2> /dev/null | llvm-as -o "$1/start.bc"
 }
 export -f variant_one start_one
-# The file of names bound when a process starts, where the binder made one,
-# is compiled as the start code is.
+# The file of names bound when a process starts, where the binder made one
+# (LATE, nixamura.lateBinding), is compiled as the start code is.
 if [ -e "$work/bind/late/late.c" ]; then
   clang --target="$TARGET" -O2 -emit-llvm -fno-stack-protector -c "$work/bind/late/late.c" -o "$work/bind/late/late.raw.bc"
   llvm-dis -o - "$work/bind/late/late.raw.bc" | nixamura ir-program prepare 2> /dev/null | llvm-as -o "$work/bind/late/module.bc"

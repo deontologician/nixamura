@@ -85,6 +85,7 @@ let
   sourceShell = (evalNixos [ ./tests/source-shell.nix ]).config.system.build.nixamura;
   # The same in the glibc set.
   sourceShellGnu = (evalNixos [ ./tests/source-shell-gnu.nix ]).config.system.build.nixamura;
+  sourceShellLate = (evalNixos [ ./tests/source-shell.nix { nixamura.lateBinding = true; } ]).config.system.build.nixamura;
   sourceTls = (evalNixos [ ./tests/source-tls.nix ]).config.system.build.nixamura;
   # A linked-in program with store checks compiled in (nixamura.enforce).
   sourceEnforce = (evalNixos [ ./tests/source-enforce.nix ]).config.system.build.nixamura;
@@ -486,6 +487,9 @@ in
     # Stock bash and coreutils, linked into the kernel, run a script.
     source-shell = qemuTest "source-shell" ./tests/source-shell-test.sh "${sourceShell.image}";
     source-shell-gnu = qemuTest "source-shell-gnu" ./tests/source-shell-test.sh "${sourceShellGnu.image}";
+    # The same closure with the names that bash and the other programs
+    # bind differently bound when a process starts.
+    source-shell-late = qemuTest "source-shell-late" ./tests/source-shell-test.sh "${sourceShellLate.image}";
     # Thread-local variables and threads in such a program.
     source-tls = qemuTest "source-tls" ./tests/source-tls-test.sh "${sourceTls.image}";
     # The Firecracker platform on QEMU's microvm machine, which has the same
