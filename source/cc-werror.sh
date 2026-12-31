@@ -15,10 +15,14 @@
 #
 # What stays an error is what a build's probes use -Werror to ask: whether
 # this compiler knows a flag, an option or an attribute at all.
+# (Not -Wunused-command-line-argument: the set's compiler is given
+# link-time arguments on every command, -rtlib and --unwindlib among
+# them, and has that warning off for it. Naming it here turned it back
+# on, and xz's "is -Werror usable" test, the set's first package, said
+# no.)
 werror_back=(
   -Wno-error
   -Werror=unknown-warning-option
-  -Werror=unused-command-line-argument
   -Werror=ignored-optimization-argument
   -Werror=unknown-attributes
   -Werror=ignored-attributes
