@@ -225,12 +225,21 @@ Read this before running one anywhere that matters.
   fail the build or are accepted as a named departure.
 - **Packages.** To be linked into the kernel a package has to build with
   clang in one of the two sets. On glibc that is most of what was tried;
-  rspamd, murmur, transmission, kea and PostgreSQL with JIT do not. Such a
-  package can be named in `nixamura.stockPackages`: it is then nixpkgs'
-  own build, and it and its libraries are files of the image that run as
-  the machine code they are, with nothing of the kernel inlined into
-  them. kea runs that way (its control agent answers 8 seconds after QEMU
-  starts); the other four have not been tried. Go and Rust programs carry
+  rspamd, murmur, kea and PostgreSQL with JIT do not, each for something
+  no compiler flag changes: kea in boost 1.87's `is_signed` (a cast this
+  compiler refuses in a constant expression), rspamd in its bundled fmt,
+  murmur in Qt 5, which takes its GCC profile on Linux and reads GCC's
+  output from the compiler, and PostgreSQL's JIT for wanting LLVM itself
+  in the set. Such a package can be named in `nixamura.stockPackages`: it
+  is then nixpkgs' own build, and it and its libraries are files of the
+  image that run as the machine code they are, with nothing of the kernel
+  inlined into them. kea runs that way (its control agent answers 8
+  seconds after QEMU starts); the other three have not been tried.
+  Packages that stopped only because their own `-Werror` met a warning
+  GCC does not have are built: in the glibc set a plain `-Werror` no
+  longer covers this compiler's own warnings (`source/cc-werror.sh`).
+  transmission compiled, linked and booted that way in a trial; the set
+  rebuilt with the rule has not been run yet. Go and Rust programs carry
   no bitcode and are carried the same way or refused.
 - **Size.** A closure whose programs bind the C library in many different
   ways multiplies into copies, and can outgrow the build machine or the
