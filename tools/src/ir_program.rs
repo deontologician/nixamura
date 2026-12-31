@@ -267,14 +267,28 @@ fn type_end(s: &str) -> Option<usize> {
 /// it after the last code it knows of, which is the part of the image that
 /// is freed once the kernel has started. A section whose bounds the program
 /// asks for is refused before this (section_bounds).
+///
+/// A variable in `.gnu.warning.<name>` is a note to a linker: text it is
+/// to print when something it links refers to <name> (libbsd says so of
+/// its MD5 functions), and then leave out. Nothing is linked against a
+/// library here any more, and the script has no place for that section
+/// either, so the text is a constant like any other.
 pub fn code_in_the_text(ir: &str) -> String {
     const ATTRIBUTE: &str = " section \"";
+    const NOTE: &str = ", section \".gnu.warning.";
     let mut out = String::with_capacity(ir.len());
     for line in ir.split_inclusive('\n') {
-        let at = if line.starts_with("define ") { line.rfind(ATTRIBUTE) } else { None };
+        let at = if line.starts_with("define ") {
+            line.rfind(ATTRIBUTE)
+        } else if line.starts_with('@') {
+            line.rfind(NOTE).map(|at| at + 1)
+        } else {
+            None
+        };
         match at.and_then(|at| line[at + ATTRIBUTE.len()..].find('"').map(|end| (at, at + ATTRIBUTE.len() + end + 1))) {
             Some((at, end)) => {
-                out.push_str(&line[..at]);
+                // (A variable's attribute follows a comma, which goes too.)
+                out.push_str(line[..at].strip_suffix(',').unwrap_or(&line[..at]));
                 out.push_str(&line[end..]);
             }
             None => out.push_str(line),
@@ -1468,6 +1482,8 @@ mod tests {
     fn code_in_a_named_section_goes_to_the_text() {
         let ir = "define weak ptr @_Znwm(i64 %0) #3 section \"__lcxx_override\" comdat {\n@c = global i32 0, section \"OTHER\"\n";
         assert_eq!(code_in_the_text(ir), "define weak ptr @_Znwm(i64 %0) #3 comdat {\n@c = global i32 0, section \"OTHER\"\n");
+        let note = "@w = internal constant [3 x i8] c\"no\\00\", section \".gnu.warning.MD5Init\", align 1\n";
+        assert_eq!(code_in_the_text(note), "@w = internal constant [3 x i8] c\"no\\00\", align 1\n");
     }
 
     #[test]
