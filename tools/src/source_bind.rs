@@ -735,6 +735,38 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
     }
 
+    // And every first cause, with NXM_BIND_WHY set: each name some file
+    // takes from different files in different programs, with how many
+    // files do. The copies of everything else follow from these.
+    if let Ok(only) = std::env::var("NXM_BIND_WHY") {
+        let mut splits: BTreeMap<(String, Vec<String>), BTreeSet<usize>> = BTreeMap::new();
+        // (Set to part of a path, only the files with it in theirs.)
+        for unit in (0..binder.units.len()).filter(|u| only == "1" || binder.units[*u].path.contains(&only)) {
+            let mut targets: HashMap<u32, BTreeSet<Option<usize>>> = HashMap::new();
+            let mut sigs: HashSet<usize> = HashSet::new();
+            for program in &programs {
+                let Some(sig) = program.sigs.get(&unit) else { continue };
+                if !sigs.insert(*sig) {
+                    continue;
+                }
+                for (name, to) in &binder.sigs[*sig].binds {
+                    targets.entry(*name).or_default().insert(to.map(|(u, _)| u));
+                }
+            }
+            for (name, to) in targets.into_iter().filter(|(_, to)| to.len() > 1) {
+                let files = to.iter().map(|u| u.map_or("nothing".to_string(), |u| binder.units[u].path.clone())).collect();
+                splits.entry((binder.names.text[name as usize].clone(), files)).or_default().insert(unit);
+            }
+        }
+        let mut splits: Vec<_> = splits.into_iter().collect();
+        splits.sort_by_key(|(_, units)| std::cmp::Reverse(units.len()));
+        for ((name, files), units) in splits.iter().take(60) {
+            let first = units.iter().next().map_or("", |u| binder.units[*u].path.as_str());
+            eprintln!("source-bind: why: {name} in {} files (first {first}) from: {}", units.len(), files.join(" | "));
+        }
+        eprintln!("source-bind: why: {} such names", splits.len());
+    }
+
     let write = |p: String, data: &str| std::fs::write(&p, data).map_err(|e| format!("{p}: {e}"));
     for (n, (p, unit)) in representative.iter().enumerate() {
         let dir = format!("{out}/v/{n}");

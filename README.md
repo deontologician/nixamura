@@ -283,15 +283,39 @@ What went wrong on the way, and what is still open:
   still in use. The set now builds them a second time with its own shell
   before using them, which changes every glibc package, so the twelve
   modules and the shell check are being run again, with FRR first.
-- **FRR then failed a second way, and the fix is in the tools.** Each of
-  its programs and libraries carries the same assembly, which defines a
-  label (`_frr_xref_note`) that only the assembly uses. Such a label was
-  not made unique to its file, and two files linked into one module
-  collided. It now is. The tools are part of every image's build, so the
-  musl results above are on the tools as they were before this; a scan of
-  every file the musl set has built (5,580) found none with such a label,
-  so their projections should be unchanged, but they have not been
-  rebuilt.
+- **FRR then failed three more ways. Two are fixed; the third is a limit
+  of the design.**
+  - Each of its programs and libraries carries the same assembly, which
+    defines a label (`_frr_xref_note`) only the assembly uses. Such a
+    label was not made unique to its file, and two files linked into one
+    module collided. It now is.
+  - That assembly also asks for the start of the file's `xref_array`
+    section. The name was kept for it, but trimming made it internal
+    again and the kernel's link folded it away, leaving the assembly with
+    a name nothing defined. Names only assembly mentions are now listed as
+    used (`llvm.compiler.used`).
+  - With both fixed FRR projects and links, and the linker then refuses
+    the result: `kernel image bigger than KERNEL_IMAGE_SIZE` (512 MB).
+    The closure's 514 files become 5,482 copies, because a file is copied
+    once for every way its names are bound and here libc is bound 27
+    ways. `NXM_BIND_WHY=1` makes the binder list the causes; they are 262
+    names, chiefly `getenv`/`setenv` (bash exports its own, so every
+    library has a copy for bash and one for the rest), `dlsym` (programs
+    that can `dlopen` get the image's loader), `inet_ntop` (libfrr has its
+    own), and data hooks libc reads from the program
+    (`argp_program_version_hook`, `obstack_alloc_failed_handler`: one
+    libc per program that sets one). The set's middle step adds to it:
+    FRR's closure has two builds each of bash, readline and ncurses.
+  - So FRR does not boot, and neither would any closure with many
+    programs that interpose differently. The remedy is to stop copying a
+    file for a name that varies and bind that name through a small table
+    each process fills in when it starts, which is what a dynamic loader
+    does for every name. That is not built.
+- **The two tools fixes change the tools every image is built with**, so
+  the musl results above are on the tools as they were before. A scan of
+  every file the musl set has built (5,580) found none with a label of
+  the first kind and none whose assembly mentions an internal name, so
+  their projections should be unchanged; they have not been rebuilt.
 - Not rerun on this tree: the compiled-script variants (`compileScripts`
   and the options that build on it), and the 27 further modules that were
   only compiled and projected on glibc.
