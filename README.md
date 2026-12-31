@@ -293,7 +293,12 @@ What went wrong on the way, and what is still open:
   stock bash: those few packages were built while the stock shell was
   still in use. The set now builds them a second time with its own shell
   before using them, which changes every glibc package, so the twelve
-  modules and the shell check are being run again, with FRR first.
+  modules and the shell check are being run again. Passed so far on the
+  rebuilt set and the current tools (2026-12-31): the shell check, FRR,
+  dnsmasq, vsftpd, lighttpd, openssh and unbound. dnsmasq's projection
+  stopped once before its first message, with nothing on stderr, and
+  passed when run again, as has happened a few times before; the script
+  now names the step it stops at.
 - **FRR then failed three more ways, each fixed, and now boots.**
   - Each of its programs and libraries carries the same assembly, which
     defines a label (`_frr_xref_note`) only the assembly uses. Such a
