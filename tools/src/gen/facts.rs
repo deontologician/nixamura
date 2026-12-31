@@ -109,13 +109,16 @@ pub struct Group {
     pub members: Vec<String>,
 }
 
-/// A systemd-tmpfiles directory owned by a service's user.
+/// What a systemd-tmpfiles rule makes: a directory, or with `target` a
+/// link to it.
 #[derive(Deserialize)]
 pub struct Directory {
     pub path: String,
     pub mode: String,
     pub uid: i64,
     pub gid: i64,
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 /// An assumption the configuration acknowledged, for the manifest.

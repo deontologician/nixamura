@@ -936,8 +936,11 @@ let
     }) config.users.groups;
   };
 
-  # systemd-tmpfiles rules that create a directory for one of the carried
-  # services' users. Other rules are part of the system the appliance leaves
+  # systemd-tmpfiles rules that make a directory or a link, for an owner
+  # the configuration declares: what a service finds in place on NixOS
+  # before it starts (samba's /var/lock/samba, through the link /var/lock
+  # that NixOS makes to /run/lock). Rules of any other kind, and rules
+  # whose path is a pattern, are part of the system the appliance leaves
   # behind (assumption "system-options").
   serviceUsers = unique (map (s: s.carried.user.name) services);
   tmpfilesLines =
@@ -948,7 +951,10 @@ let
         lib.concatLists (
           lib.mapAttrsToList (
             path: types:
-            lib.mapAttrsToList (type: r: "${type} ${path} ${r.mode or "-"} ${r.user or "-"} ${r.group or "-"}") types
+            lib.mapAttrsToList (
+              type: r:
+              "${type} ${path} ${r.mode or "-"} ${r.user or "-"} ${r.group or "-"} ${r.age or "-"} ${r.argument or ""}"
+            ) types
           ) paths
         )
       ) config.systemd.tmpfiles.settings
@@ -959,32 +965,48 @@ let
       f = builtins.filter (x: builtins.isString x && x != "") (builtins.split "[ \t]+" line);
       at = i: if builtins.length f > i then builtins.elemAt f i else "-";
       type = lib.head (lib.stringToCharacters (at 0));
-      user = at 3;
-      group = at 4;
+      link = type == "L";
+      # tmpfiles.d allows the path to be quoted.
+      path = strip (
+        lib.removeSuffix "\"" (lib.removePrefix "\"" (lib.removeSuffix "'" (lib.removePrefix "'" (at 1))))
+      );
+      owner =
+        table: name:
+        if name == "-" || name == "root" then
+          0
+        else if builtins.match "[0-9]+" name != null then
+          lib.toInt name
+        else
+          table.${name} or null;
+      uid = owner uids (at 3);
+      gid = owner gids (at 4);
     in
     optional
       (
         f != [ ]
-        && elem type [
-          "d"
-          "D"
-          "v"
-          "q"
-          "Q"
-        ]
-        && elem user serviceUsers
-        && user != "root"
-        && uids ? ${user}
+        && (
+          link
+          || elem type [
+            "d"
+            "D"
+            "v"
+            "q"
+            "Q"
+          ]
+        )
+        && builtins.match ".*[%*?[].*" path == null
+        && lib.hasPrefix "/" path
+        && uid != null
+        && gid != null
+        && (link -> at 6 != "-")
       )
-      {
-        # tmpfiles.d allows the path to be quoted.
-        path = strip (
-          lib.removeSuffix "\"" (lib.removePrefix "\"" (lib.removeSuffix "'" (lib.removePrefix "'" (at 1))))
-        );
-        mode = if at 2 == "-" then "0755" else lib.removePrefix "~" (at 2);
-        uid = uids.${user};
-        gid = if group == "-" then 0 else gids.${group} or 0;
-      }
+      (
+        {
+          inherit path uid gid;
+          mode = if at 2 == "-" then "0755" else lib.removePrefix ":" (lib.removePrefix "~" (at 2));
+        }
+        // lib.optionalAttrs link { target = at 6; }
+      )
   ) tmpfilesLines
   # Home directories NixOS creates at activation (users.users.<name>.createHome)
   # for the carried services' users.
@@ -1066,7 +1088,7 @@ let
       statement =
         "Nothing configured outside those services affects them. /bin/sh, /usr/bin/env, declared "
         + "users and groups, the /etc entries the configuration adds to a bare system or nixamura.etc lists, and tmpfiles "
-        + "directories owned by the services' users are carried, and so is every filesystem on a disk "
+        + "rules that make a directory or a link are carried, and so is every filesystem on a disk "
         + "(fileSystems entries with a /dev device, other than the root); other /etc files, sysctls, other "
         + "tmpfiles rules, mounts that are not on a disk, PAM and security wrappers are not.";
       source = "the rest of the NixOS configuration";

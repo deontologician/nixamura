@@ -273,19 +273,28 @@ pub fn emit_initramfs_list(
         }
     }
 
-    list.comment("systemd.tmpfiles directories owned by the services' users");
+    list.comment("what systemd-tmpfiles rules make: directories and links");
     // Parents before children, whatever order the rules came in: a parent
-    // listed implicitly, for a child, would be root's.
+    // listed implicitly, for a child, would be root's. A directory under a
+    // link (/var/lock/samba, /var/lock being a link to /run/lock) is made
+    // where the link leads when the image is unpacked, and what the link
+    // leads to sorts before it here or is not a rule's.
     let mut directories: Vec<_> = facts.directories.iter().collect();
     directories.sort_by_key(|item| &item.path);
     for item in directories {
         let parts: Vec<&str> = item.path.trim_matches('/').split('/').collect();
         list.parents(&parts)?;
         let path = format!("/{}", parts.join("/"));
-        if list.wanted(&path) {
-            let mode = u32::from_str_radix(&item.mode, 8)
-                .map_err(|_| format!("directory {path}: cannot parse mode {:?}", item.mode))?;
-            list.dir(&path, mode, item.uid, item.gid)?;
+        if !list.wanted(&path) {
+            continue;
+        }
+        match &item.target {
+            Some(target) => list.slink(&path, target)?,
+            None => {
+                let mode = u32::from_str_radix(&item.mode, 8)
+                    .map_err(|_| format!("directory {path}: cannot parse mode {:?}", item.mode))?;
+                list.dir(&path, mode, item.uid, item.gid)?;
+            }
         }
     }
 
