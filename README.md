@@ -348,13 +348,11 @@ What went wrong on the way, and what is still open:
     (Files are counted with the option on, the file made for the image
     included; the copies without it are of two fewer in the shell
     check's closure and one fewer in the others.) The shell check
-    passes with it (`checks.source-shell-late`). FRR
-    booted on the first version of this rule, which looked only at
-    names found in different files and gave it 667 copies: watchfrr
-    starts zebra, mgmtd, bgpd and staticd, and zebra answers on its
-    terminal port 14 seconds after QEMU starts
-    (`smoke-source-gnu-linked.frr`). FRR and Samba on the rule as it is
-    now are being built.
+    passes with it (`checks.source-shell-late`). FRR boots with it:
+    watchfrr starts zebra, mgmtd, bgpd and staticd, and zebra answers on
+    its terminal port (`smoke-source-gnu-linked.frr`, zebra linked into
+    the kernel, the other 532 copies compiled apart). Samba is being
+    built.
   - What it costs: a call of such a name is a jump through memory that
     the kernel's link cannot inline, and where two definitions of an
     object differ in size the storage is the larger. Two files that
