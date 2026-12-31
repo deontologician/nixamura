@@ -43,8 +43,10 @@
 #   sites      the call-site entries the module names (nixamura ir-sites)
 #
 # and a non-zero exit, with the reason, when a program cannot be taken.
-set -euo pipefail
+set -eEuo pipefail
 export LC_ALL=C
+# No step may stop this script without saying which one it was.
+trap 'echo "project: stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 paths=$1
 out=$2
