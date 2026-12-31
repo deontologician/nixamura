@@ -1,7 +1,7 @@
 //! source-bind: the dynamic loader's work, done once when the image is built.
 //!
 //!   nixamura source-bind --units <file> --libc <dir> --dl <dir>
-//!       [--allocator <file>] [--late 1] --plugins <file> --out <dir>
+//!       [--allocator <file>] [--late 1] [--carried 1] --plugins <file> --out <dir>
 //!
 //! Each file of a source-form closure was projected once (source/unit.sh):
 //! `--units` lists the directories. A program is such a file with an entry.
@@ -198,6 +198,9 @@ struct Binder {
     /// The file of names bound when a process starts: first in every
     /// search order, once it is known which names those are.
     late: Option<usize>,
+    /// The closure has programs that stay executable files, and their
+    /// shared objects with them (`--carried`).
+    carried: bool,
     allocator: Option<usize>,
     /// The unwinder a program gets that was not linked against one, where
     /// the C library itself needs one (glibc).
@@ -592,15 +595,25 @@ impl Binder {
                 wanted.push(unit);
             }
             let open = !targets.open.is_empty();
+            let named = wanted.len();
             if open {
                 wanted.extend(candidates);
             }
-            for unit in wanted {
+            for (nth, unit) in wanted.into_iter().enumerate() {
                 if global.contains(&unit) || !tried.insert(unit) {
                     continue;
                 }
+                // A shared object of a program that stays an executable
+                // file is in the closure for that program. One that a
+                // linked-in program names is still asked for below; one
+                // it could only come to by a computed name is not built
+                // in, and opening it fails when the program runs. The same
+                // for one that needs such a library.
                 let mut local = vec![unit];
                 local.extend(self.libraries(unit, &global)?);
+                if self.carried && nth >= named && local.iter().any(|m| self.units[*m].opaque) {
+                    continue;
+                }
                 let mut bound = Vec::new();
                 let mut loadable = true;
                 for member in &local {
@@ -663,7 +676,7 @@ impl Binder {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] [--unwinder <file>] [--linked <file>] [--late 1] --plugins <file> --out <dir>";
+    let usage = "usage: nixamura source-bind --units <file> --libc <dir> --dl <dir> [--allocator <file>] [--unwinder <file>] [--linked <file>] [--late 1] [--carried 1] --plugins <file> --out <dir>";
     let mut opt: HashMap<&str, &str> = HashMap::new();
     for pair in args.chunks(2) {
         match pair {
@@ -734,6 +747,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         libc,
         dl,
         late: None,
+        carried: opt.contains_key("--carried"),
         allocator,
         unwinder,
         sigs: Vec::new(),

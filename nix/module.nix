@@ -181,6 +181,23 @@
       '';
     };
 
+    stockPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "kea" ];
+      description = ''
+        Packages, by their name in nixpkgs, that are taken as nixpkgs
+        builds them and not compiled by the source-form set's compiler.
+        For a package that compiler does not build (kea against this
+        boost, a package with `-Werror` and a warning only clang has).
+        Their programs carry no bitcode, so nothing of them is linked
+        into the kernel: they and the shared objects they load are files
+        of the image, as under `machineCodePrograms`, which has to be set
+        as well. With `sourceLibc = "gnu"` only, where nixpkgs' own set
+        has the same C library as the image.
+      '';
+    };
+
     separatePlugins = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -335,6 +352,17 @@
   # set `import nixpkgs` returns has. In a cross set that makes a module's
   # `nativeBuildInputs = [ pkgs.makeWrapper ]` fail to evaluate (the knot
   # module's wrappers do this). Keep the spliced set through that call.
+  # Applied in every stage of the set; only the last knows the stock set.
+  config.nixpkgs.overlays = lib.optional (config.nixamura.stockPackages != [ ]) (
+    final: prev:
+    if !config.nixamura.machineCodePrograms || config.nixamura.sourceLibc != "gnu" then
+      throw "nixamura: stockPackages needs machineCodePrograms and sourceLibc = \"gnu\": a package nixpkgs built is machine code for nixpkgs' own C library"
+    else if prev ? nixamuraStock then
+      lib.genAttrs config.nixamura.stockPackages (name: prev.nixamuraStock.${name})
+    else
+      { }
+  );
+
   config.nixpkgs.pkgs =
     let
       keep =

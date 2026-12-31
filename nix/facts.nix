@@ -1035,7 +1035,9 @@ let
       + "other than the package set's C and C++ compiler, or a statically linked program) are not "
       + "linked into the kernel image. They stay executable files, run in ring 0 as the machine "
       + "code their package built, and are specialized only as far as the image's set of system "
-      + "calls. The projection's `carried` file lists them.";
+      + "calls. The projection's `carried` file lists them. The shared objects those programs "
+      + "load are files of the image as well; a program that is linked in and opens a shared "
+      + "object by a name it computes cannot open one of those.";
     source = "nixamura.machineCodePrograms; nixamura source-programs";
     guard = "none";
   } ++ [ {

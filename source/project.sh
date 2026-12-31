@@ -157,7 +157,7 @@ if [ -n "${LINKED:-}" ]; then
   xargs -r realpath < "$LINKED" | sort -u > "$work/linked"
 fi
 nixamura source-bind --units "$work/units" --libc "$work/libc" --dl "$work/dl" \
-  ${ALLOCATOR:+--allocator "$(realpath "$ALLOCATOR")"} ${LINKED:+--linked "$work/linked"} ${LATE:+--late 1} --plugins "$work/plugins" --out "$work/bind"
+  ${ALLOCATOR:+--allocator "$(realpath "$ALLOCATOR")"} ${LINKED:+--linked "$work/linked"} ${LATE:+--late 1} ${CARRY:+--carried 1} --plugins "$work/plugins" --out "$work/bind"
 
 # 3. Each copy of a file with its names; each program's start module.
 variant_one() {

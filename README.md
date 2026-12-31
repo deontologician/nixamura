@@ -191,6 +191,7 @@ derived from the configuration or the code, or acknowledged in
 | `linkedPrograms` | `null` | Link only these programs into the kernel; compile the rest apart. |
 | `lateBinding` | `false` | Bind the names that differ between programs when a process starts, not by a copy of each file per way. |
 | `machineCodePrograms` | `false` | Carry programs without bitcode (Go, Rust) as executables. |
+| `stockPackages` | `[ ]` | Packages taken as nixpkgs builds them, for what this compiler does not build; carried as machine code. |
 | `enforce` | `[ ]` | Checks compiled into programs in place of the hardware boundary. |
 | `compileScripts` | `false` | Specialize the shell to each unit script. |
 | `linkCompiledScripts`, `compileCommands`, `callCommands`, `shareForks` | | Further steps of the same: the compiled script linked in, its commands specialized to their arguments, entered without `execve`, in a child that shares memory. |
@@ -221,14 +222,19 @@ Read this before running one anywhere that matters.
 
 - **Unit settings.** A fixed list of systemd settings is compiled. Others
   fail the build or are accepted as a named departure.
-- **Packages.** A package has to build with clang in one of the two sets.
-  On glibc that is most of what was tried; rspamd, murmur, transmission, kea
-  and PostgreSQL with JIT do not. Go and Rust programs carry no bitcode and
-  are either carried as executables or refused.
+- **Packages.** To be linked into the kernel a package has to build with
+  clang in one of the two sets. On glibc that is most of what was tried;
+  rspamd, murmur, transmission, kea and PostgreSQL with JIT do not. Such a
+  package can be named in `nixamura.stockPackages`: it is then nixpkgs'
+  own build, and it and its libraries are files of the image that run as
+  the machine code they are, with nothing of the kernel inlined into
+  them. kea runs that way (its control agent answers 8 seconds after QEMU
+  starts); the other four have not been tried. Go and Rust programs carry
+  no bitcode and are carried the same way or refused.
 - **Size.** A closure whose programs bind the C library in many different
-  ways multiplies into copies. mariadb, samba and frr pass every check of
-  the projection and then needed more memory than the 15 GB machine this was
-  developed on.
+  ways multiplies into copies, and can outgrow the build machine or the
+  kernel's size limit. `linkedPrograms` (mariadb) and `lateBinding` (FRR)
+  are the two answers; samba is being built with both.
 - **Platform.** x86-64, QEMU's `pc` machine or its `microvm` machine, which
   stands in for Firecracker. Firecracker itself has not started one of these
   images: every test here runs under software emulation, without KVM.

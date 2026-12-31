@@ -315,6 +315,18 @@ let
     { nixamura.sourceLibc = "gnu"; }
     linkedOnly
   ];
+  # A package the set's compiler does not build, as nixpkgs builds it.
+  # The corpus says which packages those are (`stock`).
+  smoke-source-gnu-stock = smokeWith [
+    (
+      { smoke, ... }:
+      {
+        nixamura.sourceLibc = "gnu";
+        nixamura.machineCodePrograms = true;
+        nixamura.stockPackages = smoke.stock;
+      }
+    )
+  ];
   # And with the programs that have no bitcode (Go's, static ones) kept as
   # ordinary executables next to the linked-in ones.
   smoke-source-carried = smokeWith [
@@ -441,6 +453,7 @@ in
     smoke-source-gnu
     smoke-source-linked
     smoke-source-gnu-linked
+    smoke-source-gnu-stock
     smoke-source-carried
     smoke-source-carried-separate
     ;

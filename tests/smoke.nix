@@ -188,6 +188,22 @@
     port = 9000;
     probe = "http:/minio/health/live";
   };
+  # Does not compile against this boost with clang: nixpkgs' own build,
+  # carried as machine code (smoke-source-gnu-stock).
+  kea = {
+    roots = [ "kea-ctrl-agent" ];
+    stock = [ "kea" ];
+    module = {
+      services.kea.ctrl-agent.enable = true;
+      services.kea.ctrl-agent.settings = {
+        http-host = "0.0.0.0";
+        http-port = 8000;
+      };
+    };
+    port = 8000;
+    probe = "http:/";
+  };
+
   samba = {
     roots = [ "samba-smbd" ];
     linked = { config, ... }: [ "${config.services.samba.package}/bin/smbd" ];
