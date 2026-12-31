@@ -104,9 +104,12 @@ if [ ! -e "$work/support/defines" ]; then
     (cd "$work/support.tmp" && llvm-ar xN "$nth" "$BUILTINS" "$member")
     mv "$work/support.tmp/$member" "$work/support/$nth-$member"
   done
-  llvm-nm -A --defined-only --extern-only "$work"/support/* 2> /dev/null \
+  # (What llvm-nm says is kept for the case that it fails: this step has
+  # stopped a projection now and then, and passed when run again.)
+  llvm-nm -A --defined-only --extern-only "$work"/support/* 2> "$work/support.err" \
     | awk '{ n = split($1, part, "/"); member = part[n]; sub(/:$/, "", member); print $NF, member }' \
-    | sort -k1,1 | awk '!seen[$1]++' > "$work/support/defines"
+    | sort -k1,1 | awk '!seen[$1]++' > "$work/support/defines" \
+    || { cat "$work/support.err" >&2; ls -l "$work/support" >&2; die "compiler-rt's helpers could not be listed"; }
 fi
 export SUPPORT=$work/support
 
