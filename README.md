@@ -237,7 +237,9 @@ Read this before running one anywhere that matters.
   kernel's size limit. `linkedPrograms` (mariadb) and `lateBinding` (FRR)
   are the two answers. Samba's 1,014 files came to 6,120 copies and
   filled the build machine's disk; with late binding as it is now they
-  come to 1,088, and that build is running.
+  come to 1,088. That image links (an hour for the kernel's link) and
+  smbd starts from it; it has not yet answered a client, and the build
+  with the directories it stopped on is running.
 - **Platform.** x86-64, QEMU's `pc` machine or its `microvm` machine, which
   stands in for Firecracker. Firecracker itself has not started one of these
   images: every test here runs under software emulation, without KVM.
@@ -351,8 +353,8 @@ What went wrong on the way, and what is still open:
     passes with it (`checks.source-shell-late`). FRR boots with it:
     watchfrr starts zebra, mgmtd, bgpd and staticd, and zebra answers on
     its terminal port (`smoke-source-gnu-linked.frr`, zebra linked into
-    the kernel, the other 532 copies compiled apart). Samba is being
-    built.
+    the kernel, the other 532 copies compiled apart). Samba's image
+    links and smbd starts; it has not yet answered a client.
   - What it costs: a call of such a name is a jump through memory that
     the kernel's link cannot inline, and where two definitions of an
     object differ in size the storage is the larger. Two files that
