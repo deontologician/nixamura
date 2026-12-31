@@ -222,13 +222,16 @@
         another uses the C library's, every library both use is there
         twice, each bound for its program. In a closure of many programs
         that multiplies (FRR's 514 files come to 5,482 copies). With this
-        set, a name that binds differently from program to program is
-        bound when a process starts instead: a function is called
-        through a pointer, an object lives in one place, and each
-        program's start code fills them in from the definition its own
-        files would find first. Files then differ only where a name
-        cannot be bound that way. The calls of those names are no longer
-        direct, and the kernel's link cannot inline them.
+        set, a name that binds differently from program to program (to
+        another file, or to another copy of the same file) is bound when
+        a process starts instead: a function is called through a
+        pointer, an object lives in one place, and each program's start
+        code fills them in from the definition that program's files
+        find. Files then differ only where a name cannot be bound that
+        way. The calls of those names are no longer direct, and the
+        kernel's link cannot inline them. Two files may be given
+        different pointers for one function, so its address can differ
+        between them even in a program where it is the same function.
       '';
     };
 

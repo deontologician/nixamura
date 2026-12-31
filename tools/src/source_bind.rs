@@ -21,16 +21,27 @@
 //!
 //! With `--late` a name that binds one way in one program and another way
 //! in the next is taken for what it is, not known when the image is built,
-//! only when a process starts, and that is when it is bound: every file
-//! takes it from one file made here (`late`), which has a jump through a
-//! pointer for a function and the storage for an object, and each
-//! program's start code fills in the pointers and the objects' first
-//! contents from the definition its search order finds first. What a
-//! loader does for every name is done here for these. Where a name cannot
-//! be bound that way (it is neither a plain function nor an object of
-//! known size wherever it is defined, or some program leaves it unbound),
-//! the files that take it still have a variant for each way it binds. Out
-//! come
+//! only when a process starts, and that is when it is bound. For each file
+//! and each name it uses, what the name comes to is a table over the
+//! programs the file is in, and "differently" means the table has two
+//! different entries: another file, or another copy of the same file. A
+//! function is then a jump through a pointer, in one file made here
+//! (`late`); files whose tables agree where both are present share the
+//! pointer. An object is storage in that file, which every file finds
+//! first. Each program's start code fills in the pointers and the objects'
+//! first contents from its column of the tables. What a loader does for
+//! every name is done here for these. This is repeated until nothing new
+//! is found, since a file with several copies gives the files that use
+//! it several too, until their uses of it are bound late as well.
+//!
+//! A name stays bound here, with a copy of the file per way, where it
+//! cannot be bound that way: it is neither a plain function nor an object
+//! of known size wherever it is defined, some program leaves it unbound,
+//! or it is an object that two files of one program find in different
+//! files. Two files that share no pointer for a function have two
+//! addresses for it, also in a program where it is one function for both:
+//! code that compares such addresses across files is not served. Out
+//! //! come
 //!
 //!   v/<n>/unit       the directory of the file variant <n> is of
 //!   v/<n>/map        `<name> <new name>` for every name it defines or needs:
@@ -198,6 +209,9 @@ struct Binder {
     /// The file of names bound when a process starts: first in every
     /// search order, once it is known which names those are.
     late: Option<usize>,
+    /// (file, name) -> the late file's name for it: a function this file
+    /// takes from, or gives way to, different files in different programs.
+    slots: HashMap<(usize, u32), u32>,
     /// The closure has programs that stay executable files, and their
     /// shared objects with them (`--carried`).
     carried: bool,
@@ -214,6 +228,22 @@ struct Binder {
     /// (program, library) where the order of dlopen calls would decide
     /// how the library's names bind.
     order_dependent: BTreeSet<(usize, usize)>,
+}
+
+/// A function bound when a process starts: the files that reach it
+/// through one pointer, and for each program what the pointer is set to.
+struct LateFunction {
+    name: String,
+    files: Vec<usize>,
+    to: HashMap<usize, (usize, u32)>,
+}
+
+/// An object bound when a process starts: what it is at its largest, and
+/// for each program the definition it starts as.
+struct LateObject {
+    name: u32,
+    what: What,
+    from: HashMap<usize, (usize, u32)>,
 }
 
 enum Bound {
@@ -322,6 +352,10 @@ impl Binder {
             if self.special.contains(name) || crate::ir_program::parse_site(&self.names.text[*name as usize]).is_some() {
                 continue;
             }
+            if let (Some(late), Some(slot)) = (self.late, self.slots.get(&(unit, *name))) {
+                binds.push((*name, Some((late, *slot))));
+                continue;
+            }
             match self.find(scope, local, *name) {
                 Some((definer, _)) => binds.push((*name, Some(target(definer, *name)?))),
                 None if *weak => binds.push((*name, None)),
@@ -335,6 +369,13 @@ impl Binder {
         if !u.opaque {
             for name in &u.preempt {
                 if !u.exports.contains(name) || !u.defs.contains_key(name) {
+                    continue;
+                }
+                // Its own uses of a function bound when the process starts
+                // go the way everyone's do, wherever it stands here.
+                if let (Some(late), Some(slot)) = (self.late, self.slots.get(&(unit, *name))) {
+                    binds.push((*name, Some((late, *slot))));
+                    undefine.push(*name);
                     continue;
                 }
                 if let Some((definer, at)) = self.find(scope, local, *name) {
@@ -381,70 +422,189 @@ impl Binder {
         }
     }
 
-    /// The names to bind when a process starts, with what each is: those
-    /// some file finds in one file in one program and in another file in
-    /// the next. Such a name is left out, and bound here as before, where
-    /// a file that takes it finds it nowhere in some program's own files,
-    /// or where one of the files it is found in does not have it as a
-    /// plain function or as an object of its own: an object as large as
-    /// its largest definition can hold any of them, and two names for one
-    /// object would get two.
-    fn late_names(&self, programs: &[Program]) -> Vec<(u32, What)> {
-        let mut found: HashMap<(usize, u32), usize> = HashMap::new();
-        let mut definers: HashMap<u32, BTreeSet<usize>> = HashMap::new();
-        let mut varies: HashSet<u32> = HashSet::new();
-        let mut unbound: HashSet<u32> = HashSet::new();
-        for program in programs {
-            for unit in program.sigs.keys() {
-                let u = &self.units[*unit];
-                let needs = u.undef.iter().map(|(name, _)| *name);
-                let gives = u.preempt.iter().copied().filter(|name| u.exports.contains(name) && u.defs.contains_key(name));
-                for name in needs.chain(gives).filter(|name| !self.special.contains(name)) {
-                    match self.find(&program.scope, &[], name) {
-                        Some((definer, _)) => {
-                            definers.entry(name).or_default().insert(definer);
-                            if *found.entry((*unit, name)).or_insert(definer) != definer {
-                                varies.insert(name);
-                            }
-                        }
-                        None => {
-                            unbound.insert(name);
-                        }
+    /// The definition a bound name comes to in one program: the one found
+    /// may itself have given way to another file's, in the order this
+    /// program's copy of that file was bound in, and then it is that one.
+    fn settle(&self, sigs: &HashMap<usize, usize>, mut to: (usize, u32)) -> (usize, u32) {
+        for _ in 0..8 {
+            let theirs = &self.sigs[sigs[&to.0]];
+            if !theirs.undefine.contains(&to.1) {
+                break;
+            }
+            match theirs.binds.iter().find(|(n, _)| *n == to.1) {
+                Some((_, Some(next))) => to = *next,
+                _ => break,
+            }
+        }
+        to
+    }
+
+    /// What is bound when a process starts. For a file and a name it uses
+    /// or defines, the definition that name comes to is a table over the
+    /// programs the file is in; where that table has two different entries
+    /// the name is bound late, for every file that touches it. Two copies
+    /// of one file are two definitions (`copies` says which copy a program
+    /// has), so that a file with several does not give every file that
+    /// uses it several too.
+    ///
+    /// The names found are added to `tables` and `objects`; true if any
+    /// were. Bound again with those, there may be more.
+    ///
+    /// A function is a pointer. Files whose tables agree wherever both
+    /// are present share one, and so one address for the function.
+    ///
+    /// An object is one place for all files, so within each program they
+    /// have to agree on whose it is; it is as large as its largest
+    /// definition, and a definition that shares its address with another
+    /// exported name would become two.
+    ///
+    /// A name is left as it was, with a copy of the file per way, where
+    /// somewhere it is neither of these or a weak reference to it finds
+    /// nothing.
+    fn late(
+        &self,
+        programs: &[Program],
+        copies: Option<&[HashMap<usize, usize>]>,
+        tables: &mut BTreeMap<(String, usize), HashMap<usize, (usize, u32)>>,
+        objects: &mut BTreeMap<String, LateObject>,
+    ) -> bool {
+        let own_object = |unit: usize, name: u32| match self.what(unit, name)? {
+            What::Function => Some(What::Function),
+            What::Object { at, .. }
+                if self.units[unit].types.as_ref()?.values().filter(|w| matches!(w, What::Object { at: other, .. } if *other == at)).count() > 1 =>
+            {
+                None
+            }
+            object => Some(object),
+        };
+        // What a file's use of a name comes to in one program, and what
+        // the name is in the file it was found in.
+        // and which copy of that file the program has. (A file's own
+        // definition is the one in whichever copy is asking.)
+        let uses = |p: usize, visit: &mut dyn FnMut(usize, u32, Option<(usize, u32)>, Option<What>, usize)| {
+            for (unit, sig) in &programs[p].sigs {
+                let (u, sig) = (&self.units[*unit], &self.sigs[*sig]);
+                for (name, to) in &sig.binds {
+                    if to.is_some_and(|(definer, _)| Some(definer) == self.late) {
+                        continue;
+                    }
+                    let what = to.and_then(|(definer, _)| if self.units[definer].opaque { None } else { own_object(definer, *name) });
+                    let to = to.map(|to| self.settle(&programs[p].sigs, to));
+                    let copy = to.zip(copies).map_or(0, |((definer, _), copies)| copies[p][&definer]);
+                    visit(*unit, *name, to, what, copy);
+                }
+                for name in &u.preempt {
+                    if u.exports.contains(name) && u.defs.contains_key(name) && !sig.undefine.contains(name) {
+                        visit(*unit, *name, Some((*unit, *name)), own_object(*unit, *name), 0);
                     }
                 }
             }
-        }
-        let own_object = |unit: usize, name: u32| match self.what(unit, name)? {
-            What::Function => Some(What::Function),
-            What::Object { at, .. } if self.units[unit].types.as_ref()?.values().filter(|w| matches!(w, What::Object { at: other, .. } if *other == at)).count() > 1 => None,
-            object => Some(object),
         };
-        let mut late: Vec<(u32, What)> = varies
-            .difference(&unbound)
-            .filter_map(|name| {
-                let mut all = definers[name].iter().map(|unit| if self.units[*unit].opaque { None } else { own_object(*unit, *name) });
-                let first = all.next()??;
-                all.try_fold(first, |a, b| match (a, b?) {
-                    (What::Function, What::Function) => Some(What::Function),
-                    (What::Object { size: s, align: n, at }, What::Object { size: t, align: m, .. }) => Some(What::Object { size: s.max(t), align: n.max(m), at }),
+        let mut first: HashMap<(usize, u32), (Option<(usize, u32)>, usize)> = HashMap::new();
+        let mut varies: HashSet<u32> = HashSet::new();
+        let mut kind: HashMap<u32, Option<What>> = HashMap::new();
+        for p in 0..programs.len() {
+            // (name -> whose it is here, None once two files disagree)
+            let mut here: HashMap<u32, Option<(usize, u32)>> = HashMap::new();
+            uses(p, &mut |unit, name, to, what, copy| {
+                let merged = match (kind.get(&name).copied(), what) {
+                    (None, what) => what,
+                    (Some(Some(What::Function)), Some(What::Function)) => what,
+                    (Some(Some(What::Object { size: s, align: n, at })), Some(What::Object { size: t, align: m, .. })) => {
+                        Some(What::Object { size: s.max(t), align: n.max(m), at })
+                    }
                     _ => None,
-                })
-                .map(|what| (*name, what))
-            })
-            .collect();
-        late.sort_by(|a, b| self.names.text[a.0 as usize].cmp(&self.names.text[b.0 as usize]));
-        late
+                };
+                kind.insert(name, merged);
+                if *first.entry((unit, name)).or_insert((to, copy)) != (to, copy) {
+                    varies.insert(name);
+                }
+                if *here.entry(name).or_insert(to) != to {
+                    here.insert(name, None);
+                }
+            });
+            for (name, whose) in here {
+                if whose.is_none() && matches!(kind.get(&name), Some(Some(What::Object { .. }))) {
+                    kind.insert(name, None);
+                }
+            }
+        }
+        drop(first);
+        varies.retain(|name| kind[name].is_some());
+        for p in 0..programs.len() {
+            uses(p, &mut |unit, name, to, _, _| {
+                if !varies.contains(&name) {
+                    return;
+                }
+                let text = self.names.text[name as usize].clone();
+                match kind[&name] {
+                    Some(What::Function) => {
+                        tables.entry((text, unit)).or_default().insert(p, to.unwrap());
+                    }
+                    Some(what) => {
+                        objects.entry(text).or_insert_with(|| LateObject { name, what, from: HashMap::new() }).from.insert(p, to.unwrap());
+                    }
+                    None => unreachable!(),
+                }
+            });
+        }
+        !varies.is_empty()
     }
 
-    /// The symbol of the definition a program's own files find first for a
-    /// name bound when it starts, and the file it is in. A definition that
-    /// gave way to the late file's is still there, under the name
-    /// `ir-program bind --undefine` and `native-undefine` leave it.
-    fn first_definition(&self, program: &Program, name: u32, variant: &dyn Fn(usize) -> usize) -> Option<(usize, String)> {
-        let unit = *program.scope.order.iter().find(|unit| Some(**unit) != self.late && self.units[**unit].exports.contains(&name))?;
-        let implementation = self.units[unit].aliases.get(&name).copied().unwrap_or(name);
-        let own = if self.sigs[program.sigs[&unit]].undefine.contains(&implementation) { "own." } else { "" };
-        Some((unit, format!("nxu{}_{own}{}", variant(unit), self.names.text[implementation as usize])))
+    /// The pointers for the functions bound when a process starts: files
+    /// whose tables agree wherever both are present share one.
+    fn pointers(tables: &BTreeMap<(String, usize), HashMap<usize, (usize, u32)>>) -> Vec<LateFunction> {
+        let mut functions: Vec<LateFunction> = Vec::new();
+        let mut begin = 0;
+        let mut last = String::new();
+        for ((name, unit), table) in tables.clone() {
+            if name != last {
+                begin = functions.len();
+                last = name.clone();
+            }
+            let fits = |f: &LateFunction| table.iter().all(|(p, to)| f.to.get(p).is_none_or(|other| other == to));
+            match functions[begin..].iter().position(fits) {
+                Some(i) => {
+                    functions[begin + i].to.extend(table);
+                    functions[begin + i].files.push(unit);
+                }
+                None => functions.push(LateFunction { name, files: vec![unit], to: table }),
+            }
+        }
+        functions
+    }
+
+    /// The copies. Two uses of a file are the same copy when its names
+    /// bind to the same names of the same copies of other files; files
+    /// may need each other in a circle, so this is found by refinement:
+    /// start from how each use binds to files, and split until every use
+    /// of a class binds to the same classes. For each program, the class
+    /// of each of its files.
+    fn copies(&self, programs: &[Program]) -> Vec<HashMap<usize, usize>> {
+        let mut color: Vec<HashMap<usize, usize>> = programs.iter().map(|p| p.sigs.clone()).collect();
+        let mut classes = self.sigs.len();
+        loop {
+            let mut ids: HashMap<(usize, Vec<usize>), usize> = HashMap::new();
+            let mut next: Vec<HashMap<usize, usize>> = Vec::with_capacity(programs.len());
+            for (p, program) in programs.iter().enumerate() {
+                let mut colors = HashMap::with_capacity(program.sigs.len());
+                for (unit, sig) in &program.sigs {
+                    let mut definers: Vec<usize> = self.sigs[*sig].binds.iter().filter_map(|(_, to)| to.map(|(u, _)| u)).collect();
+                    definers.sort();
+                    definers.dedup();
+                    let key = (color[p][unit], definers.iter().map(|d| color[p][d]).collect::<Vec<usize>>());
+                    let n = ids.len();
+                    colors.insert(*unit, *ids.entry(key).or_insert(n));
+                }
+                next.push(colors);
+            }
+            let count = ids.len();
+            color = next;
+            if count == classes {
+                return color;
+            }
+            classes = count;
+        }
     }
 
     fn sig(&mut self, sig: Sig) -> usize {
@@ -747,6 +907,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         libc,
         dl,
         late: None,
+        slots: HashMap::new(),
         carried: opt.contains_key("--carried"),
         allocator,
         unwinder,
@@ -791,51 +952,47 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     // Bound once to see which names bind differently from program to
     // program; then again with the file that holds those in front.
-    let late = if opt.contains_key("--late") { binder.late_names(&programs) } else { Vec::new() };
-    if !late.is_empty() {
+    // An object is one place every file finds by its name, since the late
+    // file comes first in every search order; a function is a pointer the
+    // files that agree on it are given by a name of the late file's own.
+    // Found, bound again with them, and looked for again: until then a
+    // file with copies gave the files that use it copies.
+    let (mut tables, mut objects, mut functions) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    let mut copies: Option<Vec<HashMap<usize, usize>>> = None;
+    while opt.contains_key("--late") && binder.late(&programs, copies.as_deref(), &mut tables, &mut objects) {
+        functions = Binder::pointers(&tables);
         let mut unit = Unit { dir: format!("{out}/late"), path: "the names bound when a process starts".to_string(), ..Unit::default() };
-        for (name, what) in &late {
-            unit.defs.insert(*name, if *what == What::Function { "func" } else { "glob" }.to_string());
-            unit.exports.insert(*name);
+        for object in objects.values() {
+            unit.defs.insert(object.name, "glob".to_string());
+            unit.exports.insert(object.name);
+        }
+        binder.slots.clear();
+        for (slot, function) in functions.iter().enumerate() {
+            let symbol = binder.names.id(&format!("nxm_late.{slot}.{}", function.name));
+            unit.defs.insert(symbol, "func".to_string());
+            let name = binder.names.id(&function.name);
+            for file in &function.files {
+                binder.slots.insert((*file, name), symbol);
+            }
         }
         unit.defs.insert(binder.names.id("nxm_late"), "glob".to_string());
-        binder.late = Some(binder.units.len());
-        binder.units.push(unit);
+        match binder.late {
+            Some(late) => binder.units[late] = unit,
+            None => {
+                binder.late = Some(binder.units.len());
+                binder.units.push(unit);
+            }
+        }
+        binder.scopes.clear();
         programs = bind_all(&mut binder, &mut errors);
         if !errors.is_empty() {
             return Err(format!("these cannot be linked into the image:\n  {}", errors.join("\n  ")));
         }
+        copies = Some(binder.copies(&programs));
     }
+    let late: Vec<LateObject> = objects.into_values().collect();
 
-    // Variants. Two uses of a file are the same variant when its names
-    // bind to the same names of the same variants of other files; files
-    // may need each other in a circle, so this is found by refinement:
-    // start from how each use binds to files, and split until every use
-    // of a class binds to the same classes.
-    let mut color: Vec<HashMap<usize, usize>> = programs.iter().map(|p| p.sigs.clone()).collect();
-    let mut classes = binder.sigs.len();
-    loop {
-        let mut ids: HashMap<(usize, Vec<usize>), usize> = HashMap::new();
-        let mut next: Vec<HashMap<usize, usize>> = Vec::with_capacity(programs.len());
-        for (p, program) in programs.iter().enumerate() {
-            let mut colors = HashMap::with_capacity(program.sigs.len());
-            for (unit, sig) in &program.sigs {
-                let mut definers: Vec<usize> = binder.sigs[*sig].binds.iter().filter_map(|(_, to)| to.map(|(u, _)| u)).collect();
-                definers.sort();
-                definers.dedup();
-                let key = (color[p][unit], definers.iter().map(|d| color[p][d]).collect::<Vec<usize>>());
-                let n = ids.len();
-                colors.insert(*unit, *ids.entry(key).or_insert(n));
-            }
-            next.push(colors);
-        }
-        let count = ids.len();
-        color = next;
-        if count == classes {
-            break;
-        }
-        classes = count;
-    }
+    let color = binder.copies(&programs);
     // Numbered in the order programs and their files come.
     let mut variant: HashMap<usize, usize> = HashMap::new();
     let mut representative: Vec<(usize, usize)> = Vec::new();
@@ -1050,15 +1207,17 @@ pub fn main(args: &[String]) -> Result<(), String> {
         // own files find first.
         if let Some(unit) = binder.late {
             let (mut code, mut data) = (String::new(), String::new());
-            for (slot, (name, what)) in late.iter().enumerate() {
-                let Some((definer, symbol)) = binder.first_definition(program, *name, &v) else { continue };
-                match what {
-                    What::Function => write!(code, " C({slot}, \"{symbol}\")").unwrap(),
-                    What::Object { .. } => {
-                        let Some(What::Object { size, .. }) = binder.what(definer, *name) else { unreachable!() };
-                        write!(data, " D({slot}, \"nxu{}_{}\", \"{symbol}\", {size})", v(unit), binder.names.text[*name as usize]).unwrap()
-                    }
-                }
+            for (slot, function) in functions.iter().enumerate() {
+                let Some((definer, name)) = function.to.get(&p) else { continue };
+                let own = if binder.sigs[program.sigs[definer]].undefine.contains(name) { "own." } else { "" };
+                write!(code, " C({slot}, \"nxu{}_{own}{}\")", v(*definer), binder.names.text[*name as usize]).unwrap();
+            }
+            for (nth, object) in late.iter().enumerate() {
+                let Some((definer, name)) = object.from.get(&p) else { continue };
+                let Some(What::Object { size, .. }) = binder.what(*definer, object.name) else { continue };
+                let own = if binder.sigs[program.sigs[definer]].undefine.contains(name) { "own." } else { "" };
+                let (slot, text) = (functions.len() + nth, &binder.names.text);
+                write!(data, " D({slot}, \"nxu{}_{}\", \"nxu{}_{own}{}\", {size})", v(unit), text[object.name as usize], v(*definer), text[*name as usize]).unwrap()
             }
             writeln!(h, "#define NXM_LATE nxu{}_nxm_late", v(unit)).unwrap();
             writeln!(h, "#define NXM_LATE_CODE{code}").unwrap();
@@ -1073,20 +1232,25 @@ pub fn main(args: &[String]) -> Result<(), String> {
         // A function is a jump through its pointer, which leaves the
         // arguments where the caller put them; an object is the room for
         // it. (Each under a name of C's own: the real one may be none.)
-        let mut c = format!("/* The names bound when a process starts (nixamura source-bind). */\nvoid *nxm_late[{}];\n", late.len());
+        let mut c = format!("/* The names bound when a process starts (nixamura source-bind). */\nvoid *nxm_late[{}];\n", functions.len() + late.len());
         c.push_str("#define C(slot, name) \\\n\t__attribute__((naked)) void nxm_c##slot(void) __asm__(name); \\\n\tvoid nxm_c##slot(void) { __asm__(\"jmpq *%P0(%%rip)\" : : \"i\"(&nxm_late[slot])); }\n");
         c.push_str("#define D(slot, name, size, align) \\\n\tchar nxm_d##slot[size] __asm__(name) __attribute__((aligned(align)));\n");
-        for (slot, (name, what)) in late.iter().enumerate() {
-            let name = &binder.names.text[*name as usize];
-            match what {
-                What::Function => writeln!(c, "C({slot}, \"{name}\")").unwrap(),
-                What::Object { size, align, .. } => writeln!(c, "D({slot}, \"{name}\", {size}, {})", 1u64 << align).unwrap(),
-            }
+        for (slot, function) in functions.iter().enumerate() {
+            writeln!(c, "C({slot}, \"nxm_late.{slot}.{}\")", function.name).unwrap();
+        }
+        for (nth, object) in late.iter().enumerate() {
+            let What::Object { size, align, .. } = object.what else { unreachable!() };
+            writeln!(c, "D({}, \"{}\", {size}, {})", functions.len() + nth, binder.names.text[object.name as usize], 1u64 << align).unwrap();
         }
         write(format!("{dir}/late.c"), &c)?;
         write(format!("{dir}/path"), &format!("{}\n", binder.units[unit].path))?;
-        let functions = late.iter().filter(|(_, what)| *what == What::Function).count();
-        eprintln!("source-bind: {} names are bound when a process starts: {functions} functions, {} objects", late.len(), late.len() - functions);
+        let names: HashSet<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+        eprintln!(
+            "source-bind: bound when a process starts: {} functions through {} pointers, {} objects",
+            names.len(),
+            functions.len(),
+            late.len()
+        );
     }
     let libraries: BTreeSet<usize> = binder.order_dependent.iter().map(|(_, library)| *library).collect();
     for library in libraries {
@@ -1207,10 +1371,11 @@ mod tests {
         // library, the C library, the second program.
         assert_eq!(std::fs::read_dir(format!("{out}/v")).unwrap().count(), 5);
         let late = read("late/late.c");
-        assert!(late.contains("C(0, \"getenv\")\n") && late.contains("D(1, \"hook\", 8, 16)\n"), "{late}");
-        // Everyone takes both from the late file, the first program its
-        // own hook included, and the C library's hook gives way for good.
-        assert!(read("v/2/map").contains("getenv nxu0_getenv\n") && read("v/2/map").contains("hook nxu0_hook\n"));
+        assert!(late.contains("C(0, \"nxm_late.0.getenv\")\n") && late.contains("D(1, \"hook\", 8, 16)\n"), "{late}");
+        // The library takes both from the late file, the function by
+        // the name of its pointer; the first program takes its own hook
+        // from there too, and the C library's hook gives way for good.
+        assert!(read("v/2/map").contains("getenv nxu0_nxm_late.0.getenv\n") && read("v/2/map").contains("hook nxu0_hook\n"));
         assert_eq!(read("v/1/undefine"), "glob hook\n");
         assert!(read("v/1/map").contains("getenv nxu1_getenv\n") && read("v/1/map").contains("hook nxu0_hook\n"));
         assert_eq!(read("v/3/undefine"), "native hook\n");
