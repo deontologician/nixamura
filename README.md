@@ -345,7 +345,10 @@ What went wrong on the way, and what is still open:
     | FRR, 137 programs | 515 | 5,482 | 548 | 1,822 (3,146) | 53 |
     | Samba, 381 programs | 1,014 | 7,429 | 1,088 | 10,753 (16,903) | 108 |
 
-    The shell check passes with it (`checks.source-shell-late`). FRR
+    (Files are counted with the option on, the file made for the image
+    included; the copies without it are of two fewer in the shell
+    check's closure and one fewer in the others.) The shell check
+    passes with it (`checks.source-shell-late`). FRR
     booted on the first version of this rule, which looked only at
     names found in different files and gave it 667 copies: watchfrr
     starts zebra, mgmtd, bgpd and staticd, and zebra answers on its

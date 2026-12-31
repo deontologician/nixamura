@@ -1,6 +1,6 @@
 //! elf-names: give plain names to the symbols of a relocatable object.
 //!
-//!   nixamura elf-names <object> <out>
+//!   nixamura elf-names <object> <out> [<names>]
 //!
 //! The machine code a projection hands to the kernel's link (source/project.sh)
 //! comes from any compiler, and its symbol names are whatever that compiler
@@ -10,7 +10,12 @@
 //! survive. A name is only a label once the object is linked into one file:
 //! a reference and its definition are the same symbol table entry, so
 //! renaming an entry changes nothing that binds. Names of undefined symbols
-//! are what the rest of the link defines, and are left alone.
+//! are what the rest of the link defines, and are left alone. So are the
+//! names in the file <names>, one to a line: those the rest of the link
+//! refers to (a program's start code, which is bitcode, naming a function
+//! of a file compiled apart). Such a name may be long, and the kernel's
+//! table then leaves it out, but it has to be one an assembler file can
+//! carry.
 //!
 //! The new string table is appended to the file and the symbols point into
 //! it; the old one stays behind as unused bytes.
@@ -25,12 +30,17 @@ fn u64le(d: &[u8], o: usize) -> usize {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) as usize
 }
 
-/// A name the kernel's symbol table takes as it is.
-fn plain(name: &[u8]) -> bool {
-    name.len() <= 200 && name.iter().all(|c| c.is_ascii_alphanumeric() || b"_.$@".contains(c))
+/// A name an assembler file carries as it is.
+fn writable(name: &[u8]) -> bool {
+    name.iter().all(|c| c.is_ascii_alphanumeric() || b"_.$@".contains(c))
 }
 
-pub fn rename(mut data: Vec<u8>) -> Result<(Vec<u8>, usize), String> {
+/// A name the kernel's symbol table takes as it is.
+fn plain(name: &[u8]) -> bool {
+    name.len() <= 200 && writable(name)
+}
+
+pub fn rename(mut data: Vec<u8>, keep: &std::collections::HashSet<Vec<u8>>) -> Result<(Vec<u8>, usize), String> {
     const SHT_SYMTAB: usize = 2;
     const SHN_UNDEF: usize = 0;
     if data.len() < 64 || &data[..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
@@ -56,7 +66,13 @@ pub fn rename(mut data: Vec<u8>) -> Result<(Vec<u8>, usize), String> {
             0
         } else {
             let offset = new.len();
-            if defined && !plain(name) {
+            if defined && keep.contains(name) && !writable(name) {
+                return Err(format!(
+                    "the rest of the image refers to {}, a name the kernel's link cannot carry",
+                    String::from_utf8_lossy(name)
+                ));
+            }
+            if defined && !plain(name) && !keep.contains(name) {
                 new.extend_from_slice(format!("nxm_named_{i}").as_bytes());
                 renamed += 1;
             } else {
@@ -76,11 +92,17 @@ pub fn rename(mut data: Vec<u8>) -> Result<(Vec<u8>, usize), String> {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let [object, out] = args else {
-        return Err("usage: nixamura elf-names <object> <out>".into());
+    let (object, out, names) = match args {
+        [object, out] => (object, out, None),
+        [object, out, names] => (object, out, Some(names)),
+        _ => return Err("usage: nixamura elf-names <object> <out> [<names>]".into()),
+    };
+    let keep = match names {
+        Some(names) => std::fs::read(names).map_err(|e| format!("{names}: {e}"))?.split(|c| *c == b'\n').map(<[u8]>::to_vec).collect(),
+        None => Default::default(),
     };
     let data = std::fs::read(object).map_err(|e| format!("{object}: {e}"))?;
-    let (data, renamed) = rename(data).map_err(|e| format!("{object}: {e}"))?;
+    let (data, renamed) = rename(data, &keep).map_err(|e| format!("{object}: {e}"))?;
     if renamed > 0 {
         eprintln!("elf-names: {renamed} symbols of the machine code renamed for the kernel's symbol table");
     }
@@ -99,11 +121,15 @@ mod tests {
         assert!(!plain(&[b'a'; 300]));
         // An object with a symbol table of three entries: the null symbol,
         // a defined one with a Go name, an undefined one with the same.
-        let names = b"\0go:x y\0";
+        let long = [b'a'; 300];
+        let mut names = b"\0go:x y\0".to_vec();
+        names.extend_from_slice(&long);
+        names.push(0);
+        let names = &names[..];
         let mut d = vec![0u8; 64];
         d[..6].copy_from_slice(b"\x7fELF\x02\x01");
         let sym_off = d.len();
-        for (name, shndx) in [(0u32, 0u16), (1, 1), (1, 0)] {
+        for (name, shndx) in [(0u32, 0u16), (1, 1), (1, 0), (8, 1)] {
             let mut e = [0u8; 24];
             e[..4].copy_from_slice(&name.to_le_bytes());
             e[6..8].copy_from_slice(&shndx.to_le_bytes());
@@ -120,14 +146,19 @@ mod tests {
             h[0x28..0x2c].copy_from_slice(&link.to_le_bytes());
             h
         };
-        let headers = [sh(0, 0, 0, 0), sh(2, sym_off, 72, 2), sh(3, str_off, names.len(), 0)];
+        let headers = [sh(0, 0, 0, 0), sh(2, sym_off, 96, 2), sh(3, str_off, names.len(), 0)];
         for h in headers {
             d.extend_from_slice(&h);
         }
         d[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
         d[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
         d[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
-        let (out, renamed) = rename(d).unwrap();
+        // A long name the rest of the link refers to stays; one it could
+        // not carry is refused.
+        let keep = |name: &[u8]| std::collections::HashSet::from([name.to_vec()]);
+        assert_eq!(rename(d.clone(), &Default::default()).unwrap().1, 2);
+        assert!(rename(d.clone(), &keep(b"go:x y")).is_err());
+        let (out, renamed) = rename(d, &keep(&long)).unwrap();
         assert_eq!(renamed, 1);
         let table = u64le(&out, shoff + 2 * 64 + 0x18);
         let name = |i: usize| {
@@ -137,5 +168,6 @@ mod tests {
         };
         assert_eq!(name(1), "nxm_named_1");
         assert_eq!(name(2), "go:x y");
+        assert_eq!(name(3).len(), 300);
     }
 }

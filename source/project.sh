@@ -392,5 +392,6 @@ if [ -n "${LIBC_LINK:-}" ]; then
   llvm-link --suppress-warnings "$out/module.bc" "$work/stack16.bc" -o "$work/module.16.bc"
   mv "$work/module.16.bc" "$out/module.bc"
 fi
-# Names the kernel's symbol table cannot hold (a Go program's) are replaced.
-nixamura elf-names "$work/native.o" "$out/native.o"
+# Names the kernel's symbol table cannot hold (a Go program's) are replaced,
+# but for those the module refers to.
+nixamura elf-names "$work/native.o" "$out/native.o" "$work/undefined.module"
