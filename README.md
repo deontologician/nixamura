@@ -91,9 +91,10 @@ In the code this is four ideas, each in one place:
   programs with different allocators each get their own copy of the C
   library and programs that agree share one. A name that binds differently
   from program to program is, for the files they share, a key that is not
-  constant, and step 2 applies to it too: with `nixamura.lateBinding` it
-  goes through a table of one pointer per such name, which each process
-  fills in when it starts, and the files are not copied for it.
+  constant, and step 2 applies to it too: with `nixamura.lateBinding` what
+  the name comes to is a table over the programs, the file's calls go
+  through a pointer, and each process fills its pointers in from its
+  column when it starts. The files are not copied for it.
 - **Reach** answers "which values can arrive at this argument of this
   function", across modules and through any function that passes a
   parameter along (`tools/src/ir.rs`). System call numbers are what reaches
@@ -234,7 +235,9 @@ Read this before running one anywhere that matters.
 - **Size.** A closure whose programs bind the C library in many different
   ways multiplies into copies, and can outgrow the build machine or the
   kernel's size limit. `linkedPrograms` (mariadb) and `lateBinding` (FRR)
-  are the two answers; samba is being built with both.
+  are the two answers. Samba's 1,014 files came to 6,120 copies and
+  filled the build machine's disk; with late binding as it is now they
+  come to 1,088, and that build is running.
 - **Platform.** x86-64, QEMU's `pc` machine or its `microvm` machine, which
   stands in for Firecracker. Firecracker itself has not started one of these
   images: every test here runs under software emulation, without KVM.
@@ -321,29 +324,44 @@ What went wrong on the way, and what is still open:
     (`argp_program_version_hook`, `obstack_alloc_failed_handler`: one
     libc per program that sets one). The set's middle step adds to it:
     FRR's closure has two builds each of bash, readline and ncurses.
-  - That is what `nixamura.lateBinding` is for. With it the binder
-    first binds every program as before, to find the names some file
-    takes from different files in different programs. Those that are a
-    plain function, or an object of known size and one name, wherever
-    they are defined are then taken by every file from one file made
-    for the image: a function there is `jmpq *slot(%rip)`, an object is
-    its storage, both in the data each process has its own copy of.
-    Every definition of such a name stays under a name of its own, and
-    each program's start code points the slots at the definitions its
-    own files find first and copies in what those objects start as. FRR's
-    closure then has 667 copies (13 such names), links, and boots:
-    watchfrr starts zebra, mgmtd, bgpd and staticd, and zebra answers on
-    its terminal port 14 seconds after QEMU starts (`smoke-source-gnu-linked.frr`,
-    zebra linked into the kernel, the other 651 copies compiled apart).
-    The shell check's closure has 37 copies of 36 files with it (67
-    names; the same closure on glibc had 67 copies of 34 files without),
-    and passes as `checks.source-shell-late`.
+  - That is what `nixamura.lateBinding` is for. For each file and each
+    name it uses, what the name comes to is a table over the programs
+    the file is in. Where a table has two different entries (another
+    file, or another copy of the same file) the name is bound when a
+    process starts. A function is `jmpq *slot(%rip)` in one file made
+    for the image, and files whose tables agree share the slot; an
+    object is storage in that file, which every file finds first. Both
+    are in the data each process has its own copy of. Every definition
+    stays under a name of its own, and each program's start code fills
+    the slots and copies in what the objects start as, from its column
+    of the tables. The binder repeats this until it finds nothing new,
+    because a file with several copies gives the files that call it
+    several too until those calls go through slots as well.
+  - What that does to the three closures tried:
+
+    | Closure | Files | Copies without | Copies with | Late functions (slots) | Late objects |
+    | --- | --- | --- | --- | --- | --- |
+    | Shell check (bash, coreutils) | 36 | 67 | 36 | 45 (45) | 24 |
+    | FRR, 137 programs | 515 | 5,482 | 548 | 1,822 (3,146) | 53 |
+    | Samba, 381 programs | 1,014 | 7,429 | 1,088 | 10,753 (16,903) | 108 |
+
+    The shell check passes with it (`checks.source-shell-late`). FRR
+    booted on the first version of this rule, which looked only at
+    names found in different files and gave it 667 copies: watchfrr
+    starts zebra, mgmtd, bgpd and staticd, and zebra answers on its
+    terminal port 14 seconds after QEMU starts
+    (`smoke-source-gnu-linked.frr`). FRR and Samba on the rule as it is
+    now are being built.
   - What it costs: a call of such a name is a jump through memory that
     the kernel's link cannot inline, and where two definitions of an
-    object differ in size the storage is the larger. A name is left as
-    it was, with a copy per way, where some program leaves it unbound,
-    where a definition is chosen when the program starts (glibc's
-    `memcpy`), or where an object has two names.
+    object differ in size the storage is the larger. Two files that
+    share no slot for a function have two addresses for it, also in a
+    program where it is the same function for both, so code that
+    compares such addresses across files is not served. A name is left
+    as it was, with a copy per way, where some program leaves it
+    unbound, where a definition is chosen when the program starts
+    (glibc's `memcpy`), where an object has two names, or where two
+    files of one program find an object in different files.
 - **These changes are to the tools every image is built with**, so the
   musl results above are on the tools as they were before. What the
   changes do to an image that does not set `lateBinding` was checked
