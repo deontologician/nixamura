@@ -197,12 +197,24 @@ case "$kind" in
       # glibc's files: all of them are the one C library of the image.
       case "$needed" in libc.so.6 | libm.so.6 | libmvec.so.1 | libresolv.so.2 | libanl.so.1 | libdl.so.2 | libpthread.so.0 | librt.so.1 | libutil.so.1 | ld-linux-x86-64.so.2) continue ;; esac
       found=
-      while IFS= read -r dir; do
-        if [ -f "$dir/$needed" ]; then found=$(realpath "$dir/$needed"); break; fi
-      done < "$out/runpath"
-      [ -n "$found" ] || die "it names $needed, which is not on its RUNPATH"
+      case "$needed" in
+        # A name with a slash is a path, which the loader opens as it is
+        # (libsoup names sqlite's library so).
+        */*) [ -f "$needed" ] || die "it names $needed, which is not there"; found=$(realpath "$needed") ;;
+        *)
+          while IFS= read -r dir; do
+            if [ -f "$dir/$needed" ]; then found=$(realpath "$dir/$needed"); break; fi
+          done < "$out/runpath"
+          ;;
+      esac
+      # Not on its RUNPATH: the loader still takes a library of that name
+      # that is loaded already, whoever brought it (zeroc-ice's libraries
+      # name libIce.so.37 and leave finding it to the program). Which one
+      # that is depends on the program: the binder says, or refuses.
+      [ -n "$found" ] || found="=$needed"
       printf '%s\n' "$found" >> "$out/needed"
     done < <(dynamic "$file" NEEDED)
+    dynamic "$file" SONAME | head -n 1 > "$out/soname"
     llvm-nm -D --defined-only "$file" 2> /dev/null | names > "$work/dynsym"
     typed "$file" > "$out/types"
     text=$(llvm-readelf -S --wide "$file" | awk '$2 == ".text" { print $6 }' | sed 's/^0*//')

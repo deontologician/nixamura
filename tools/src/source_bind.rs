@@ -71,7 +71,10 @@ struct Unit {
     exports: HashSet<u32>,
     aliases: HashMap<u32, u32>,
     preempt: Vec<u32>,
+    /// The files it names, in its order: a path, or `=<name>` for a name
+    /// that is not on its RUNPATH and is whatever loaded library has it.
     needed: Vec<String>,
+    soname: Option<String>,
     runpath: Vec<String>,
     entry: Option<String>,
     /// What its exported names are, for a file with a table that says.
@@ -159,6 +162,7 @@ fn read_unit(dir: &str, names: &mut Names) -> Result<Unit, String> {
         unit.types = Some(types);
     }
     unit.needed = lines(dir, "needed")?;
+    unit.soname = std::fs::read_to_string(format!("{dir}/soname")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     unit.runpath = lines(dir, "runpath")?;
     unit.entry = lines(dir, "entry")?.into_iter().next();
     Ok(unit)
@@ -253,15 +257,25 @@ enum Bound {
 }
 
 impl Binder {
-    fn needed(&self, unit: usize) -> Result<Vec<usize>, String> {
+    /// The files `unit` names. A name that is not on its RUNPATH is the
+    /// library of that name among those `loaded`, as it is for the loader,
+    /// which looks at what it has before it looks anywhere.
+    fn needed(&self, unit: usize, loaded: &dyn Fn(usize) -> bool) -> Result<Vec<usize>, String> {
+        let path = &self.units[unit].path;
         self.units[unit]
             .needed
             .iter()
-            .map(|path| {
-                self.by_path
-                    .get(path)
+            .map(|needed| match needed.strip_prefix('=') {
+                None => self
+                    .by_path
+                    .get(needed)
                     .copied()
-                    .ok_or_else(|| format!("{} names {path}, which was not projected", self.units[unit].path))
+                    .ok_or_else(|| format!("{path} names {needed}, which was not projected")),
+                Some(name) => (0..self.units.len())
+                    .find(|&other| loaded(other) && self.units[other].soname.as_deref() == Some(name))
+                    .ok_or_else(|| {
+                        format!("{path} names {name}, which is not on its RUNPATH and which nothing loaded before it is")
+                    }),
             })
             .collect()
     }
@@ -272,7 +286,8 @@ impl Binder {
         let mut seen: HashSet<usize> = HashSet::from([from]);
         let mut queue = VecDeque::from([from]);
         while let Some(unit) = queue.pop_front() {
-            for library in self.needed(unit)? {
+            let named = self.needed(unit, &|other| seen.contains(&other) || known.contains(&other))?;
+            for library in named {
                 if seen.insert(library) && !known.contains(&library) {
                     out.push(library);
                     queue.push_back(library);
@@ -288,7 +303,7 @@ impl Binder {
             if !seen.insert(unit) {
                 return Ok(());
             }
-            for library in b.needed(unit)? {
+            for library in b.needed(unit, &|other| among.contains(&other))? {
                 if among.contains(&library) {
                     visit(b, library, among, seen, out)?;
                 }
@@ -1318,6 +1333,62 @@ mod tests {
     /// Two programs use one library. The first has a getenv and a hook of
     /// its own, which the library and the C library then use; the second
     /// leaves both to the C library.
+    #[test]
+    fn a_library_named_off_the_runpath_is_the_loaded_one_of_that_name() {
+        let root = std::env::temp_dir().join(format!("nixamura-bind-soname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let libc = unit(&root, "libc", &[
+            ("path", "libc\n"),
+            ("defs", "__cxa_atexit N native\n__libc_start_main N native\n"),
+            ("exports", "__cxa_atexit\n__libc_start_main\n"),
+        ]);
+        let dl = unit(&root, "dl", &[("path", "dl\n"), ("defs", "dlopen M func\n"), ("exports", "dlopen\n")]);
+        let a = unit(&root, "a", &[("path", "/lib/liba.so\n"), ("soname", "liba.so.1\n"), ("defs", "a M func\n"), ("exports", "a\n")]);
+        let b = unit(&root, "b", &[
+            ("path", "/lib/libb.so\n"),
+            ("needed", "=liba.so.1\n"),
+            ("defs", "b M func\n"),
+            ("exports", "b\n"),
+            ("undef", "U a\n"),
+        ]);
+        let program = |dir: &str, needed: &str| {
+            unit(&root, dir, &[
+                ("path", &format!("/bin/{dir}\n")),
+                ("entry", "nxm_e\n"),
+                ("needed", needed),
+                ("defs", "main M func\n"),
+                ("exports", "main\n"),
+                ("undef", "U b\n"),
+            ])
+        };
+        let file = |name: &str, text: String| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let run = |name: &str, units: String| {
+            let out = root.join(name).to_str().unwrap().to_string();
+            let args: Vec<String> = ["--units", &file(&format!("{name}.units"), units), "--libc", &libc, "--dl", &dl, "--plugins", &file("plugins", String::new()), "--out", &out]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            main(&args).map(|_| out)
+        };
+        // A program that loads liba itself: libb's name for it is that file.
+        let with = program("with", "/lib/liba.so\n/lib/libb.so\n");
+        let out = run("out", format!("{a}\n{b}\n{with}\n")).unwrap();
+        let maps: String = std::fs::read_dir(format!("{out}/v"))
+            .unwrap()
+            .map(|d| std::fs::read_to_string(d.unwrap().path().join("map")).unwrap_or_default())
+            .collect();
+        assert!(maps.lines().any(|l| l.starts_with("a nxu") && l.ends_with("_a")), "{maps}");
+        // One that does not: the loader would fail, and so does the binder.
+        let without = program("without", "/lib/libb.so\n");
+        let error = run("out2", format!("{a}\n{b}\n{without}\n")).unwrap_err();
+        assert!(error.contains("liba.so.1, which is not on its RUNPATH"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_name_that_binds_differently_in_two_programs_is_bound_when_a_process_starts() {
         let root = std::env::temp_dir().join(format!("nixamura-bind-{}", std::process::id()));
