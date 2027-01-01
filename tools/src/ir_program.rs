@@ -1293,6 +1293,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
 pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec<u8>, String> {
     let own = format!("{with}own.");
     let ir = named_comdats(ir);
+    let ir = asm_bound(&ir, map);
     ir::rename(ir.as_bytes(), &|sigil, name| {
         if sigil == b'$' {
             (!name.is_empty() && !name.starts_with(own.as_bytes())).then(|| [with.as_bytes(), name].concat())
@@ -1300,6 +1301,26 @@ pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec
             map.get(name).cloned()
         }
     })
+}
+
+/// A name another file defines, where assembly mentions it: bound as the
+/// map says, like a mention in code. (Mesa's OpenGL entry points read the
+/// dispatch library's thread-local `_glapi_tls_Current` from assembly and
+/// from nowhere else; Qt's headers mention `qt_version_tag` only so.)
+fn asm_bound(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>) -> String {
+    let mut out = String::with_capacity(ir.len() + 64);
+    for line in ir.split_inclusive('\n') {
+        let mut at = 0;
+        for (i, word) in asm_words(line) {
+            if let Some(new) = map.get(word.as_bytes()) {
+                out.push_str(&line[at..i]);
+                out.push_str(&String::from_utf8_lossy(new));
+                at = i + word.len();
+            }
+        }
+        out.push_str(&line[at..]);
+    }
+    out
 }
 
 /// `comdat` without a name on a definition means the comdat named as the
@@ -1460,6 +1481,17 @@ mod tests {
         assert!(out.contains("declare void @\"calloc\"()"));
     }
 
+
+    #[test]
+    fn assembly_mentions_of_another_files_name_are_bound() {
+        let ir = "module asm \"\\09movq\\09_tls@GOTTPOFF(%rip), %rax\"\n\
+                  module asm \"\\09.quad\\09tag@GOT\"\n\
+                  declare void @f()\n";
+        let map = HashMap::from([(b"_tls".to_vec(), b"nxu3__tls".to_vec()), (b"tag".to_vec(), b"nxu4_tag".to_vec())]);
+        let out = String::from_utf8(bind(ir, &map, "nxu1_").unwrap()).unwrap();
+        assert!(out.contains("module asm \"\\09movq\\09nxu3__tls@GOTTPOFF(%rip), %rax\"\n"), "{out}");
+        assert!(out.contains("module asm \"\\09.quad\\09nxu4_tag@GOT\"\n"), "{out}");
+    }
 
     #[test]
     fn labels_defined_in_assembly_get_the_prefix() {
