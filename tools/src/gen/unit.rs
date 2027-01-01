@@ -297,11 +297,13 @@ pub fn parse_duration_ms(text: &str, where_: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{where_}: cannot parse time span {text:?}"))
 }
 
+/// A mode as systemd reads one: octal digits, however many, of a value up
+/// to 07777 (murmur's unit says `UMask=27`).
 pub fn parse_mode(text: &str, where_: &str) -> Result<u32, String> {
-    if !(3..=4).contains(&text.len()) || !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-        return Err(format!("{where_}: cannot parse mode {text:?}"));
-    }
-    Ok(u32::from_str_radix(text, 8).expect("checked to be octal digits"))
+    u32::from_str_radix(text, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777 && text.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| format!("{where_}: cannot parse mode {text:?}"))
 }
 
 pub fn parse_caps(items: &[String], where_: &str) -> Result<Vec<String>, String> {

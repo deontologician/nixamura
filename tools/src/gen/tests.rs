@@ -97,6 +97,8 @@ fn values_parse() {
     assert_eq!(parse_duration_ms("soon", "t"), Err("t: cannot parse time span \"soon\"".to_string()));
 
     assert_eq!(parse_mode("0750", "t"), Ok(0o750));
+    assert_eq!(parse_mode("27", "t"), Ok(0o27));
+    assert!(parse_mode("17777", "t").is_err());
     assert!(parse_mode("rwx", "t").is_err());
     assert_eq!(
         parse_caps(&strings(&["CAP_NET_BIND_SERVICE cap_sys_resource"]), "t"),
