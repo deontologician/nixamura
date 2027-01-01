@@ -737,11 +737,6 @@ impl Service {
         let start_only = flag(&mut sc, "RootDirectoryStartOnly", where_)?;
         let api = flag(&mut sc, "MountAPIVFS", where_)?;
         let mut binds = Vec::new();
-        if api {
-            for dir in ["/proc", "/sys", "/dev", "/run"] {
-                binds.push(Bind { source: dir.into(), target: dir.into(), read_only: false, optional: false });
-            }
-        }
         for (key, read_only) in [("BindPaths", false), ("BindReadOnlyPaths", true)] {
             for item in list(&mut sc, key) {
                 let item = expand_specifiers(&item, &spec, where_)?;
@@ -769,6 +764,14 @@ impl Service {
                 let dir = dir.trim_end_matches('/').to_string();
                 if !dir.starts_with('/') || dir.is_empty() {
                     return Err(format!("{where_}: RootDirectory={dir} must be an absolute path other than /"));
+                }
+                // MountAPIVFS= is about a root of the unit's own: in the
+                // image's root those four are there already (murmur's unit
+                // sets it and no root).
+                if api {
+                    let api = ["/proc", "/sys", "/dev", "/run"]
+                        .map(|dir| Bind { source: dir.into(), target: dir.into(), read_only: false, optional: false });
+                    binds.splice(0..0, api);
                 }
                 // The programs, and every path the build fixed, are in the
                 // store: it has to be the same store inside the root.
