@@ -165,18 +165,17 @@ pub fn asm_own(ir: &str, with: &str) -> (String, Vec<String>) {
 
 /// Names only a module's assembly defines, as a label. The compiler does
 /// not know such a name is defined, so nothing lists it as the module's own
-/// and nothing would make it unique to the program. Two kinds need that:
-/// one the code refers to (libpsx's signal restorer), and one the assembly
-/// keeps to itself, which is a local symbol of its file and meets its
-/// namesake when two files that carry the same assembly are linked into
-/// one module (FRR's note, in every one of its programs and libraries).
-/// A label the assembly exports and the code does not mention is left
-/// alone. Here the label and every mention of it in assembly get the
-/// prefix; the names are returned so that the references from code get it
-/// too.
+/// and nothing would make it unique to the copy. All of them need that:
+/// one the code refers to (libpsx's signal restorer), one the assembly
+/// keeps to itself, which meets its namesake when two files that carry the
+/// same assembly are linked into one module (FRR's note, in every one of
+/// its programs and libraries), and one it exports, which another file
+/// may define as well (libglvnd's libGL and libOpenGL both define every
+/// OpenGL entry point so). Here the label and every mention of it in
+/// assembly get the prefix; the names are returned so that the references
+/// from code get it too.
 pub fn asm_labels(ir: &str, with: &str) -> (String, Vec<String>) {
     let mut labels: BTreeSet<&str> = BTreeSet::new();
-    let mut exported: BTreeSet<&str> = BTreeSet::new();
     for line in ir.lines() {
         let Some((start, end)) = asm_text(line) else { continue };
         for statement in line[start..end].split("\\0A").flat_map(|l| l.split(';')) {
@@ -185,9 +184,6 @@ pub fn asm_labels(ir: &str, with: &str) -> (String, Vec<String>) {
             let name = &statement[..len];
             if len > 0 && statement[len..].starts_with(':') && !name.as_bytes()[0].is_ascii_digit() {
                 labels.insert(name);
-            } else if [".globl", ".global", ".weak"].contains(&name) {
-                let names = statement[len..].split(',').map(|name| name.trim_start_matches("\\09").trim());
-                exported.extend(names.filter(|name| !name.is_empty()));
             }
         }
     }
@@ -196,7 +192,7 @@ pub fn asm_labels(ir: &str, with: &str) -> (String, Vec<String>) {
         let code_refers = ir.match_indices(&needle).any(|(at, _)| !ir.as_bytes().get(at + needle.len()).copied().is_some_and(ident_byte));
         // A name that starts with a dot is the assembler's own kind of
         // local (`.L1`), gone before any link.
-        code_refers || !(exported.contains(name) || name.starts_with('.'))
+        code_refers || !name.starts_with('.')
     });
     if labels.is_empty() {
         return (ir.to_string(), Vec::new());
@@ -1418,10 +1414,11 @@ mod tests {
                   module asm \"shared:\"\n\
                   module asm \".Llocal:\"\n";
         let (out, names) = asm_labels(ir, "p1_");
-        assert_eq!(names, ["_note"]);
+        assert_eq!(names, ["_note", "shared"]);
         assert!(out.contains("module asm \"p1__note:\"\n"));
         assert!(out.contains("module asm \"\\09.size p1__note, .-p1__note\"\n"));
-        assert!(out.contains("module asm \"shared:\"\n"));
+        assert!(out.contains("module asm \"\\09.globl p1_shared\"\n"));
+        assert!(out.contains("module asm \"p1_shared:\"\n"));
         assert!(out.contains("module asm \".Llocal:\"\n"));
     }
 
