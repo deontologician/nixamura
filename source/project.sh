@@ -130,7 +130,8 @@ while :; do
   xargs -P "$jobs" -n 1 bash -c 'set -euo pipefail; unit_one "$0"' < "$work/todo" || die "some files could not be projected"
   cat "$work/todo" >> "$work/seen"
   sort -u -o "$work/seen" "$work/seen"
-  while IFS= read -r file; do cat "$(unit_dir "$file")/needed"; done < "$work/todo" \
+  # (A `=<name>` there is no file: the binder finds it among these.)
+  while IFS= read -r file; do sed '/^=/d' "$(unit_dir "$file")/needed"; done < "$work/todo" \
     | sort -u - "$work/files" -o "$work/files"
 done
 while IFS= read -r file; do unit_dir "$file"; echo; done < "$work/files" > "$work/units"
