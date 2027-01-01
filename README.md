@@ -57,6 +57,7 @@ service's own code is looking a name up in a table:
 | `execve` | path | the file system |
 | the dynamic loader binds a symbol | symbol | each file's exports, in search order |
 | `dlopen` | file name | library directories |
+| `dladdr` | address | the loaded files' address ranges |
 | a program enters the kernel | system call number | the kernel's call table |
 
 Each table exists because the system does not know in advance who will ask.
@@ -159,7 +160,13 @@ nixpkgs bugs that only show under clang or musl.
 done once, as described above. Thread-local storage, constructors, C++
 exceptions and `dlopen` of anything the closure contains are handled; a
 program whose `dlopen` argument cannot be read may load any shared object in
-the closure, and all of them are bound for it.
+the closure, and all of them are bound for it. A library is found as the
+loader finds it: on the file's RUNPATH with `$ORIGIN` expanded, by the path
+it was named with, or, named off every RUNPATH, as the already loaded
+library of that name. `dladdr` of a name the asking file defines is the
+file's own path, decided when the image is built (Qt finds its prefix that
+way); of another address it answers only for what `dlsym` could have given
+out, since the image keeps no map of where each file's code went.
 
 **Residual init.** The generator plays systemd once, at build time, and
 emits straight-line C in which the unit graph is already resolved. PID 1
@@ -224,25 +231,39 @@ Read this before running one anywhere that matters.
 - **Unit settings.** A fixed list of systemd settings is compiled. Others
   fail the build or are accepted as a named departure.
 - **Packages.** To be linked into the kernel a package has to build with
-  clang in one of the two sets. On glibc that is most of what was tried;
-  rspamd, murmur, kea and PostgreSQL with JIT do not, each for something
-  no compiler flag changes: kea in boost 1.87's `is_signed` (a cast this
-  compiler refuses in a constant expression), rspamd in its bundled fmt,
-  murmur in Qt 5, which takes its GCC profile on Linux and reads GCC's
-  output from the compiler, and PostgreSQL's JIT for wanting LLVM itself
-  in the set. Such a package can be named in `nixamura.stockPackages`: it
-  is then nixpkgs' own build, and it and its libraries are files of the
-  image that run as the machine code they are, with nothing of the kernel
-  inlined into them. kea runs that way (its control agent answers 8
-  seconds after QEMU starts); the other three have not been tried.
-  Packages that stopped only because their own `-Werror` met a warning
-  GCC does not have are built: in the glibc set a plain `-Werror` no
-  longer covers this compiler's own warnings (`source/cc-werror.sh`).
-  transmission is built that way, from source with the rest of its
-  closure, and its web interface answers 13 seconds after QEMU starts
-  (`smoke-source-gnu.transmission`). The other modules on the set
-  rebuilt with the rule are being rerun. Go and Rust programs carry
-  no bitcode and are carried the same way or refused.
+  clang in one of the two sets. On glibc that is most of what was tried.
+  Three things tried do not: kea stops in boost 1.87's `is_signed` (a
+  cast this compiler refuses in a constant expression), rspamd in its
+  bundled fmt, and PostgreSQL's JIT wants LLVM itself built in the set.
+  No compiler flag changes any of the three. Such a package can be named
+  in `nixamura.stockPackages`: it is then nixpkgs' own build, and it and
+  its libraries are files of the image that run as the machine code they
+  are, with nothing of the kernel inlined into them. kea and rspamd run
+  that way (kea's control agent and rspamd's web interface answer);
+  PostgreSQL with JIT builds that way, and its 200 MB image has not yet
+  been seen to start (the test gave it 2 GB; it now gets 4).
+
+  Two kinds of package that used to be on that list are built from
+  source, each by a rule of the set and none of the package:
+  - Those that stopped only because their own `-Werror` met a warning GCC
+    does not have. In the glibc set a plain `-Werror` no longer covers
+    this compiler's own warnings (`source/cc-werror.sh`). transmission is
+    built that way, with the rest of its closure, and its web interface
+    answers 13 seconds after QEMU starts (`smoke-source-gnu.transmission`).
+  - Qt 5, and murmur with it. qmake, finding the compiler under the name
+    `g++`, reads its library paths off the `LIBRARY_PATH=` line GCC prints
+    on `-v`; the set's `gcc` and `g++` names now print one. In a trial
+    with that rule as a shim, murmur's closure (Qt, zeroc-ice, Mesa's
+    OpenGL libraries: 183 programs, a 500 MB image) was compiled from
+    source, linked into the kernel and booted in an 8 GB machine, and
+    murmur completed a TLS 1.3 handshake and sent its version message.
+    The rule is in the set since 2027-01-01, which rebuilds the whole
+    set; the repository's own test (`smoke-source-gnu-stock.murmur`) is
+    being run on it. One program of that closure is not from source:
+    the unit's start script runs `envsubst`, which is written in Go.
+
+  Go and Rust programs carry no bitcode and are carried as machine code
+  or refused.
 - **Size.** A closure whose programs bind the C library in many different
   ways multiplies into copies, and can outgrow the build machine or the
   kernel's size limit. `linkedPrograms` (mariadb) and `lateBinding` (FRR)
@@ -429,7 +450,7 @@ enforce/              the pass behind nixamura.enforce
 kernel/nixamura/      in-kernel code compiled into every image
 kernel/patches/       six kernel patches
 userland/start.c      where a linked-in program starts
-userland/dl.c         dlopen and dlsym answered from a table made at build time
+userland/dl.c         dlopen, dlsym and dladdr answered from a table made at build time
 appliance/, examples/ the example configurations
 tests/                QEMU boot tests and their configurations
 docs/record.md        the detailed record, including what was removed
