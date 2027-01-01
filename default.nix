@@ -342,6 +342,7 @@ let
       { smoke, ... }:
       {
         nixamura.sourceLibc = "gnu";
+        nixamura.separatePlugins = true;
         nixamura.machineCodePrograms = true;
         nixamura.stockPackages = smoke.stock;
       }

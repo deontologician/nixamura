@@ -211,10 +211,16 @@ let
             # would be taken for the build machine's compiler.) A build
             # that brings a GCC of its own gets that one: glibc's locale
             # tools are built by GCC and ask for it by this name.
+            #
+            # Under the name it also says what GCC says on -v: where the
+            # linker will look, as a LIBRARY_PATH= line. Qt 5's qmake
+            # reads its default library paths off that line when the
+            # compiler is called g++, and stops where there is none.
             + lib.optionalString nativeSet ''
               for pair in gcc:cc g++:c++; do
                 name=''${pair%%:*}
                 [ -e $out/bin/$name ] && continue
+                real=$out/bin/''${pair##*:}
                 {
                   echo "#!${native.runtimeShell}"
                   echo "IFS=: read -ra dirs <<< \"\$PATH\""
@@ -222,7 +228,14 @@ let
                   echo "  [ \"\$d\" = $out/bin ] && continue"
                   echo "  [ -x \"\$d/$name\" ] && exec \"\$d/$name\" \"\$@\""
                   echo "done"
-                  echo "exec $out/bin/''${pair##*:} \"\$@\""
+                  echo "for a in \"\$@\"; do [ \"\$a\" = -v ] || continue"
+                  echo "  $real \"\$@\"; code=\$?"
+                  echo "  while IFS= read -r line; do"
+                  echo "    case \$line in \"libraries: =\"*) echo \"LIBRARY_PATH=\''${line#libraries: =}\" >&2 ;; esac"
+                  echo "  done < <($real -print-search-dirs)"
+                  echo "  exit \$code"
+                  echo "done"
+                  echo "exec $real \"\$@\""
                 } > $out/bin/$name
                 chmod +x $out/bin/$name
               done

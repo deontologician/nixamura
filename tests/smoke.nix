@@ -215,8 +215,11 @@
     probe = "http:/";
   };
 
+  # From source, Qt 5 and Mesa's OpenGL libraries with it. It is in this
+  # set for the one program of its closure that has no bitcode: the unit's
+  # start script runs envsubst, which is written in Go.
   murmur = {
-    stock = [ "murmur" ];
+    stock = [ ];
     module = {
       services.murmur.enable = true;
     };
