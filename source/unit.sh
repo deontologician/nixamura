@@ -190,7 +190,11 @@ case "$kind" in
   file)
     runpath=$(dynamic "$file" RUNPATH)
     [ -n "$runpath" ] || runpath=$(dynamic "$file" RPATH)
-    printf '%s\n' "$runpath" | tr ':' '\n' | sed '/^$/d' > "$out/runpath"
+    # $ORIGIN there is the directory the file is in.
+    origin=$(dirname "$file")
+    printf '%s\n' "$runpath" | tr ':' '\n' | sed '/^$/d' \
+      | awk -v origin="$origin" '{ while ((i = index($0, "${ORIGIN}")) || (i = index($0, "$ORIGIN"))) { n = substr($0, i + 1, 1) == "{" ? 9 : 7; $0 = substr($0, 1, i - 1) origin substr($0, i + n) } print }' \
+      > "$out/runpath"
     while IFS= read -r needed; do
       [ -n "$needed" ] || continue
       case "$needed" in libc.so | libc.musl-*.so.1 | ld-musl-*.so.1) continue ;; esac
