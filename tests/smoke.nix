@@ -222,6 +222,8 @@
     };
     port = 64738;
     probe = "tls";
+    # (Qt and Mesa come with it: a 500 MB image.)
+    memory = 8192;
   };
 
   # (From source on glibc since the set's rule for -Werror; on musl it has
