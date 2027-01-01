@@ -515,7 +515,10 @@ in
         pkgs.qemu_kvm
         pkgs.postgresql
       ];
-    } "JIT=1 bash ${./tests/postgresql-test.sh} ${postgresqlStockJit.image}/bzImage | tee $out";
+    }
+      # (LLVM comes into the image as machine code: some 200 MB, which a
+      # 2 GB machine cannot unpack. Its console stays empty.)
+      "JIT=1 MEMORY=4096 bash ${./tests/postgresql-test.sh} ${postgresqlStockJit.image}/bzImage | tee $out";
   };
 
   checks = {
