@@ -207,6 +207,52 @@ void *dlsym(void *restrict handle, const char *restrict name)
 	return addr;
 }
 
+/* As <dlfcn.h> of both C libraries has it. */
+struct nxm_dl_info {
+	const char *fname;
+	void *fbase;
+	const char *sname;
+	void *saddr;
+};
+
+static int nxm_dl_addr(const struct nxm_dl *dl, const void *addr,
+		       struct nxm_dl_info *info)
+{
+	unsigned long i;
+
+	for (i = 0; i < dl->sym_count; i++)
+		if (dl->syms[i].addr == addr) {
+			info->fname = dl->path;
+			info->fbase = (void *)dl;
+			info->sname = dl->syms[i].name;
+			info->saddr = dl->syms[i].addr;
+			return 1;
+		}
+	return 0;
+}
+
+/*
+ * Which file an address is in. A file's question about a name of its own
+ * was answered when the image was built (nixamura ir-program); what comes
+ * here is answered for the addresses dlsym could have given out, and no
+ * other: the image keeps no map of where each file's code went.
+ */
+int dladdr(const void *addr, void *info)
+{
+	const struct nxm_dl_table *t = nxm_dl_table;
+	unsigned long i;
+
+	if (!t)
+		return 0;
+	if (nxm_dl_addr(t->self, addr, info))
+		return 1;
+	for (i = 0; i < t->lib_count; i++)
+		if (nxm_dl_opened(&t->libs[i]) &&
+		    nxm_dl_addr(t->libs[i].dl, addr, info))
+			return 1;
+	return 0;
+}
+
 int dlclose(void *handle)
 {
 	(void)handle;

@@ -142,7 +142,7 @@ echo "project: $(wc -l < "$work/programs") programs, $(wc -l < "$work/files") fi
 cflags=(--target="$TARGET" -O2 -emit-llvm -fno-stack-protector -nostdlibinc -isystem "$MUSL_INCLUDE")
 if [ ! -e "$work/dl/done" ]; then
   clang "${cflags[@]}" -c "$DL" -o "$work/dl.bc"
-  bash "$UNIT" module dlopen "$work/dl.bc" "$work/dl" dlopen dlsym dlclose dlerror
+  bash "$UNIT" module dlopen "$work/dl.bc" "$work/dl" dlopen dlsym dladdr dlclose dlerror
   : > "$work/dl/done"
 fi
 {

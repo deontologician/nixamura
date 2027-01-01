@@ -903,10 +903,40 @@ fn unit_descriptor(ir: &str) -> String {
     out
 }
 
+/// `dladdr` of an address that is a name this file defines is a constant:
+/// the file's own path (Qt finds its prefix so, ICU its data). The call
+/// becomes one to a function of the file's that answers so, without the
+/// symbol's name, as for a name that is not exported. Any other address is
+/// left to dladdr at run time (userland/dl.c).
+fn dladdr_of_own(ir: &str, known: &HashSet<&str>) -> (String, bool) {
+    const CALL: &str = " @dladdr(";
+    let mut out = String::with_capacity(ir.len());
+    let mut any = false;
+    for line in ir.split_inclusive('\n') {
+        let own = line.find(CALL).is_some_and(|at| {
+            let args = &line[at + CALL.len()..];
+            let first = args.split(',').next().unwrap_or("");
+            first.rsplit(' ').next().and_then(|a| a.strip_prefix('@')).is_some_and(|n| known.contains(n.trim_matches('"')))
+        });
+        if own && !line.starts_with("declare") {
+            out.push_str(&line.replacen(CALL, " @nxm_dladdr_own(", 1));
+            any = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out, any)
+}
+
 /// What dlsym reads for a shared object: its path and the address of each
 /// name it exports. A name that is the default version of a function is
 /// that function (symbol_versions takes the name itself away).
 fn dl_descriptor(ir: &str, path: &str, exports: &[String]) -> String {
+    let (ir, own) = {
+        let known: HashSet<&str> = ir.lines().filter_map(defined).map(|d| d.name).collect();
+        dladdr_of_own(ir, &known)
+    };
+    let ir = ir.as_str();
     let versions: HashMap<String, String> = default_versions(ir).into_iter().collect();
     let c_string = |text: &str| {
         let mut out = String::new();
@@ -944,6 +974,22 @@ fn dl_descriptor(ir: &str, path: &str, exports: &[String]) -> String {
         "@nxm_dl = hidden constant {{ ptr, ptr, i64 }} {{ ptr @nxm_dl_path, ptr @nxm_dl_syms, i64 {} }}\n",
         rows.len()
     ));
+    if own {
+        // Dl_info: the file's name, its base (an address of its own), and
+        // no symbol.
+        out.push_str(
+            "define internal i32 @nxm_dladdr_own(ptr %0, ptr %1) {\n\
+             \x20 store ptr @nxm_dl_path, ptr %1, align 8\n\
+             \x20 %3 = getelementptr i8, ptr %1, i64 8\n\
+             \x20 store ptr @nxm_dl, ptr %3, align 8\n\
+             \x20 %4 = getelementptr i8, ptr %1, i64 16\n\
+             \x20 call void @llvm.memset.p0.i64(ptr align 8 %4, i8 0, i64 16, i1 false)\n\
+             \x20 ret i32 1\n}\n",
+        );
+        if !ir.contains("declare void @llvm.memset.p0.i64(") {
+            out.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
+        }
+    }
     out
 }
 
@@ -1529,6 +1575,23 @@ mod tests {
         assert!(out.contains("declare void @\"calloc\"()"));
     }
 
+
+    #[test]
+    fn dladdr_of_a_name_of_the_files_own_is_the_file() {
+        let ir = "define void @here() {\n  ret void\n}\n\
+            define i32 @f(ptr %i, ptr %p) {\n\
+            \x20 %a = call i32 @dladdr(ptr noundef @here, ptr noundef %i)\n\
+            \x20 %b = call i32 @dladdr(ptr noundef %p, ptr noundef %i)\n\
+            \x20 %c = call i32 @dladdr(ptr noundef @elsewhere, ptr noundef %i)\n\
+            \x20 ret i32 %a\n}\n\
+            declare i32 @dladdr(ptr, ptr)\n";
+        let out = dl_descriptor(ir, "/lib/libx.so", &[]);
+        assert!(out.contains("%a = call i32 @nxm_dladdr_own(ptr noundef @here, ptr noundef %i)"), "{out}");
+        assert!(out.contains("%b = call i32 @dladdr(ptr noundef %p"), "{out}");
+        assert!(out.contains("%c = call i32 @dladdr(ptr noundef @elsewhere"), "{out}");
+        assert!(out.contains("define internal i32 @nxm_dladdr_own(ptr %0, ptr %1)"), "{out}");
+        assert!(!dl_descriptor("define void @g() {\n  ret void\n}\n", "/lib/liby.so", &[]).contains("nxm_dladdr_own"));
+    }
 
     #[test]
     fn assembly_mentions_of_another_files_name_are_bound() {
