@@ -238,8 +238,10 @@ Read this before running one anywhere that matters.
   Packages that stopped only because their own `-Werror` met a warning
   GCC does not have are built: in the glibc set a plain `-Werror` no
   longer covers this compiler's own warnings (`source/cc-werror.sh`).
-  transmission compiled, linked and booted that way in a trial; the set
-  rebuilt with the rule has not been run yet. Go and Rust programs carry
+  transmission is built that way, from source with the rest of its
+  closure, and its web interface answers 13 seconds after QEMU starts
+  (`smoke-source-gnu.transmission`). The other modules on the set
+  rebuilt with the rule are being rerun. Go and Rust programs carry
   no bitcode and are carried the same way or refused.
 - **Size.** A closure whose programs bind the C library in many different
   ways multiplies into copies, and can outgrow the build machine or the
