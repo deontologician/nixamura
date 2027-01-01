@@ -257,39 +257,85 @@ fn type_end(s: &str) -> Option<usize> {
     None
 }
 
-/// Code a package placed in a section of its own name goes where all code
-/// goes. libc++ keeps `operator new` in `__lcxx_override`; the kernel's
-/// linker script has no place for such a section, and the linker would put
-/// it after the last code it knows of, which is the part of the image that
-/// is freed once the kernel has started. A section whose bounds the program
-/// asks for is refused before this (section_bounds).
-///
-/// A variable in `.gnu.warning.<name>` is a note to a linker: text it is
-/// to print when something it links refers to <name> (libbsd says so of
-/// its MD5 functions), and then leave out. Nothing is linked against a
-/// library here any more, and the script has no place for that section
-/// either, so the text is a constant like any other.
-pub fn code_in_the_text(ir: &str) -> String {
+/// A section name of a package's own means nothing in the image. What
+/// could read it is gone: no linker gathers the section (one whose bounds
+/// the program asks for has been laid out by `section_bounds`, and code in
+/// such a one refused there), and no loader maps it. The kernel's linker
+/// script has no place for such a name either, and the linker would put
+/// the section after everything it knows of: code into the part of the
+/// image that is freed once the kernel has started, data outside what each
+/// process has its own copy of. So code goes where all code goes (libc++
+/// keeps `operator new` in `__lcxx_override`) and a variable where its
+/// kind says (GLib's resources in `.gresource.<name>`, Qt's MIME database,
+/// the text libbsd leaves in `.gnu.warning.<name>` for a linker to print).
+/// Sections that assembly opens are named by their flags for the same
+/// reason (systemtap's probes keep a byte in `.stapsdt.base`).
+const STARTUP: [&str; 7] = [".init_array", ".fini_array", ".preinit_array", ".ctors", ".dtors", ".init", ".fini"];
+
+pub fn sections_of_the_image(ir: &str) -> String {
     const ATTRIBUTE: &str = " section \"";
-    const NOTE: &str = ", section \".gnu.warning.";
     let mut out = String::with_capacity(ir.len());
     for line in ir.split_inclusive('\n') {
-        let at = if line.starts_with("define ") {
-            line.rfind(ATTRIBUTE)
-        } else if line.starts_with('@') {
-            line.rfind(NOTE).map(|at| at + 1)
-        } else {
-            None
+        let at = if line.starts_with("define ") || line.starts_with('@') { line.rfind(ATTRIBUTE) } else { None };
+        let named = at.and_then(|at| {
+            let end = at + ATTRIBUTE.len() + line[at + ATTRIBUTE.len()..].find('"')?;
+            // (Not the compiler's own list, the image's own names, or a
+            // list of constructors, which is not a name but a request.)
+            let name = &line[at + ATTRIBUTE.len()..end];
+            let kept = name == "llvm.metadata" || name.starts_with(".nxm_") || STARTUP.iter().any(|s| name.starts_with(s));
+            (!kept).then_some((at, end + 1))
+        });
+        let line = match named {
+            // (A variable's attribute follows a comma, which goes too.)
+            Some((at, end)) => format!("{}{}", line[..at].strip_suffix(',').unwrap_or(&line[..at]), &line[end..]).into(),
+            None => std::borrow::Cow::Borrowed(line),
         };
-        match at.and_then(|at| line[at + ATTRIBUTE.len()..].find('"').map(|end| (at, at + ATTRIBUTE.len() + end + 1))) {
-            Some((at, end)) => {
-                // (A variable's attribute follows a comma, which goes too.)
-                out.push_str(line[..at].strip_suffix(',').unwrap_or(&line[..at]));
+        match asm_text(&line) {
+            Some((start, end)) => {
+                out.push_str(&line[..start]);
+                out.push_str(&asm_sections(&line[start..end]));
                 out.push_str(&line[end..]);
             }
-            None => out.push_str(line),
+            None => out.push_str(&line),
         }
     }
+    out
+}
+
+/// `.section NAME,"FLAGS"...` and `.pushsection` in assembly text (as the
+/// IR escapes it), with NAME replaced where the flags say the section is
+/// part of the running program and the name is not one the kernel's linker
+/// script places.
+fn asm_sections(text: &str) -> String {
+    const PLACED: [&str; 10] =
+        [".text", ".data", ".rodata", ".bss", ".tdata", ".tbss", ".note", ".eh_frame", ".gcc_except_table", ".nxm_"];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = [".pushsection", ".section"].iter().filter_map(|d| rest.find(d).map(|at| (at, d.len()))).min() {
+        let (at, len) = at;
+        let after = &rest[at + len..];
+        // The directive's operand: past the blanks, up to the comma.
+        let blank = after.len() - after.trim_start_matches("\\09").trim_start_matches(' ').trim_start_matches("\\09").len();
+        let name_len = after[blank..].bytes().take_while(|&b| asm_word_byte(b) || b == b'-').count();
+        let name = &after[blank..blank + name_len];
+        let flags = after[blank + name_len..]
+            .strip_prefix(',')
+            .map(|f| f.trim_start_matches(' '))
+            .and_then(|f| f.strip_prefix("\\22"))
+            .and_then(|f| f.split("\\22").next());
+        out.push_str(&rest[..at + len + blank]);
+        let placed = |p: &&str| name == *p || name.starts_with(&format!("{p}.")) || (p.ends_with('_') && name.starts_with(*p));
+        let own = blank > 0 && !name.is_empty() && !PLACED.iter().any(placed) && !STARTUP.iter().any(placed);
+        match flags.filter(|f| own && f.contains('a')) {
+            Some(f) if f.contains('x') => out.push_str(".nxm_ntext"),
+            Some(f) if f.contains('T') => out.push_str(name),
+            Some(f) if f.contains('w') => out.push_str(".nxm_pdata"),
+            Some(_) => out.push_str(".nxm_rodata"),
+            None => out.push_str(name),
+        }
+        rest = &after[blank + name_len..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1209,7 +1255,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let ir = forwarders(&ir);
             let ir = no_dependent_libraries(&ir);
             let (ir, _) = section_bounds(&ir)?;
-            let ir = code_in_the_text(&ir);
+            let ir = sections_of_the_image(&ir);
             let ir = fixed_address(&place_data(&symbol_versions(&ir)?)?);
             // LIBC_LINK is set where the C library is machine code (glibc).
             let ir = compiled_for_the_kernel(&ir, std::env::var_os("LIBC_LINK").is_some());
@@ -1508,11 +1554,21 @@ mod tests {
     }
 
     #[test]
-    fn code_in_a_named_section_goes_to_the_text() {
+    fn a_section_of_a_packages_own_name_is_the_images() {
         let ir = "define weak ptr @_Znwm(i64 %0) #3 section \"__lcxx_override\" comdat {\n@c = global i32 0, section \"OTHER\"\n";
-        assert_eq!(code_in_the_text(ir), "define weak ptr @_Znwm(i64 %0) #3 comdat {\n@c = global i32 0, section \"OTHER\"\n");
+        assert_eq!(sections_of_the_image(ir), "define weak ptr @_Znwm(i64 %0) #3 comdat {\n@c = global i32 0\n");
         let note = "@w = internal constant [3 x i8] c\"no\\00\", section \".gnu.warning.MD5Init\", align 1\n";
-        assert_eq!(code_in_the_text(note), "@w = internal constant [3 x i8] c\"no\\00\", align 1\n");
+        assert_eq!(sections_of_the_image(note), "@w = internal constant [3 x i8] c\"no\\00\", align 1\n");
+        let used = "@llvm.used = appending global [1 x ptr] [ptr @c], section \"llvm.metadata\"\n";
+        assert_eq!(sections_of_the_image(used), used);
+        let probe = "  call void asm sideeffect \"990: nop\\0A.pushsection .note.stapsdt,\\22?\\22,\\22note\\22\\0A.popsection\\0A.pushsection .stapsdt.base,\\22aG\\22,\\22progbits\\22,.stapsdt.base,comdat\\0A_.stapsdt.base: .space 1\\0A.popsection\", \"~{dirflag}\"()\n";
+        let out = sections_of_the_image(probe);
+        assert!(out.contains(".pushsection .note.stapsdt,\\22?\\22"), "{out}");
+        assert!(out.contains(".pushsection .nxm_rodata,\\22aG\\22,\\22progbits\\22,.stapsdt.base,comdat"), "{out}");
+        let qt = "module asm \"\\09.section .qtversion, \\22aG\\22, @progbits, qt_version_tag, comdat\"\nmodule asm \"\\09.section\\09.text.hot,\\22ax\\22\"\n";
+        let out = sections_of_the_image(qt);
+        assert!(out.contains("\\09.section .nxm_rodata, \\22aG\\22, @progbits, qt_version_tag, comdat"), "{out}");
+        assert!(out.contains("\\09.section\\09.text.hot,\\22ax\\22"), "{out}");
     }
 
     #[test]
