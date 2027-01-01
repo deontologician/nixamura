@@ -256,11 +256,27 @@ enum Bound {
     Missing(Vec<u32>),
 }
 
+/// Why the files a file names could not be had.
+enum Unnamed {
+    /// A file of the closure that was not projected: the build's fault.
+    NotProjected(String),
+    /// A name the loader would not find either: loading fails.
+    NotLoaded(String),
+}
+
+impl From<Unnamed> for String {
+    fn from(why: Unnamed) -> String {
+        match why {
+            Unnamed::NotProjected(s) | Unnamed::NotLoaded(s) => s,
+        }
+    }
+}
+
 impl Binder {
     /// The files `unit` names. A name that is not on its RUNPATH is the
     /// library of that name among those `loaded`, as it is for the loader,
     /// which looks at what it has before it looks anywhere.
-    fn needed(&self, unit: usize, loaded: &dyn Fn(usize) -> bool) -> Result<Vec<usize>, String> {
+    fn needed(&self, unit: usize, loaded: &dyn Fn(usize) -> bool) -> Result<Vec<usize>, Unnamed> {
         let path = &self.units[unit].path;
         self.units[unit]
             .needed
@@ -270,18 +286,20 @@ impl Binder {
                     .by_path
                     .get(needed)
                     .copied()
-                    .ok_or_else(|| format!("{path} names {needed}, which was not projected")),
+                    .ok_or_else(|| Unnamed::NotProjected(format!("{path} names {needed}, which was not projected"))),
                 Some(name) => (0..self.units.len())
                     .find(|&other| loaded(other) && self.units[other].soname.as_deref() == Some(name))
                     .ok_or_else(|| {
-                        format!("{path} names {name}, which is not on its RUNPATH and which nothing loaded before it is")
+                        Unnamed::NotLoaded(format!(
+                            "{path} names {name}, which is not on its RUNPATH and which nothing loaded before it is"
+                        ))
                     }),
             })
             .collect()
     }
 
     /// The libraries a file names, breadth first, without those in `known`.
-    fn libraries(&self, from: usize, known: &HashSet<usize>) -> Result<Vec<usize>, String> {
+    fn libraries(&self, from: usize, known: &HashSet<usize>) -> Result<Vec<usize>, Unnamed> {
         let mut out = Vec::new();
         let mut seen: HashSet<usize> = HashSet::from([from]);
         let mut queue = VecDeque::from([from]);
@@ -784,8 +802,14 @@ impl Binder {
                 // it could only come to by a computed name is not built
                 // in, and opening it fails when the program runs. The same
                 // for one that needs such a library.
+                // And for one that names a library the loader would not
+                // find in this program.
                 let mut local = vec![unit];
-                local.extend(self.libraries(unit, &global)?);
+                match self.libraries(unit, &global) {
+                    Ok(libraries) => local.extend(libraries),
+                    Err(Unnamed::NotLoaded(_)) => continue,
+                    Err(why) => return Err(why.into()),
+                }
                 if self.carried && nth >= named && local.iter().any(|m| self.units[*m].opaque) {
                     continue;
                 }
