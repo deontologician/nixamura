@@ -111,11 +111,18 @@ fn run(host: &str, port: u16, probe: &str) -> std::io::Result<Result<String, Str
             }
         }
         "tls" => {
-            // TLS 1.2, four common suites, no extensions. A server that
-            // wants more answers with an alert, which is a TLS record too.
+            // TLS 1.2, six common suites, and the extensions a server needs
+            // to pick one: curves, point formats, signature algorithms
+            // (without those OpenSSL 3 finds no signature to offer, and
+            // murmur closes without an alert). A server that wants more
+            // answers with an alert, which is a TLS record too.
             let mut hello = vec![3, 3];
             hello.extend_from_slice(&[0x4e; 32]);
-            hello.extend_from_slice(&[0, 0, 8, 0xc0, 0x2f, 0xc0, 0x30, 0x00, 0x9c, 0x00, 0x2f, 1, 0]);
+            hello.extend_from_slice(&[0, 0, 12, 0xc0, 0x2b, 0xc0, 0x2c, 0xc0, 0x2f, 0xc0, 0x30, 0x00, 0x9c, 0x00, 0x2f, 1, 0]);
+            hello.extend_from_slice(&[0, 34]);
+            hello.extend_from_slice(&[0, 0x0a, 0, 6, 0, 4, 0, 0x1d, 0, 0x17]);
+            hello.extend_from_slice(&[0, 0x0b, 0, 2, 1, 0]);
+            hello.extend_from_slice(&[0, 0x0d, 0, 14, 0, 12, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1]);
             let mut record = vec![0x16, 3, 1, 0, hello.len() as u8 + 4, 1, 0, 0, hello.len() as u8];
             record.extend_from_slice(&hello);
             let data = tcp(host, port, &record, 5)?;
