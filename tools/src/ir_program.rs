@@ -268,8 +268,8 @@ fn type_end(s: &str) -> Option<usize> {
 /// keeps `operator new` in `__lcxx_override`) and a variable where its
 /// kind says (GLib's resources in `.gresource.<name>`, Qt's MIME database,
 /// the text libbsd leaves in `.gnu.warning.<name>` for a linker to print).
-/// Sections that assembly opens are named by their flags for the same
-/// reason (systemtap's probes keep a byte in `.stapsdt.base`).
+/// Data sections that assembly opens are named by their flags for the
+/// same reason (systemtap's probes keep a byte in `.stapsdt.base`).
 const STARTUP: [&str; 7] = [".init_array", ".fini_array", ".preinit_array", ".ctors", ".dtors", ".init", ".fini"];
 
 pub fn sections_of_the_image(ir: &str) -> String {
@@ -327,8 +327,10 @@ fn asm_sections(text: &str) -> String {
         let placed = |p: &&str| name == *p || name.starts_with(&format!("{p}.")) || (p.ends_with('_') && name.starts_with(*p));
         let own = blank > 0 && !name.is_empty() && !PLACED.iter().any(placed) && !STARTUP.iter().any(placed);
         match flags.filter(|f| own && f.contains('a')) {
-            Some(f) if f.contains('x') => out.push_str(".nxm_ntext"),
-            Some(f) if f.contains('T') => out.push_str(name),
+            // Code keeps its section: it may be data as well (libglvnd's
+            // OpenGL entry points are in a writable one, padded with
+            // zeros, which is no code the kernel's checker can read).
+            Some(f) if f.contains('x') || f.contains('T') => out.push_str(name),
             Some(f) if f.contains('w') => out.push_str(".nxm_pdata"),
             Some(_) => out.push_str(".nxm_rodata"),
             None => out.push_str(name),
@@ -1569,6 +1571,8 @@ mod tests {
         let out = sections_of_the_image(qt);
         assert!(out.contains("\\09.section .nxm_rodata, \\22aG\\22, @progbits, qt_version_tag, comdat"), "{out}");
         assert!(out.contains("\\09.section\\09.text.hot,\\22ax\\22"), "{out}");
+        let stubs = "module asm \".section wtext,\\22awx\\22,@progbits\"\n";
+        assert_eq!(sections_of_the_image(stubs), stubs);
     }
 
     #[test]
