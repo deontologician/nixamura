@@ -10,6 +10,11 @@ let
   inherit (final) lib;
   here = final.stdenv.hostPlatform.isMusl && (final.stdenv.hostPlatform.useLLVM or false);
   only = name: fixed: if here then fixed else prev.${name};
+  gnuSource =
+    (final.nixamuraSourceForm or false) && final.stdenv.cc.isClang && final.stdenv.hostPlatform.isGnu;
+  llvmInSet = final."llvmPackages_${lib.versions.major final.llvmPackages.release_version}".libllvm.overrideAttrs (_: {
+    doCheck = false;
+  });
   addCflags =
     extra: p:
     p.overrideAttrs (o: {
@@ -140,6 +145,28 @@ in
   ))
   (
     name:
+    if gnuSource then
+      # With its JIT (services.postgresql.enableJIT) the server loads
+      # LLVM as a library. The glibc set takes LLVM from the stock set,
+      # as tools; here the server is given LLVM's library compiled in the
+      # set, so that it carries bitcode like any other. (Without LLVM's
+      # own tests: some three hours of compiling as it is.) The outputs'
+      # names are taken out of the files as for the musl set below.
+      prev.${name}.override {
+        llvmPackages = final.llvmPackages // { llvm = llvmInSet; libllvm = llvmInSet; };
+        stdenv = final.stdenv.override (old: {
+          mkDerivationFromStdenv =
+            self: args:
+            (old.mkDerivationFromStdenv self args).overrideAttrs (o: {
+              postFixup = (o.postFixup or "") + ''
+                find "$out/bin" "$out/lib" "$lib" -type f \
+                  -exec remove-references-to -t "$dev" -t "$doc" -t "$man" {} +
+                find "$lib" -type f -exec remove-references-to -t "$out" {} +
+              '';
+            });
+        });
+      }
+    else
     only name (
       #
       # The server has to export its names for the extensions it loads.

@@ -181,6 +181,20 @@ let
       inSourceForm
       onGlibc
     ]).config.system.build.nixamura;
+  # With its JIT, which is LLVM, from source: the fixes overlay gives the
+  # server LLVM's library compiled in the set. Bound late, and LLVM (some
+  # 270 MB of bitcode) in the image once.
+  postgresqlSourceJit =
+    (evalNixos [
+      ./tests/postgresql.nix
+      inSourceForm
+      onGlibc
+      withFixes
+      {
+        services.postgresql.enableJIT = true;
+        nixamura.lateBinding = true;
+      }
+    ]).config.system.build.nixamura;
   # With its JIT, which is LLVM: nixpkgs' own build of the server, carried.
   postgresqlStockJit =
     (evalNixos [
@@ -521,6 +535,12 @@ in
         pkgs.postgresql
       ];
     } "bash ${./tests/postgresql-test.sh} ${postgresqlSourceGnu.image}/bzImage | tee $out";
+    postgresql-jit-source = pkgs.runCommand "nixamura-postgresql-source-jit-test" {
+      nativeBuildInputs = [
+        pkgs.qemu_kvm
+        pkgs.postgresql
+      ];
+    } "JIT=1 MEMORY=8192 bash ${./tests/postgresql-test.sh} ${postgresqlSourceJit.image}/bzImage | tee $out";
     postgresql-jit = pkgs.runCommand "nixamura-postgresql-stock-jit-test" {
       nativeBuildInputs = [
         pkgs.qemu_kvm
