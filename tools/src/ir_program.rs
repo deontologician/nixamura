@@ -1285,7 +1285,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 let text: String = default_versions(&ir).iter().map(|(n, f)| format!("{n} {f}\n")).collect();
                 std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))?;
             }
-            let mut ir = constructors(&ir)?.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
+            // One copy of the text at a time: each step's input is let go
+            // as its output is made (LLVM's own library is 1.5 GB as text).
+            let made = constructors(&ir)?;
+            ir = made.replace("!\"wchar_size\", i32 4}", "!\"wchar_size\", i32 2}");
+            drop(made);
             if flags.contains("--unit") {
                 ir = unit_descriptor(&ir);
             }
@@ -1298,17 +1302,20 @@ pub fn main(args: &[String]) -> Result<(), String> {
             // The module comes from packages compiled as nixpkgs compiles
             // anything, for an ordinary process; the rest makes it fit the
             // kernel's link.
-            let (ir, count) = syscalls(&ir);
+            let count;
+            (ir, count) = syscalls(&ir);
             eprintln!("ir-program: {count} inline system calls became calls");
-            let ir = forwarders(&ir);
-            let ir = no_dependent_libraries(&ir);
-            let (ir, _) = section_bounds(&ir)?;
-            let ir = sections_of_the_image(&ir);
-            let ir = fixed_address(&place_data(&symbol_versions(&ir)?)?);
+            ir = forwarders(&ir);
+            ir = no_dependent_libraries(&ir);
+            ir = section_bounds(&ir)?.0;
+            ir = sections_of_the_image(&ir);
+            ir = symbol_versions(&ir)?;
+            ir = place_data(&ir)?;
+            ir = fixed_address(&ir);
             // LIBC_LINK is set where the C library is machine code (glibc).
-            let ir = compiled_for_the_kernel(&ir, std::env::var_os("LIBC_LINK").is_some());
-            let ir = libcalls(&ir, &defined_names(&ir))?;
-            let ir = dso_handle(&ir);
+            ir = compiled_for_the_kernel(&ir, std::env::var_os("LIBC_LINK").is_some());
+            ir = libcalls(&ir, &defined_names(&ir))?;
+            ir = dso_handle(&ir);
             if let Some(file) = opt.get("--kinds") {
                 let mut lines: Vec<String> = definitions(&ir)
                     .into_iter()
@@ -1354,10 +1361,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let ir = undefine(&ir, &gone, with);
-            let ir = weak_undefined(&ir, &bound);
-            let (ir, mut labels) = asm_labels(&ir, with);
-            let (ir, own) = asm_own(&ir, with);
+            // One copy of the text at a time, as in prepare.
+            ir = undefine(&ir, &gone, with);
+            ir = weak_undefined(&ir, &bound);
+            let (mut labels, own);
+            (ir, labels) = asm_labels(&ir, with);
+            (ir, own) = asm_own(&ir, with);
             labels.extend(own);
             if let Some(file) = opt.get("--labels") {
                 let text: String = labels.iter().map(|l| format!("{with}{l}\n")).collect();
@@ -1386,8 +1395,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
 /// also defines is such a definition).
 pub fn bind(ir: &str, map: &HashMap<Vec<u8>, Vec<u8>>, with: &str) -> Result<Vec<u8>, String> {
     let own = format!("{with}own.");
-    let ir = named_comdats(ir);
-    let ir = asm_bound(&ir, map);
+    let mut ir = named_comdats(ir);
+    ir = asm_bound(&ir, map);
     ir::rename(ir.as_bytes(), &|sigil, name| {
         if sigil == b'$' {
             (!name.is_empty() && !name.starts_with(own.as_bytes())).then(|| [with.as_bytes(), name].concat())
