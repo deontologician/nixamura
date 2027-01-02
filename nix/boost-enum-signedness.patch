@@ -1,0 +1,62 @@
+--- a/boost/type_traits/is_signed.hpp
++++ b/boost/type_traits/is_signed.hpp
+@@ -25,6 +25,19 @@
+ 
+ namespace detail{
+ 
++// An enumeration is as signed as its underlying type. Casting -1 to
++// the enumeration itself is not a constant expression where -1 is
++// outside its range, which clang 16 and later refuse.
++#if defined(__clang__)
++template <class T, bool = __is_enum(T)>
++struct is_signed_values_type { typedef T type; };
++template <class T>
++struct is_signed_values_type<T, true> { typedef __underlying_type(T) type; };
++#else
++template <class T>
++struct is_signed_values_type { typedef T type; };
++#endif
++
+ template <class T>
+ struct is_signed_values
+ {
+@@ -33,7 +46,7 @@
+    // rather than "real" static constants simply doesn't work or give
+    // the correct answer.
+    //
+-   typedef typename remove_cv<T>::type no_cv_t;
++   typedef typename is_signed_values_type<typename remove_cv<T>::type>::type no_cv_t;
+    static const no_cv_t minus_one = (static_cast<no_cv_t>(-1));
+    static const no_cv_t zero = (static_cast<no_cv_t>(0));
+ };
+--- a/boost/type_traits/is_unsigned.hpp
++++ b/boost/type_traits/is_unsigned.hpp
+@@ -26,6 +26,19 @@
+ 
+ namespace detail{
+ 
++// An enumeration is as signed as its underlying type. Casting -1 to
++// the enumeration itself is not a constant expression where -1 is
++// outside its range, which clang 16 and later refuse.
++#if defined(__clang__)
++template <class T, bool = __is_enum(T)>
++struct is_unsigned_values_type { typedef T type; };
++template <class T>
++struct is_unsigned_values_type<T, true> { typedef __underlying_type(T) type; };
++#else
++template <class T>
++struct is_unsigned_values_type { typedef T type; };
++#endif
++
+ template <class T>
+ struct is_unsigned_values
+ {
+@@ -34,7 +47,7 @@
+    // rather than "real" static constants simply doesn't work or give
+    // the correct answer.
+    //
+-   typedef typename remove_cv<T>::type no_cv_t;
++   typedef typename is_unsigned_values_type<typename remove_cv<T>::type>::type no_cv_t;
+    static const no_cv_t minus_one = (static_cast<no_cv_t>(-1));
+    static const no_cv_t zero = (static_cast<no_cv_t>(0));
+ };

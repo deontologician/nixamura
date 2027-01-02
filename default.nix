@@ -313,6 +313,15 @@ let
     }
     withFixes
   ];
+  # The glibc set with the corrections, for what stops there in a package
+  # and not in the set (kea, in boost's is_signed).
+  smoke-source-gnu-fixed = smokeWith [
+    {
+      nixamura.sourceLibc = "gnu";
+      nixamura.separatePlugins = true;
+    }
+    withFixes
+  ];
   # And with only the server linked into the kernel, for a closure whose
   # programs are more than the build machine can merge at once (mariadb).
   # The corpus says which programs those are (`linked`).
@@ -475,6 +484,7 @@ in
     smoke-source-linked
     smoke-source-gnu-linked
     smoke-source-gnu-stock
+    smoke-source-gnu-fixed
     smoke-source-carried
     smoke-source-carried-separate
     ;

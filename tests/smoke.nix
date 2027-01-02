@@ -188,8 +188,10 @@
     port = 9000;
     probe = "http:/minio/health/live";
   };
-  # Does not compile against this boost with clang: nixpkgs' own build,
-  # carried as machine code (smoke-source-gnu-stock).
+  # Does not compile against nixpkgs' boost with clang. Either nixpkgs'
+  # own build is carried as machine code (smoke-source-gnu-stock), or
+  # boost is corrected and kea is compiled from source
+  # (smoke-source-gnu-fixed, nix/nixpkgs-fixes.nix).
   kea = {
     roots = [ "kea-ctrl-agent" ];
     stock = [ "kea" ];

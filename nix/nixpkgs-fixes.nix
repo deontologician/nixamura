@@ -30,6 +30,21 @@ in
     else
       prev.cyrus_sasl;
 
+  # boost::is_signed and is_unsigned ask an enumeration by casting -1 to
+  # it in a constant expression. Where -1 is outside the enumeration's
+  # range that is undefined, and clang 16 and later refuse it with no flag
+  # to turn the error off; GCC lets it pass. lexical_cast asks it of any
+  # enumeration it is given (kea's lease types). The patch asks the
+  # enumeration's underlying type. For every source-form set: the
+  # compiler is clang in all of them.
+  boost =
+    if (final.nixamuraSourceForm or false) && final.stdenv.cc.isClang then
+      prev.boost.overrideAttrs (o: {
+        patches = (o.patches or [ ]) ++ [ ./boost-enum-signedness.patch ];
+      })
+    else
+      prev.boost;
+
   # The Makefile adds a directory of stand-in headers with -idirafter. The
   # compiler wrapper names the C library's headers the same way and later,
   # so the empty stand-ins for sys/sendfile.h and sys/prctl.h were found
