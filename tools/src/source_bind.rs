@@ -223,6 +223,8 @@ struct Binder {
     /// The unwinder a program gets that was not linked against one, where
     /// the C library itself needs one (glibc).
     unwinder: Option<usize>,
+    /// The unwinder's names that the C library leaves undefined.
+    unwind: Vec<u32>,
     sigs: Vec<Sig>,
     sig_ids: HashMap<Sig, usize>,
     scopes: HashMap<Vec<usize>, std::rc::Rc<Scope>>,
@@ -714,8 +716,8 @@ impl Binder {
         // that passes --as-needed drops what it does not call) is given
         // the set's, after everything it does have.
         if let Some(unwinder) = self.unwinder {
-            let has = |binder: &Binder, name: &str| binder.names.ids.get(name).map_or(false, |id| order.iter().any(|u| binder.units[*u].exports.contains(id)));
-            if !order.contains(&unwinder) && !has(self, "_Unwind_Backtrace") {
+            let has = |binder: &Binder, id: &u32| order.iter().any(|u| binder.units[*u].exports.contains(id));
+            if !order.contains(&unwinder) && !self.unwind.iter().all(|id| has(self, id)) {
                 order.push(unwinder);
                 first.push(unwinder);
             }
@@ -914,16 +916,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
             return Err(format!("the unwinder {} carries no bitcode", units[unwinder].path));
         }
     }
+    // What the C library wants of an unwinder depends on what the closure
+    // calls of it: backtrace() wants one set of names, thread cancellation
+    // another.
+    let unwind: Vec<u32> = units[libc].undef.iter().map(|(name, _)| *name).filter(|name| names.text[*name as usize].starts_with("_Unwind_")).collect();
     // Not named: where the C library needs one, the closure's own (the
-    // library with bitcode that exports the unwinder's interface; the
-    // first by path, should there be two).
+    // library with bitcode that exports those names; the first by path,
+    // should there be two).
     let unwinder = unwinder.or_else(|| {
-        let id = *names.ids.get("_Unwind_Backtrace")?;
-        if !units[libc].undef.iter().any(|(name, _)| *name == id) {
+        if unwind.is_empty() {
             return None;
         }
         (0..units.len())
-            .filter(|unit| *unit != libc && !units[*unit].opaque && units[*unit].exports.contains(&id))
+            .filter(|unit| *unit != libc && !units[*unit].opaque && unwind.iter().all(|id| units[*unit].exports.contains(id)))
             .min_by(|a, b| units[*a].path.cmp(&units[*b].path))
     });
     if let Some(allocator) = allocator {
@@ -950,6 +955,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         carried: opt.contains_key("--carried"),
         allocator,
         unwinder,
+        unwind,
         sigs: Vec::new(),
         sig_ids: HashMap::new(),
         scopes: HashMap::new(),

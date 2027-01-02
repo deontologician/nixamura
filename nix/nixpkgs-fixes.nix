@@ -45,6 +45,25 @@ in
     else
       prev.boost;
 
+  # vectorscan is built for several processors at once: each object is
+  # compiled once per processor and its symbols renamed by objcopy, which
+  # renames nothing in the bitcode beside the machine code, so the
+  # library's bitcode does not link and it is left without any. Built for
+  # one processor it is an ordinary library. The baseline is taken (no
+  # AVX2, no AVX-512): an image for a known machine could ask for more.
+  vectorscan =
+    if (final.nixamuraSourceForm or false) && final.stdenv.cc.isClang then
+      prev.vectorscan.overrideAttrs (o: {
+        cmakeFlags = o.cmakeFlags ++ [
+          "-DFAT_RUNTIME=OFF"
+          "-DBUILD_AVX2=OFF"
+          "-DBUILD_AVX512=OFF"
+          "-DBUILD_AVX512VBMI=OFF"
+        ];
+      })
+    else
+      prev.vectorscan;
+
   # rspamd carries fmt 11.0.0, whose compile-time check of a format string
   # subtracts pointers into two evaluations of one string literal. clang
   # refuses that in a constant expression; fmt 11.0.1 and later do not
