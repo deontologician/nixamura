@@ -231,36 +231,48 @@ Read this before running one anywhere that matters.
 - **Unit settings.** A fixed list of systemd settings is compiled. Others
   fail the build or are accepted as a named departure.
 - **Packages.** To be linked into the kernel a package has to build with
-  clang in one of the two sets. On glibc that is most of what was tried.
-  Three things tried do not: kea stops in boost 1.87's `is_signed` (a
-  cast this compiler refuses in a constant expression), rspamd in its
-  bundled fmt, and PostgreSQL's JIT wants LLVM itself built in the set.
-  No compiler flag changes any of the three. Such a package can be named
-  in `nixamura.stockPackages`: it is then nixpkgs' own build, and it and
-  its libraries are files of the image that run as the machine code they
-  are, with nothing of the kernel inlined into them. kea and rspamd run
-  that way (kea's control agent and rspamd's web interface answer);
-  PostgreSQL with JIT builds that way, and its 200 MB image has not yet
-  been seen to start (the test gave it 2 GB; it now gets 4).
+  clang in one of the two sets. On glibc that is most of what was tried,
+  and what stopped has so far come in three kinds.
 
-  Two kinds of package that used to be on that list are built from
-  source, each by a rule of the set and none of the package:
-  - Those that stopped only because their own `-Werror` met a warning GCC
-    does not have. In the glibc set a plain `-Werror` no longer covers
-    this compiler's own warnings (`source/cc-werror.sh`). transmission is
-    built that way, with the rest of its closure, and its web interface
-    answers 13 seconds after QEMU starts (`smoke-source-gnu.transmission`).
+  Two kinds are answered by a rule of the set, with no package named:
+  - A package whose own `-Werror` met a warning GCC does not have. In
+    the glibc set a plain `-Werror` no longer covers this compiler's own
+    warnings (`source/cc-werror.sh`). transmission is built that way,
+    with the rest of its closure, and its web interface answers 13
+    seconds after QEMU starts (`smoke-source-gnu.transmission`).
   - Qt 5, and murmur with it. qmake, finding the compiler under the name
     `g++`, reads its library paths off the `LIBRARY_PATH=` line GCC prints
-    on `-v`; the set's `gcc` and `g++` names now print one. In a trial
-    with that rule as a shim, murmur's closure (Qt, zeroc-ice, Mesa's
-    OpenGL libraries: 183 programs, a 500 MB image) was compiled from
-    source, linked into the kernel and booted in an 8 GB machine, and
-    murmur completed a TLS 1.3 handshake and sent its version message.
-    The rule is in the set since 2027-01-01, which rebuilds the whole
-    set; the repository's own test (`smoke-source-gnu-stock.murmur`) is
-    being run on it. One program of that closure is not from source:
-    the unit's start script runs `envsubst`, which is written in Go.
+    on `-v`; the set's `gcc` and `g++` names print one. murmur's closure
+    (Qt, zeroc-ice, Mesa's OpenGL libraries: 183 programs) is compiled
+    from source as nixpkgs has it and linked into the kernel, and murmur
+    answers a TLS handshake 24 seconds after QEMU starts
+    (`smoke-source-gnu-stock.murmur`, in an 8 GB machine). Its closure is
+    bound late: bound early its 707 files came to 2,820 copies, and the
+    kernel's link of those was killed for memory on a 15 GB build machine
+    (late, 950). One program of the closure is not from source: the
+    unit's start script runs `envsubst`, which is written in Go.
+
+  The third kind is code this compiler refuses whatever the flags, and
+  the answer is a correction to the package, in the overlay a
+  configuration may add (`nix/nixpkgs-fixes.nix`):
+  - kea stops in boost 1.87's `is_signed`, which casts -1 to an
+    enumeration in a constant expression. A patch to boost asks the
+    enumeration's underlying type.
+  - rspamd stops in the fmt 11.0.0 it carries. nixpkgs' fmt 11.2 takes
+    the headers' place.
+
+  With those, kea and rspamd compile from source in the glibc set
+  (`smoke-source-gnu-fixed`); their images have not been booted yet.
+  Without the overlay a package can be named in
+  `nixamura.stockPackages`: it is then nixpkgs' own build, and it and its
+  libraries are files of the image that run as the machine code they
+  are, with nothing of the kernel inlined into them. kea and rspamd run
+  that way (kea's control agent and rspamd's web interface answer).
+
+  PostgreSQL with JIT is the one thing tried with no route from source:
+  its JIT wants LLVM itself built in the set. It builds as a stock
+  package, and that 200 MB image has not yet been seen to start (the
+  test gave it 2 GB; it now gets 4).
 
   Go and Rust programs carry no bitcode and are carried as machine code
   or refused.
