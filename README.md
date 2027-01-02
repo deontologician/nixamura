@@ -260,9 +260,16 @@ Read this before running one anywhere that matters.
     enumeration's underlying type.
   - rspamd stops in the fmt 11.0.0 it carries. nixpkgs' fmt 11.2 takes
     the headers' place.
+  - vectorscan, which rspamd uses, compiles each file once per processor
+    and renames the symbols with objcopy, which leaves the bitcode
+    beside the machine code with the old names. It is built for one
+    processor, the baseline.
 
-  With those, kea and rspamd compile from source in the glibc set
-  (`smoke-source-gnu-fixed`); their images have not been booted yet.
+  With those, kea and rspamd are compiled from source and linked into
+  the kernel (`smoke-source-gnu-fixed`): kea's control agent answers 14
+  seconds after QEMU starts, and rspamd's web interface after 363. That
+  second figure is far from the others and has not been looked into;
+  QEMU here emulates the processor in software.
   Without the overlay a package can be named in
   `nixamura.stockPackages`: it is then nixpkgs' own build, and it and its
   libraries are files of the image that run as the machine code they
