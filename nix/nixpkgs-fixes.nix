@@ -45,6 +45,22 @@ in
     else
       prev.boost;
 
+  # rspamd carries fmt 11.0.0, whose compile-time check of a format string
+  # subtracts pointers into two evaluations of one string literal. clang
+  # refuses that in a constant expression; fmt 11.0.1 and later do not
+  # do it. rspamd's build has no switch for a system fmt, and uses the
+  # library as headers only, so nixpkgs' fmt 11 takes the headers' place.
+  rspamd =
+    if (final.nixamuraSourceForm or false) && final.stdenv.cc.isClang then
+      prev.rspamd.overrideAttrs (o: {
+        postPatch = (o.postPatch or "") + ''
+          rm -r contrib/fmt/include
+          ln -s ${final.fmt_11.dev}/include contrib/fmt/include
+        '';
+      })
+    else
+      prev.rspamd;
+
   # The Makefile adds a directory of stand-in headers with -idirafter. The
   # compiler wrapper names the C library's headers the same way and later,
   # so the empty stand-ins for sys/sendfile.h and sys/prctl.h were found

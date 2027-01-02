@@ -206,7 +206,9 @@
     probe = "http:/";
   };
 
-  # Its test framework and a library stop on -Werror with clang.
+  # Stops in its bundled fmt 11.0 with clang. As kea: carried as nixpkgs'
+  # machine code (smoke-source-gnu-stock), or compiled from source against
+  # nixpkgs' fmt (smoke-source-gnu-fixed).
   rspamd = {
     stock = [ "rspamd" ];
     module = {
