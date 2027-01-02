@@ -220,10 +220,13 @@
   # From source, Qt 5 and Mesa's OpenGL libraries with it. It is in this
   # set for the one program of its closure that has no bitcode: the unit's
   # start script runs envsubst, which is written in Go.
+  # Bound late: its 706 files come to 2,820 copies bound early, and the
+  # kernel's link of those was killed for memory on a 15 GB machine.
   murmur = {
     stock = [ ];
     module = {
       services.murmur.enable = true;
+      nixamura.lateBinding = true;
     };
     port = 64738;
     probe = "tls";
