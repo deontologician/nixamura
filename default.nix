@@ -193,6 +193,11 @@ let
       {
         services.postgresql.enableJIT = true;
         nixamura.lateBinding = true;
+        # The server names glibc's `locale` (initdb runs `locale -a`).
+        # glibc's programs are machine code, as the library is in this
+        # set: they are files of the image.
+        nixamura.machineCodePrograms = true;
+        nixamura.assume = [ "machine-code-programs" ];
       }
     ]).config.system.build.nixamura;
   # With its JIT, which is LLVM: nixpkgs' own build of the server, carried.
